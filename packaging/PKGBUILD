@@ -1,0 +1,58 @@
+pkgname=stopar-git
+# pkgver() replaces it with the version from Cargo.toml.
+pkgver=0
+pkgrel=1
+pkgdesc='Memory scanner and debugger for single-player Linux and Proton games'
+arch=('x86_64')
+url='https://github.com/eingorz/stopar'
+license=('MIT' 'OFL-1.1' 'ISC')
+depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
+         'polkit' 'vulkan-icd-loader')
+makedepends=('cargo' 'fontconfig' 'git' 'pkgconf' 'python')
+optdepends=('wayland: native window on Wayland'
+            'xdg-desktop-portal: file dialogs'
+            'xdg-utils: opening web pages that Lua scripts ask for')
+provides=('stopar')
+conflicts=('stopar')
+# The C code of Lua cannot be linked when built with LTO.
+options=('!lto' '!debug')
+source=("stopar::git+$url.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd stopar
+  printf '%s.r%s.%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" \
+    "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd stopar
+  cargo fetch --locked --target x86_64-unknown-linux-gnu
+}
+
+build() {
+  cd stopar
+  export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  cargo build --release --frozen --bins
+  python3 packaging/licenses.py target/THIRD-PARTY-LICENSES.txt
+}
+
+# Tests that start other programs need more than a build may have, for example hardware watchpoints.
+check() {
+  cd stopar
+  export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$srcdir=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+  cargo test --release --frozen --lib --bins
+}
+
+package() {
+  cd stopar
+  local id=io.github.eingorz.stopar licenses="$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm755 target/release/stopar -t "$pkgdir/usr/bin"
+  # Both paths are fixed in the program. The helper must not be setuid, see packaging/README.md.
+  install -Dm755 target/release/stopar-lua target/release/stopar-helper -t "$pkgdir/usr/lib/stopar"
+  install -Dm644 "packaging/$id.policy" -t "$pkgdir/usr/share/polkit-1/actions"
+  install -Dm644 "packaging/$id.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/$id.svg"
+  install -Dm644 LICENSE assets/fonts/Inter-LICENSE.txt assets/fonts/JetBrainsMono-OFL.txt \
+    design/LICENSE-LUCIDE.txt target/THIRD-PARTY-LICENSES.txt -t "$licenses"
+}

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Stopar
+GenericName=Memory scanner
+Comment=Find and change values in single-player games
+Exec=stopar %f
+Icon=io.github.eingorz.stopar
+Categories=Development;Debugger;
+Keywords=memory;scanner;debugger;game;cheat;table;Proton;Wine;
+StartupNotify=true

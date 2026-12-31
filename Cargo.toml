@@ -4,7 +4,8 @@ members = ["crates/*"]
 exclude = ["spikes"]
 
 [workspace.package]
-version = "0.0.0"
+# The only place with the version; packages and the window take it from here.
+version = "0.1.0"
 # The version CI uses; older ones are not tested.
 rust-version = "1.101"
 edition = "2024"
