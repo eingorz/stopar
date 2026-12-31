@@ -51,6 +51,15 @@ pub enum Modal {
         input: Entity<InputState>,
         error: Option<SharedString>,
     },
+    /// A path typed by hand, when the system has no file dialog.
+    Path {
+        focus: FocusHandle,
+        input: Entity<InputState>,
+        /// Saves a table; otherwise opens one.
+        save: bool,
+        after: Option<After>,
+        error: Option<SharedString>,
+    },
     AntiCheat {
         focus: FocusHandle,
         first: FocusHandle,
@@ -100,6 +109,7 @@ impl Modal {
             Modal::Entry(e) => &e.focus,
             Modal::Name { focus, .. }
             | Modal::Value { focus, .. }
+            | Modal::Path { focus, .. }
             | Modal::AntiCheat { focus, .. }
             | Modal::Access { focus, .. }
             | Modal::Unsaved { focus, .. }
@@ -157,6 +167,7 @@ impl Main {
             Some(Modal::Entry(_)) => self.save_entry(window, cx),
             Some(Modal::Name { .. }) => self.save_name(window, cx),
             Some(Modal::Value { .. }) => self.save_value(window, cx),
+            Some(Modal::Path { .. }) => self.use_path(window, cx),
             // Buttons react to Enter themselves.
             _ => {}
         }
@@ -183,7 +194,7 @@ impl Main {
                         this.leave_table(After::Open(path), window, cx);
                     }
                 }
-                Ok(Err(_)) => this.warn("The system has no file dialog. Drop the file here or run stopar FILE.CT.", cx),
+                Ok(Err(_)) => this.type_path(PathBuf::new(), false, None, window, cx),
                 _ => {}
             });
         })
@@ -216,13 +227,78 @@ impl Main {
                         this.warn(format!("{} already exists, choose another name.", file_name(&path)), cx);
                     }
                 }
-                Ok(Err(_)) => {
-                    this.warn("The system has no file dialog, so the table cannot be saved to a new file.", cx)
-                }
+                Ok(Err(_)) => this.type_path(dir.join(&name), true, after, window, cx),
                 _ => {}
             });
         })
         .detach();
+    }
+
+    fn type_path(
+        &mut self,
+        path: PathBuf,
+        save: bool,
+        after: Option<After>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = path.to_string_lossy().into_owned();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/table.CT").default_value(text));
+        let modal = Modal::Path { focus: cx.focus_handle(), input: input.clone(), save, after, error: None };
+        self.open_modal(modal, window, cx);
+        focus_all(&input, window, cx);
+    }
+
+    fn use_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::Path { input, save, after, error, .. }) = &mut self.modal else { return };
+        let path = PathBuf::from(input.read(cx).value().trim());
+        let problem = match (path.is_absolute(), *save, path.exists()) {
+            (false, ..) => Some("Enter the whole path, from / on."),
+            (_, false, false) => Some("There is no such file."),
+            (_, true, true) => Some("This file already exists, choose another name."),
+            _ => None,
+        };
+        if let Some(problem) = problem {
+            *error = Some(problem.into());
+            cx.notify();
+            return;
+        }
+        let (save, after) = (*save, after.take());
+        self.close_modal(window, cx);
+        if save {
+            self.save_to(Some(path), false, after, window, cx);
+        } else {
+            self.leave_table(After::Open(path), window, cx);
+        }
+    }
+
+    fn path_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(Modal::Path { input, save, error, .. }) = &self.modal else { return div() };
+        let (title, label) = if *save { ("Save table", "Save") } else { ("Open table", "Open") };
+        column()
+            .key_context("Form")
+            .w(px(560.))
+            .child(Self::head(title, None))
+            .child(
+                column()
+                    .p(px(14.))
+                    .gap(px(8.))
+                    .child(field("Path", text_input(input, "Path", true, window, cx)))
+                    .child(match error {
+                        Some(e) => div().text_color(rgb(ERROR)).child(e.clone()),
+                        None => div()
+                            .text_color(rgb(TEXT_2))
+                            .child("The system file dialog is not available, so the path is typed here."),
+                    }),
+            )
+            .child(
+                dialog_foot().child(space()).child(Self::cancel_button(cx).build()).child(
+                    Button::new("use-path", label)
+                        .primary()
+                        .keys("Enter")
+                        .build(cx.listener(|this, _, window, cx| this.use_path(window, cx))),
+                ),
+            )
     }
 
     /// Asks about unsaved changes, if there are any.
@@ -438,7 +514,7 @@ impl Main {
             }
         };
         if key.is_none() && fields.description.is_empty() {
-            fields.description = "No description".into();
+            fields.description = crate::results::NO_DESCRIPTION.into();
         }
         let old_parent = key.and_then(|key| {
             let entries = &self.table.as_ref()?.entries;
@@ -507,6 +583,7 @@ impl Main {
             Modal::Entry(_) => self.entry_view(window, cx),
             Modal::Name { .. } => self.name_view(window, cx),
             Modal::Value { .. } => self.value_view(window, cx),
+            Modal::Path { .. } => self.path_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
             Modal::Access { .. } => self.access_view(cx),
             Modal::Unsaved { .. } => self.unsaved_view(cx),
@@ -850,7 +927,16 @@ fn text_input(state: &Entity<InputState>, label: &'static str, code: bool, windo
     input_frame(focused).child(if code { input.font_family(MONO).text_size(px(12.)) } else { input.text_size(px(13.)) })
 }
 
-fn focus_all(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+/// Focuses a field and selects its text, so that typing replaces it.
+pub fn focus_all(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     input.update(cx, |input, cx| input.focus(window, cx));
-    window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+    let input = input.clone();
+    // Actions only reach what has been drawn, and that happens after the next frame starts.
+    window.on_next_frame(move |window, _| {
+        window.on_next_frame(move |window, cx| {
+            if input.read(cx).focus_handle(cx).is_focused(window) {
+                window.dispatch_action(Box::new(gpui_kit::component::input::SelectAll), cx);
+            }
+        });
+    });
 }

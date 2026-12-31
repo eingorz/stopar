@@ -1,14 +1,14 @@
 //! The address table.
 
 use crate::{
-    dialogs::{After, Modal},
+    dialogs::{After, Modal, focus_all},
     results::Which,
     theme::*,
     widgets::*,
     window::{Main, Subject},
 };
 use gpui_kit::{
-    component::input::{Input, InputState, SelectAll},
+    component::input::{Input, InputState},
     prelude::*,
     *,
 };
@@ -173,8 +173,7 @@ impl Main {
             return;
         };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
-        input.update(cx, |input, cx| input.focus(window, cx));
-        window.dispatch_action(Box::new(SelectAll), cx);
+        focus_all(&input, window, cx);
         self.editing = Some((entry.key, input));
         cx.notify();
     }

@@ -140,7 +140,9 @@ impl Main {
 
     pub fn status_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let running = self.status.as_ref().is_some_and(|s| s.running);
-        let keys: &[(&str, &str)] = if self.at_start() {
+        let keys: &[(&str, &str)] = if self.modal.is_some() {
+            &[("Enter", "Confirm"), ("Esc", "Cancel"), ("Tab", "Next")]
+        } else if self.at_start() {
             &[("↑ ↓", "Select"), ("Tab", "Next"), ("Enter", "Open"), ("Ctrl K", "Commands")]
         } else if self.editing.is_some() {
             &[("Enter", "Write value"), ("Esc", "Cancel")]
@@ -186,7 +188,7 @@ impl Main {
                 format!("{count} snapshot{plural}, {} on disk", megabytes(info.disk_used))
             }
             (JobState::Finished(s), _) if s.stats.bytes_read > 0 => {
-                let mut text = format!("Scanned {} in {:.2} s", megabytes(s.stats.bytes_read), s.elapsed.as_secs_f64());
+                let mut text = format!("Scanned {} in {}", megabytes(s.stats.bytes_read), seconds(s.elapsed));
                 if s.stats.bytes_failed > 0 {
                     text.push_str(&format!(", {} could not be read", megabytes(s.stats.bytes_failed)));
                 }
@@ -317,6 +319,10 @@ impl Main {
             }
         }
         self.close_menu(window, cx);
+        if matches!(of, MenuOf::How | MenuOf::Type | MenuOf::Relation) {
+            // The next step is a value, or Enter.
+            self.focus_scan(window, cx);
+        }
         self.entry_changed(window, cx);
     }
 
@@ -410,11 +416,9 @@ impl Main {
                 let _ = this;
             }))
             .children(rows);
-        Some(
-            deferred(anchored().snap_to_window_with_margin(px(8.)).child(div().pt(px(4.)).child(list)))
-                .with_priority(20)
-                .into_any_element(),
-        )
+        // Below the button, whatever its height.
+        let place = deferred(anchored().snap_to_window_with_margin(px(8.)).child(div().pt(px(4.)).child(list)));
+        Some(div().absolute().left_0().top_full().child(place.with_priority(20)).into_any_element())
     }
 
     /// A button that shows the chosen value and opens a menu.

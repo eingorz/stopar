@@ -313,7 +313,15 @@ pub fn megabytes(bytes: u64) -> String {
     match bytes as f64 {
         b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
         b if b >= 1e6 => format!("{:.0} MB", b / 1e6),
-        b => format!("{:.0} kB", b / 1e3),
+        b if b >= 1e3 => format!("{:.0} kB", b / 1e3),
+        _ => format!("{bytes} B"),
+    }
+}
+
+pub fn seconds(time: std::time::Duration) -> String {
+    match time.as_secs_f64() {
+        s if s < 0.01 => "less than 0.01 s".into(),
+        s => format!("{s:.2} s"),
     }
 }
 

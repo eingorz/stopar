@@ -17,6 +17,9 @@ use stopar_app::{
 /// How long results are watched for values that change on their own.
 const WATCH: Duration = Duration::from_secs(5);
 
+/// What new entries are called, as in Cheat Engine.
+pub const NO_DESCRIPTION: &str = "No description";
+
 /// Which list an event belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Which {
@@ -160,14 +163,17 @@ impl Main {
         let main = info.value_type;
         let mut out = Vec::new();
         if info.comparison {
+            // Ten digits, unless there are too many columns for that.
+            let long = info.snapshots.len() <= 5 && !matches!(main, Some(ValueType::Number(Kind::Byte | Kind::Bytes2)));
+            let width = if long { 76. } else { 62. };
             for group in [Group::Before, Group::After] {
                 let own = info.snapshots.iter().enumerate().filter(|(_, s)| s.group == group);
                 for (n, (at, _)) in own.enumerate() {
                     let label = if group == Group::Before { "Before" } else { "After" };
-                    out.push(right(format!("{label} {}", n + 1), 62., Shows::Snapshot(at)));
+                    out.push(right(format!("{label} {}", n + 1), width, Shows::Snapshot(at)));
                 }
             }
-            out.push(right("Now".into(), 62., Shows::Value));
+            out.push(right("Now".into(), width, Shows::Value));
         } else {
             let (label, width) = match main {
                 Some(ValueType::Number(kind)) => (kind.to_string(), 72.),
@@ -268,7 +274,13 @@ impl Main {
     /// Name of the entry of the table with the same address.
     fn entry_at(&self, row: &ResultRow) -> Option<String> {
         let key = self.values.values().find(|v| v.address == Some(row.addr))?.key;
-        self.table.as_ref()?.entries.iter().find(|e| e.key == key).map(|e| e.description.clone())
+        self.table
+            .as_ref()?
+            .entries
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.description.clone())
+            .filter(|d| d != NO_DESCRIPTION)
     }
 
     pub fn results_panel(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -512,7 +524,7 @@ fn what_was_read(s: &Summary) -> String {
         0 => String::new(),
         n => format!(", {} could not be read", megabytes(n)),
     };
-    format!("Read {} in {:.2} s{failed}.", megabytes(s.stats.bytes_read), s.elapsed.as_secs_f64())
+    format!("Read {} in {}{failed}.", megabytes(s.stats.bytes_read), seconds(s.elapsed))
 }
 
 fn advice(hint: Option<Hint>) -> (&'static str, Option<&'static str>) {

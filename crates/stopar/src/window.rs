@@ -120,6 +120,7 @@ pub struct Main {
     pub reveal: Option<Key>,
     /// The scan form gets the focus once the new process is shown.
     pub focus_after: bool,
+    focus_lost: bool,
     poke: mpsc::Sender<()>,
     save_settings: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -209,7 +210,8 @@ impl Main {
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.settings.window.maximized = window.is_maximized();
                 if !window.is_maximized() {
-                    let size = window.viewport_size() - window_shadow(window);
+                    // With the shadow, because that is also the size a window is opened with.
+                    let size = window.viewport_size();
                     this.settings.window.width = size.width.into();
                     this.settings.window.height = size.height.into();
                 }
@@ -266,6 +268,7 @@ impl Main {
             before_modal: None,
             reveal: None,
             focus_after: false,
+            focus_lost: false,
             poke,
             save_settings: None,
             _subscriptions: subscriptions,
@@ -280,8 +283,8 @@ impl Main {
     fn keep_reading(&self, mut poked: mpsc::Receiver<()>, window: &mut Window, cx: &mut Context<Self>) {
         let worker = self.worker.clone();
         cx.spawn_in(window, async move |this, cx| {
-            while let Ok(wants) = this.update(cx, |this, cx| {
-                this.ask_processes(cx);
+            while let Ok(wants) = this.update_in(cx, |this, window, cx| {
+                this.ask_processes(window, cx);
                 this.wants()
             }) {
                 let got = read(&worker, wants).await;
@@ -366,8 +369,25 @@ impl Main {
             changed = true;
         }
         self.ask_snapshot_values(cx);
+        self.keep_focus(window, cx);
         if changed {
             cx.notify();
+        }
+    }
+
+    /// When the focused element disappears, shortcuts would stop working.
+    fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.contains_focused(window, cx) {
+            self.focus_lost = false;
+            return;
+        }
+        // What was focused a moment ago may not be drawn yet.
+        if !std::mem::replace(&mut self.focus_lost, true) {
+            return;
+        }
+        match &self.modal {
+            Some(modal) => modal.focus().clone().focus(window, cx),
+            None => self.focus.focus(window, cx),
         }
     }
 
@@ -424,20 +444,24 @@ impl Main {
     }
 
     /// The list of processes is only needed where it is visible.
-    fn ask_processes(&mut self, cx: &mut Context<Self>) {
+    fn ask_processes(&mut self, window: &Window, cx: &mut Context<Self>) {
         let visible = self.at_start() || matches!(self.modal, Some(Modal::Picker(_)));
         if !visible || self.processes_asked.is_some_and(|at| at.elapsed() < PROCESSES) {
             return;
         }
         self.processes_asked = Some(Instant::now());
         let reply = ask(&self.worker, Command::DescribeProcesses);
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Reply::Descriptions(mut all)) = reply.await {
                 all.retain(|d| d.pid != std::process::id() as i32);
                 all.sort_by_key(|d| (!d.is_game, std::cmp::Reverse(d.memory)));
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let none = this.games.count == 0;
                     this.processes = Some(all);
                     this.processes_changed(cx);
+                    if none && this.games.count > 0 && this.at_start() && this.focus.is_focused(window) {
+                        this.games.focus.focus(window, cx);
+                    }
                     cx.notify();
                 });
             }
@@ -615,11 +639,19 @@ impl Main {
         });
     }
 
+    fn show_snapshots(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = Mode::Snapshots;
+        // The text fields go away.
+        if [&self.value, &self.upto].iter().any(|input| input.read(cx).focus_handle(cx).is_focused(window)) {
+            self.focus.focus(window, cx);
+        }
+    }
+
     pub fn snapshot(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
         if self.status.is_none() || self.busy() {
             return;
         }
-        self.mode = Mode::Snapshots;
+        self.show_snapshots(window, cx);
         let selection = form::selection(&self.settings);
         self.run(Command::TakeSnapshot { group, selection }, window, cx, |_, _, _, _| {});
     }
@@ -706,8 +738,8 @@ impl Main {
         if self.at_start() {
             self.games.focus.focus(window, cx);
         } else if self.mode == Mode::Snapshots || self.how.values() == 0 {
+            // Enter then starts the scan.
             self.focus.focus(window, cx);
-            window.focus_next(cx);
         } else {
             self.value.update(cx, |input, cx| input.focus(window, cx));
         }
@@ -872,6 +904,12 @@ impl Render for Main {
             .font_family(SANS)
             .text_size(px(13.))
             .line_height(px(18.))
+            // Not a shortcut, because it would take Enter from focused buttons.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" && this.focus.is_focused(window) {
+                    this.confirm(&Confirm, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::undo_last))
