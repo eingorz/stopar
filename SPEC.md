@@ -2,8 +2,8 @@
 
 Nativní linuxový memory scanner a debugger pro singleplayer hry, nativní i přes Wine/Proton. Rust, licence MIT. Vzhled je v [design/](design/README.md).
 
-**Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack, malá podmnožina Lua pro skripty v tabulkách. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
-**Později:** MCP server pro AI agenty (hned po v1), Lua okna, Mono funkce a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
+**Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack, malá podmnožina Lua pro skripty v tabulkách včetně základních oken. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
+**Později:** MCP server pro AI agenty (hned po v1), Mono funkce, pokročilá Lua okna a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
 **Nikdy:** DBVM, windowsový kernel driver, obcházení anti-cheatu. Proces se známým anti-cheatem Stopar neotevře.
 
 **Priority z průzkumu stížností:** nástroj se musí spustit, najít hodnotu pod Protonem a nikdy nezmrazit hru. Nativní Cheat Engine pro Linux už existuje (uzavřený trial), Stopar se proto liší otevřeným kódem, podporou `.CT` a Protonem v základu.
@@ -77,7 +77,7 @@ Hook zdrojů času vrací `základ + (skutečný − základ) × rychlost`. Při
 
 XML s kořenem `CheatTable`: vnořené `CheatEntry`, `AssemblerScript`, `LuaScript`, `Structures`, `UserdefinedSymbols`, `CheatCodes`, `Comments`. Offsety jsou hex; poslední uvedený se aplikuje první, což odpovídá veřejné tabulce AssaultHook.
 
-Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. **Nepodporované části:** po načtení se ukáže souhrn, například „10 z 11 položek funguje, 1 volá `createForm`". Každá dotčená položka má vlastní důvod a nejde zapnout. Nic se nepřeskočí potichu a uložením se nic neztratí.
+Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. **Nepodporované části:** po načtení se ukáže souhrn, například „10 z 11 položek funguje, 1 volá `createMenuItem`". Každá dotčená položka má vlastní důvod a nejde zapnout. Nic se nepřeskočí potichu a uložením se nic neztratí.
 
 ## Lua ve v1
 
@@ -87,14 +87,33 @@ Spouští se tabulkový `LuaScript` a bloky `{$lua}` ve skriptech. Seznam vychá
 |---|---|
 | Paměť | `read*` a `write*` pro `Integer`, `SmallInteger`, `Qword`, `Float`, `Double`, `Bytes`, `String`, `Pointer` |
 | Adresy | `getAddress`, `getAddressSafe`, `AOBScan`, `AOBScanUnique`, `registerSymbol`, `unregisterSymbol`, `errorOnLookupFailure` |
-| Proces | `openProcess`, `getOpenedProcessID`, `getProcesslist`, `getAutoAttachList`, `targetIs64Bit` |
+| Proces | `openProcess` (i `OpenProcess`), `getProcessIDFromProcessName`, `getOpenedProcessID`, `getProcesslist`, `getAutoAttachList`, `targetIs64Bit` |
 | Tabulka | `getAddressList`, hledání záznamu podle popisu a ID; `Active`, `Value`, `Address`, `CurrentAddress`, `Type`, `OnActivate`, `OnDeactivate` |
 | Akce | `autoAssemble`, `speedhack_setSpeed`, `createTimer`, `createHotkey`, `sleep`, `showMessage`, `messageDialog`, `print`, `getCEVersion` |
 | Starší názvy | `addresslist_*`, `memoryrecord_*`, `timer_*`, `strings_*`, `stringlist_*`, `object_destroy` pro stejné operace |
 
-**Nepodporované volání** skončí chybou s názvem funkce, řádkem a dotčenou položkou, například „`createForm` (řádek 12): Stopar neumí okna z Lua". Zastaví se jen daný skript. Známá jména ohlásíme už po načtení tabulky.
+**Nepodporované volání** skončí chybou s názvem funkce, řádkem a dotčenou položkou, například „`createMenuItem` (řádek 12): Stopar neumí menu z Lua". Zastaví se jen daný skript. Známá jména ohlásíme už po načtení tabulky.
 
-**Pokrytí je omezené.** Podle hrubé statické kontroly by z těch 100 tabulek proběhlo beze zbytku asi 18, protože 64 pracuje s okny. Vzorek je malý a zkreslený (24 repozitářů, vybraných podle `LuaScript`). Ostatním může fungovat zbytek tabulky.
+### Základní okna
+
+Ze 100 tabulek má 48 okno uložené v elementu `<Forms>` a jen 7 ho tvoří kódem. V1 proto umí obojí. Obsah `<Forms>` je binární formulář Lazarus (`TPF0`) v raw deflate, zapsaný jako hex nebo Ascii85; všech 50 oken ze vzorku se podařilo přečíst.
+
+| Co | Podpora ve v1 (v závorce počet tabulek s prvkem v `<Forms>`) |
+|---|---|
+| Prvky | Form (42), Button (26), Label (22), ComboBox (12), Panel (9), Edit (8), Image (7), Splitter jako pevná mezera (5), TrackBar (3), ToggleBox (3), ProgressBar (3), CheckBox (3), ListBox (3), GroupBox (2), Memo (1), Timer (1) |
+| Vlastnosti | `Caption`, `Text`, `Left`, `Top`, `Width`, `Height`, `ClientWidth`, `ClientHeight`, `Align`, `Anchors`, `Visible`, `Enabled`, `TabOrder`, `Items`, `ItemIndex`, `Checked`, `Min`, `Max`, `Position`, `ReadOnly`, `MaxLength`, `Picture`, `Stretch` |
+| Události | `OnClick` (tlačítko 25), `OnClose`, `OnChange`, `OnDblClick`, `OnSelect`, `OnTimer` |
+| Funkce | `create*` pro uvedené prvky, `show`, `hide`, `close`, `closeCE` (ukončí jen skript), `getProperty`, `setProperty`, `component_findComponentByName`, starší `form_*`, `control_*`, `listbox_*`, `combobox_*` |
+
+Barvy, písma a styl okrajů se ignorují, okno má vzhled Stoparu. Nepodporovaný prvek nebo událost skončí chybou se jménem a místem. Mimo v1 zůstává menu, kreslení přes `Canvas`, `TreeView`, `ListView` a formuláře trainerů (`TTrainerForm`, 7 tabulek).
+
+- **Kreslení:** `stopar-lua` posílá jen popis okna a dostává události. Kreslí ho Stopar přes GPUI. Popis má limit počtu prvků, velikosti a obrázků.
+- **Zavření:** horní lištu kreslí Stopar a skript ji nezmění. Zavřít a „Stop script" fungují i při zaseknutém skriptu; `OnClose` zavření nezabrání.
+- **Proti napodobení:** okno má vždy pruh „Script window" s názvem tabulky, nikdy není modální, nepřekryje dotaz na souhlas ani jiný dialog Stoparu a nedostane jeho focus. Dotaz na souhlas se kreslí v hlavním okně, kam skript kreslit nemůže. Totéž platí pro `showMessage` a `messageDialog`.
+
+### Odhad pokrytí
+
+Ze 100 tabulek by Lua proběhla celá odhadem u **56**, bez oken u 31. Počítalo se staticky: skript nesmí volat žádnou globální funkci mimo seznam a jeho `<Forms>` nesmí mít prvek nebo událost mimo seznam. Nic se nespouštělo, u metod objektů se kontroloval jen výčet známých nepodporovaných a Auto Assembler se nehodnotil, takže jde spíš o horní odhad. Vzorek je zkreslený: 11 repozitářů a 71 tabulek z jediného z nich.
 
 **Knihovna:** `mlua` 0.12 (MIT) s přibalenou Lua 5.3 (MIT). Cheat Engine má v repozitáři Lua 5.3.0 a knihovny `lua53-64.dll`; verzi v nejnovějším uzavřeném vydání jsem neověřil. Luau má vlastní sandbox, ale nemá 64bit integer čísla a bitové operátory z 5.3, které skripty s adresami potřebují. `piccolo` nemá vydání od června 2024.
 
@@ -125,7 +144,8 @@ Malý program se známými hodnotami: HP jako int a float, pointer chain, kolís
 5. Disassembler, hex view, find what writes/accesses.
 6. Auto Assembler, injection, speedhack.
 7. Lua: proces se sandboxem, souhlas, funkce ze seznamu; testy úniku a zastavení nekonečné smyčky.
-8. Průchod na Forgive Me Father 2, screenshoty, README.
+8. Základní Lua okna: čtení `<Forms>`, prvky a události, testy zavření a napodobení dialogu.
+9. Průchod na Forgive Me Father 2, screenshoty, README.
 
 ## Hlavní rizika
 
@@ -134,7 +154,9 @@ Malý program se známými hodnotami: HP jako int a float, pointer chain, kolís
 | Práva u Protonu nefungují podle očekávání | ověřit v kroku 1, jinak helper pro všechny |
 | Injection rozbije Wine proces | testy na 64 i 32bit, vrácení původních bajtů |
 | Dialekt Auto Assembleru je široký | v1 podporuje vypsanou podmnožinu, jinak jasná chyba |
-| Lua pokryje málo tabulek | jasná chyba, okna jako první rozšíření po v1 |
+| Lua nepokryje všechny tabulky | jasná chyba, měření na větším a pestřejším vzorku před krokem 7 |
+| Okna vypadají jinak než v Cheat Enginu | rozměry a rozložení dodržet, styl ne; porovnat na oknech ze vzorku |
+| Skript napodobí dialog Stoparu | vlastní lišta, označení a zákaz modálních oken |
 | Cizí skript přes hru obejde sandbox | varování v dotazu, výchozí volba bez Lua |
 | GPUI změní API | přesné verze, UI oddělené od jádra |
 | Snapshoty zaberou moc místa | jen zapisovatelná paměť, komprese, limit |

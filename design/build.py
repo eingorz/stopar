@@ -120,7 +120,7 @@ def address_table():
         ("", 1, "script", "No reload", "", "Auto Assembler", "enabled", "t2"),
         ("", 1, "bad", "No recoil", "", "Auto Assembler", "Pattern not found in FMF2", "err"),
         ("", 0, False, "Save slot name", "??", "String[32]", "Unreadable", "err"),
-        ("", 0, "bad", "Weapon menu", "", "Lua script", "Needs createForm, not supported", "chg"),
+        ("", 0, "bad", "Weapon menu", "", "Lua script", "Needs createMenuItem, not supported", "chg"),
     ]
     out = []
     for c, d, st, name, a, ty, v, vc in rows:
