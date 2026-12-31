@@ -15,3 +15,5 @@
 Vše je v jednom okně s panely, které si pamatuje rozložení. Barvy mají pevný význam: modrá je focus, výběr, hlavní akce a freeze; jantarová změna nebo varování; červená chyba a breakpoint; zelená statická adresa a stav v pořádku. Vybraný řádek v panelu bez focusu je šedý. Pod 1240 px se skryje detail adresy a hledání se zmenší na ikonu.
 
 Prvky odpovídají GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. Vlastní kreslení potřebuje disassembler se šipkami skoků a hex view. Písma Inter a JetBrains Mono (OFL) jsou v `assets/fonts`.
+
+`logo/` obsahuje čtyři varianty loga (A až D), přehled je v `logo/overview.png`. Přegeneruje je `logo/build.py` (potřebuje fontTools).
