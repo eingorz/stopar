@@ -389,7 +389,40 @@ fn joined(first: Round, second: Round) -> Round {
 
 #[cfg(test)]
 mod tests {
-    use super::Relation::{self, *};
+    use super::{
+        Relation::{self, *},
+        *,
+    };
+    use crate::Config;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn a_search_ends_when_its_time_is_over() {
+        let config = Config { allowed_scripts: None, ..Config::default() };
+        let mut session = Session::new(config);
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let (sender, answer) = channel();
+        let plan = Plan {
+            instruction: "x".into(),
+            change: Changed,
+            value_type: ValueType::Number(crate::core::Kind::Bytes4),
+            value: None,
+            until: 1,
+            time: Duration::from_millis(300),
+        };
+        session.begin_guided(1, plan.clone(), sender.clone()).unwrap();
+        assert!(session.begin_guided(1, plan, sender).is_err(), "one at a time");
+        let begin = Instant::now();
+        while session.agents.guided.is_some() {
+            assert!(begin.elapsed() < Duration::from_secs(20));
+            session.guide();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(begin.elapsed() >= Duration::from_millis(290));
+        assert_eq!(answer.recv().unwrap().unwrap().end, End::Time);
+        // A scan that still ran has ended with it.
+        assert!(session.scan.idle().is_ok());
+    }
 
     /// All ways of two changes of a small number: what is true after both steps has to be allowed by the joined one.
     #[test]
