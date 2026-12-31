@@ -277,6 +277,15 @@ fn hook(kind: Kind, far: bool) -> Outcome {
     // Horké vlákno stojí v přepisovaných bajtech často, opakování to prověří.
     let site = rig.addr("hook_site");
     let code = alloc_code(&mut client, site, far)?;
+    // Každá alokace přeruší hlavní vlákno uprostřed Sleep; `runs` pak ověří, že dospalo.
+    for _ in 0..6 {
+        match alloc_code(&mut client, site, far) {
+            // U Wine32 je místa jen pár stránek.
+            Err(e) if e.is(FailKind::NoSpace) => break,
+            other => drop(other?),
+        }
+    }
+    runs(&rig)?;
     for round in 0..20 {
         let hook = install_at(&mut client, &mem, code, site, kind.bits, far)?;
         if round == 0 {

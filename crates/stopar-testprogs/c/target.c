@@ -90,13 +90,17 @@ THREAD(hot_thread) {
     return 0;
 }
 
+static void checked_sleep(int ms) {
+    u64 start = now_us();
+    sleep_ms(ms);
+    /* 1 ms rezerva na zrnitost Sleep ve Windows API */
+    if (now_us() - start < (u64)(ms - 1) * 1000) g_early_sleeps++;
+}
+
 THREAD(sleep_thread) {
     (void)arg;
     for (;;) {
-        u64 start = now_us();
-        sleep_ms(40);
-        /* 2 ms rezerva na zrnitost Sleep ve Windows API */
-        if (now_us() - start < 38000) g_early_sleeps++;
+        checked_sleep(40);
         g_sleeps++;
     }
     return 0;
@@ -133,7 +137,8 @@ int main(int argc, char **argv) {
         g_noise = rand();
         g_elapsed_us = now_us() - start;
         g_ticks++;
-        sleep_ms(2);
+        /* Do hlavního vlákna helper vkládá syscall, většinou právě uprostřed čekání. */
+        checked_sleep(5);
     }
     return 0;
 }

@@ -2,6 +2,10 @@
 //! a ty se ukážou jako přeskočené.
 use std::{env, path::Path, process::Command};
 
+/// Sekce zarovnané jako ve skutečných hrách. Wine je pak nečte přes mmap, ale kopíruje do anonymní
+/// paměti, takže v maps nemají jméno souboru.
+const ALIGN: &str = "-Wl,--file-alignment,512";
+
 fn main() {
     println!("cargo:rerun-if-changed=c");
     println!("cargo:rerun-if-changed=build.rs");
@@ -9,9 +13,9 @@ fn main() {
     let builds: [(&str, &str, &str, &[&str]); 5] = [
         ("LINUX64", "target64", "target.c", &["gcc", "-m64", "-O1", "-pthread"]),
         ("LINUX32", "target32", "target.c", &["gcc", "-m32", "-O1", "-pthread"]),
-        ("WIN64", "target64.exe", "target.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", "-O1"]),
-        ("WIN32", "target32.exe", "target.c", &["winegcc", "-b", "i386-windows", "-mwindows", "-O1"]),
-        ("LAUNCHER", "GameLauncher.exe", "launcher.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", "-O1"]),
+        ("WIN64", "target64.exe", "target.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", ALIGN, "-O1"]),
+        ("WIN32", "target32.exe", "target.c", &["winegcc", "-b", "i386-windows", "-mwindows", ALIGN, "-O1"]),
+        ("LAUNCHER", "GameLauncher.exe", "launcher.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", ALIGN, "-O1"]),
     ];
     // Windows varianty nemají konzoli, stejně jako hry.
     for (key, file, source, cmd) in builds {
