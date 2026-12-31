@@ -106,6 +106,7 @@ fn trials() -> Vec<Trial> {
         each("script_all_or_nothing", foreign, script::all_or_nothing);
         each("script_from_a_table_after_a_restart", foreign, script::from_a_table);
         each("script_killed_at_any_moment", foreign, script::killed_at_any_moment);
+        each("script_half_taken_back_keeps_its_memory", foreign, script::half_taken_back);
         each("speed_is_as_set_and_goes_away", foreign, speed::is_as_set);
         each("speed_changes_from_many_threads", foreign, speed::changes_from_many_threads);
         each("speed_with_scripts", foreign, speed::with_scripts);

@@ -56,6 +56,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const DENIED_GRACE: Duration = Duration::from_millis(200);
 /// How long to wait for threads to leave the bytes that are to be restored.
 const LEAVE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long the program runs at least between two attempts.
+const RETRY: Duration = Duration::from_millis(1);
 const SYSCALL_STOP: i32 = libc::SIGTRAP | 0x80;
 const PTRACE_SETSIGMASK: libc::c_uint = 0x420b;
 const PTRACE_GETSIGMASK: libc::c_uint = 0x420a;
@@ -155,7 +157,14 @@ pub enum Place {
 #[derive(Debug)]
 pub struct Stopped {
     tids: BTreeSet<i32>,
+    since: Instant,
+    /// Until when stacks may be searched.
+    search_until: Instant,
 }
+
+/// The game stands still at most this long because its stacks are searched, however many patches and threads there
+/// are. Mostly it takes far less than a millisecond; this is enough for more than a hundred megabytes.
+const MOST_SEARCH: Duration = Duration::from_millis(200);
 
 impl Drop for Stopped {
     fn drop(&mut self) {
@@ -179,7 +188,7 @@ pub fn stop(process: &Process) -> Result<Stopped> {
 fn stop_threads(process: &ProcDir) -> Result<Stopped> {
     let started = Instant::now();
     let deadline = started + STOP_TIMEOUT;
-    let mut stopped = Stopped { tids: BTreeSet::new() };
+    let mut stopped = Stopped { tids: BTreeSet::new(), since: started, search_until: started };
     loop {
         // `exec` in another thread ends a stopped one, or gives its ID to a running one.
         let known = stopped.tids.len();
@@ -220,7 +229,13 @@ fn stop_threads(process: &ProcDir) -> Result<Stopped> {
             break;
         }
     }
-    if stopped.tids.is_empty() { fail(FailKind::Gone, "process is gone") } else { Ok(stopped) }
+    if stopped.tids.is_empty() {
+        fail(FailKind::Gone, "process is gone")
+    } else {
+        // When stopping itself took long, because Wine held some thread, there is still a moment for the search.
+        stopped.search_until = (started + MOST_SEARCH).max(Instant::now() + MOST_SEARCH / 4);
+        Ok(stopped)
+    }
 }
 
 /// Returns `false` if the thread has ended meanwhile.
@@ -241,6 +256,13 @@ fn interrupt(tid: i32, deadline: Instant) -> Result<bool> {
 }
 
 impl Stopped {
+    /// Releases the threads and lets them run at least as long as they have stood still, before another attempt.
+    pub fn release_for_a_while(self, least: Duration) {
+        let stood = self.since.elapsed();
+        drop(self);
+        std::thread::sleep(stood.max(least));
+    }
+
     /// Performs `mmap` in the target.
     pub fn mmap(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, place: Place, size: u64) -> Result<u64> {
         const SYS_MMAP: u64 = 9;
@@ -356,7 +378,7 @@ impl Stopped {
         }
         let inside: Vec<_> = new.iter().map(Patched::inside).collect();
         let mut moved = Vec::new();
-        let search = Search::new(&inside);
+        let search = Search::new(&inside, self.search_until);
         for &tid in &self.tids {
             let regs = get_regs(tid)?;
             if search.contains(regs.rip) {
@@ -426,7 +448,7 @@ impl Stopped {
 
     /// Whether a thread runs in one of the ranges or may return there.
     pub fn uses(&self, mem: &Memory, maps: &[Mapping], ranges: &[Range<u64>]) -> bool {
-        let search = Search::new(ranges);
+        let search = Search::new(ranges, self.search_until);
         let mut threads = self.tids.iter().filter_map(|tid| get_regs(*tid).ok());
         threads.any(|regs| search.contains(regs.rip) || search.thread(mem, maps, &regs) != Leads::Nowhere)
     }
@@ -437,7 +459,9 @@ impl Stopped {
     /// restored, and one that is no longer in the program has nothing to restore.
     fn revert(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, patch: u32) -> Result<usize> {
         let changes = journal.of_patch(patch);
-        let (mut ours, mut done, mut failure) = (Vec::new(), 0, None);
+        // Somebody else's bytes are the least of the problems: what could not be read or written says more, and must
+        // not be hidden by them.
+        let (mut ours, mut done, mut failure, mut foreign) = (Vec::new(), 0, None, None);
         for (i, change) in &changes {
             let now = match mem.read_vec(change.addr, change.original().len()) {
                 Ok(now) => now,
@@ -459,7 +483,7 @@ impl Stopped {
                 done += 1;
             } else {
                 let message = format!("bytes at {:#x} were changed by someone else", change.addr);
-                failure = Some(Failure { kind: FailKind::Conflict, message });
+                foreign = Some(Failure { kind: FailKind::Conflict, message });
             }
         }
         let inside: Vec<_> = ours.iter().map(|(_, c)| c.inside()).collect();
@@ -479,7 +503,7 @@ impl Stopped {
             }
             fault("revert-halfway");
         }
-        failure.map_or(Ok(done), Err)
+        failure.or(foreign).map_or(Ok(done), Err)
     }
 
     /// Registers of all threads.
@@ -533,8 +557,7 @@ pub fn revert(target: &Target, journal: &Journal, id: u32) -> Result<()> {
             Err(e) if e.kind == FailKind::Busy && Instant::now() < deadline => {}
             result => return result.map(drop),
         }
-        drop(stopped);
-        std::thread::sleep(Duration::from_millis(1));
+        stopped.release_for_a_while(RETRY);
     }
 }
 
@@ -557,12 +580,11 @@ pub fn restore_all(target: &Target, journal: &Journal) -> (usize, Vec<String>) {
             Ok(maps) if !maps.is_empty() => maps,
             // Without the map, nobody knows what may be restored and where threads will return.
             result => {
-                drop(stopped);
                 if Instant::now() > deadline {
                     let why = result.err().map_or_else(|| "it is empty".into(), |e| e.to_string());
                     return (restored, vec![format!("the memory map of the program cannot be read: {why}")]);
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                stopped.release_for_a_while(RETRY);
                 continue;
             }
         };
@@ -582,11 +604,10 @@ pub fn restore_all(target: &Target, journal: &Journal) -> (usize, Vec<String>) {
                 Err(e) => failures.push(e),
             }
         }
-        drop(stopped);
         if !failures.iter().any(|e| e.kind == FailKind::Busy) || Instant::now() > deadline {
             return (restored, failures.into_iter().map(|e| e.message).collect());
         }
-        std::thread::sleep(Duration::from_millis(1));
+        stopped.release_for_a_while(RETRY);
     }
 }
 
@@ -811,6 +832,58 @@ mod tests {
         drop(stopped);
         assert_eq!(restore_all(&program.target, &journal), (1, Vec::new()));
         assert!(!journal.is_dirty() && program.target.is_alive());
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_read_is_not_hidden_by_foreign_bytes() {
+        let program = Program::start("hidden");
+        let (mem, at) = (&program.target.mem, program.scratch);
+        let journal = Journal::new().unwrap();
+        mem.write(at, &[1; 4]).unwrap();
+        let stopped = program.target.stop().unwrap();
+        let maps = || maps::read_in(&program.target.process.dir).unwrap();
+        let block = stopped.mmap(mem, &maps(), &journal, Place::Anywhere, 0x1000).unwrap();
+        for changes in [[change(block, 0, 9), change(at, 1, 9)], [change(at, 1, 9), change(block + 0x10, 0, 9)]] {
+            let id = stopped.patch(mem, &maps(), &journal, &changes).unwrap();
+            mem.write(at, &[7]).unwrap();
+            // The old map still has the block, so it counts as memory that cannot be read, and the other as code.
+            let mut old = maps();
+            old.retain(|m| m.contains(block));
+            let there = mem.read_vec(block, 0x1000).unwrap();
+            stopped.munmap(mem, &maps(), &journal, block, 0x1000).unwrap();
+            assert_ne!(stopped.revert(mem, &old, &journal, id).unwrap_err().kind, FailKind::Conflict);
+            for (slot, _) in journal.changes() {
+                journal.clear(slot);
+            }
+            mem.write(at, &[1; 4]).unwrap();
+            let again = stopped.mmap(mem, &maps(), &journal, Place::Free(block), 0x1000).unwrap();
+            assert_eq!(again, block);
+            mem.write(block, &vec![0; there.len()]).unwrap();
+        }
+    }
+
+    #[test]
+    fn all_patches_together_hold_the_program_only_for_a_while() {
+        let program = Program::start("deadline");
+        let (mem, at) = (&program.target.mem, program.scratch);
+        let journal = Journal::new().unwrap();
+        mem.write(at, &[1; 8]).unwrap();
+        let mut stopped = program.target.stop().unwrap();
+        let maps = maps::read_in(&program.target.process.dir).unwrap();
+        let first = stopped.patch(mem, &maps, &journal, &[change(at, 1, 9)]).unwrap();
+        let second = stopped.patch(mem, &maps, &journal, &[change(at + 4, 1, 9)]).unwrap();
+        // It has stood still for so long that nothing more may be searched, whichever patch it is.
+        stopped.since = Instant::now().checked_sub(MOST_SEARCH).unwrap();
+        stopped.search_until = Instant::now();
+        for id in [first, second] {
+            assert_eq!(stopped.revert(mem, &maps, &journal, id).unwrap_err().kind, FailKind::Busy);
+        }
+        // Then it runs for as long, and the next attempt has its whole time again.
+        let start = Instant::now();
+        stopped.release_for_a_while(RETRY);
+        assert!(start.elapsed() >= MOST_SEARCH);
+        assert_eq!(restore_all(&program.target, &journal), (2, Vec::new()));
+        assert_eq!(mem.read_array(at).unwrap(), [1; 8]);
     }
 
     #[test]

@@ -3,10 +3,7 @@
 //! Anything that looks like such an address counts. A false alarm only means that a change waits or that memory
 //! is not freed, while a missed one would crash the game.
 
-use std::{
-    ops::Range,
-    time::{Duration, Instant},
-};
+use std::{ops::Range, time::Instant};
 use stopar_target::{Mapping, Memory};
 
 /// How much of a stack is read at once.
@@ -93,11 +90,8 @@ fn top(at: u64, wide: bool) -> u64 {
 }
 
 impl Search {
-    /// Longer than this, the game must not stand still because of it. Mostly it takes far less than a millisecond;
-    /// this is enough for more than a hundred megabytes.
-    const MOST: Duration = Duration::from_millis(200);
-
-    pub fn new(ranges: &[Range<u64>]) -> Self {
+    /// The deadline belongs to the whole time for which the game stands still, see `Stopped`.
+    pub fn new(ranges: &[Range<u64>], deadline: Instant) -> Self {
         let mut ranges: Vec<_> = ranges.iter().filter(|r| !r.is_empty()).cloned().collect();
         ranges.sort_unstable_by_key(|r| r.start);
         // Overlapping ones are joined, so that the ends are sorted as well.
@@ -108,7 +102,7 @@ impl Search {
             }
             joined
         });
-        Self { ranges, deadline: Instant::now() + Self::MOST }
+        Self { ranges, deadline }
     }
 
     pub fn contains(&self, value: u64) -> bool {
@@ -247,7 +241,13 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use stopar_target::maps;
+
+    fn soon() -> Instant {
+        // The tests are not optimized, so they get more time.
+        Instant::now() + Duration::from_secs(60)
+    }
 
     /// A stack of this process: `size` bytes of which only the last `used` are there.
     fn stack(size: usize, used: usize) -> Range<u64> {
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn many_ranges_are_searched_like_one_by_one() {
         let ranges = [50..60, 10..20, 15..30, 0..0, 70..71, 60..62];
-        let search = Search::new(&ranges);
+        let search = Search::new(&ranges, soon());
         for value in 0..100 {
             assert_eq!(search.contains(value), ranges.iter().any(|r| r.contains(&value)), "{value}");
         }
@@ -306,7 +306,7 @@ mod tests {
         let pid = std::process::id() as i32;
         let (mem, maps) = (Memory::open(pid).unwrap(), maps::read(pid).unwrap());
         let (code, far) = (0x40_1000..0x40_2000, 0x1_4000_0000..0x1_4000_1000);
-        let leads = |ranges: &[Range<u64>]| Search::new(ranges).thread(&mem, &maps, &regs);
+        let leads = |ranges: &[Range<u64>]| Search::new(ranges, soon()).thread(&mem, &maps, &regs);
         assert_eq!(leads(&[code.clone(), far.clone()]), Leads::Inside, "a range above 4 GB hides the other one");
         assert_eq!(leads(&[far.clone(), 0x50_0000..0x50_1000]), Leads::Nowhere);
         assert_eq!(leads(&[far.clone(), far.start + 0x5000..far.end + 0x5000]), Leads::Nowhere);
@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn what_lies_below_the_top_of_a_stack_does_not_count() {
         let mem = Memory::open(std::process::id() as i32).unwrap();
-        let search = Search::new(std::slice::from_ref(&(0x95_1009..0x95_100e)));
+        let search = Search::new(std::slice::from_ref(&(0x95_1009..0x95_100e)), soon());
         let used = stack(0x2000, 0x2000);
         // The upper half of the first address is in use, the lower one is left from before.
         let at = used.start + 0x1000;
@@ -337,9 +337,7 @@ mod tests {
         let pid = std::process::id() as i32;
         let mem = Memory::open(pid).unwrap();
         let code = 0x1234_5678_9000..0x1234_5678_9100;
-        // The tests are not optimized, so they get more time.
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let search = || Search { deadline, ..Search::new(std::slice::from_ref(&code)) };
+        let search = || Search::new(std::slice::from_ref(&code), soon());
         // Longer than most, and in use up to its start.
         let long = stack(32 << 20, 32 << 20);
         put(long.end - 64, code.start + 5);

@@ -306,6 +306,24 @@ pub fn all_or_nothing(kind: Kind) -> Outcome {
     runs(&u.rig)
 }
 
+/// Somebody else changes a byte that a script has written. The jump then stays, and so must the code behind it.
+pub fn half_taken_back(kind: Kind) -> Outcome {
+    let mut u = start(kind)?;
+    let site = u.rig.addr("hook_site");
+    let key = u.create(site, "No damage", without_damage)?;
+    let before = memory_of_scripts(&u.rig)?;
+    u.on(key)?;
+    let during = memory_of_scripts(&u.rig)?;
+    ensure!(u.rig.mem.read_array::<6>(site)?[5] == 0x90, "no filling behind the jump");
+    // Never run, because the jump lies before it.
+    u.rig.mem.write(site + 5, &[0xcc])?;
+    let notes = u.off_with_notes(key)?;
+    ensure!(notes.first().is_some_and(|n| n.contains("Somebody else")), "{notes:?}");
+    ensure!(memory_of_scripts(&u.rig)? == during, "memory was freed that the game jumps to, {before} before");
+    u.hp_stays()?;
+    runs(&u.rig)
+}
+
 /// A script from a file: it needs a permission for exactly its text, and works again after a restart.
 pub fn from_a_table(kind: Kind) -> Outcome {
     let mut u = start(kind)?;

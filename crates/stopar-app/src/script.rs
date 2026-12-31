@@ -311,8 +311,12 @@ impl From<stopar_target::Error> for Failed {
 pub(crate) fn when_free<T>(mut attempt: impl FnMut() -> stopar_helper::Result<T>) -> stopar_helper::Result<T> {
     let deadline = Instant::now() + LEAVE_CODE;
     loop {
+        let started = Instant::now();
         match attempt() {
-            Err(e) if e.is(FailKind::Busy) && Instant::now() < deadline => thread::sleep(Duration::from_millis(2)),
+            // The game has stood still for a part of that, so it runs for as long now.
+            Err(e) if e.is(FailKind::Busy) && Instant::now() < deadline => {
+                thread::sleep(started.elapsed().max(Duration::from_millis(2)));
+            }
             result => return result,
         }
     }
@@ -479,7 +483,15 @@ impl Scripts {
             let line = linked.chunks.last().map_or(1, |c| c.line);
             return most(line, format!("a script can change at most {MAX_CHANGES} places outside of its memory"));
         }
-        let patch = if changes.is_empty() { None } else { Some(when_free(|| client.patch_all(changes.clone()))?) };
+        let patch = match changes.is_empty() {
+            true => None,
+            false => Some(when_free(|| client.patch_all(changes.clone())).inspect_err(|_| {
+                if !is_untouched(&changes, |addr, len| view.memory.read_vec(addr, len).ok()) {
+                    // A part of the changes could not be taken back, so the game may still jump to the memory.
+                    blocks.clear();
+                }
+            })?),
+        };
         for name in known.keys().filter(|name| self.shared.contains_key(*name)) {
             view.places.add_symbol(Symbol { owner: None, name: name.clone(), addr: known[name] });
         }
@@ -513,6 +525,8 @@ impl Scripts {
         // First of all, so that Lua does not write to it from now on.
         view.places.forget_memory(|owner| owner == job.key);
         let mut notes = Vec::new();
+        // Whether nothing leads to its memory any more.
+        let mut whole = true;
         // Before anything is put back: `[DISABLE]` may read the bytes that enabling has left.
         let link = |r: Resolved| r.link(&Known::new(), view).map_err(|problems| place.place(problems));
         let linked = match resolved.and_then(link) {
@@ -531,6 +545,8 @@ impl Scripts {
             match client.revert(patch) {
                 Ok(()) => {}
                 Err(e) if e.is(FailKind::Conflict) => {
+                    // Perhaps only what lies behind a jump of ours is different.
+                    whole = false;
                     notes.push("Somebody else has changed the same code, so a part of it was left as it is.".into());
                 }
                 Err(e) => {
@@ -570,7 +586,7 @@ impl Scripts {
         let freed = linked.deallocated.contains(&None)
             || !enabled.allocated.is_empty()
                 && enabled.allocated.iter().all(|name| linked.deallocated.iter().flatten().any(|n| n == name));
-        if freed && !enabled.has_calls {
+        if freed && whole && !enabled.has_calls {
             for block in &enabled.memory {
                 match client.as_deref_mut().map(|c| c.free(block.start)) {
                     Some(Ok(())) => view.places.keep_symbols(|s| !block.contains(&s.addr)),
@@ -582,6 +598,11 @@ impl Scripts {
         }
         Ok(notes)
     }
+}
+
+/// Whether every place holds what it did before the changes.
+fn is_untouched(changes: &[Change], read: impl Fn(u64, usize) -> Option<Vec<u8>>) -> bool {
+    changes.iter().all(|c| read(c.addr, c.expect.len()).as_ref() == Some(&c.expect))
 }
 
 /// Splits bytes that are to be replaced into changes for the helper.
@@ -711,6 +732,15 @@ mod tests {
         let hidden = View { hidden: vec![start], ..view };
         assert!(hidden.scan(&Area::Everywhere, &exact(&[9, 8])).unwrap().is_empty());
         assert!(hidden.scan(&Area::Module("game.exe".into()), &exact(&[9, 8])).is_err());
+    }
+
+    #[test]
+    fn a_patch_that_was_only_half_taken_back_is_noticed() {
+        let change = |addr| Change { addr, expect: vec![1; 4], new: vec![2; 4], moves: Vec::new() };
+        let changes = [change(0x10), change(0x20)];
+        assert!(is_untouched(&changes, |_, len| Some(vec![1; len])));
+        assert!(!is_untouched(&changes, |addr, len| Some(vec![if addr == 0x20 { 2 } else { 1 }; len])));
+        assert!(!is_untouched(&changes, |addr, len| (addr == 0x10).then(|| vec![1; len])));
     }
 
     #[test]

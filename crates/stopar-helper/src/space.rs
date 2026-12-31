@@ -159,11 +159,10 @@ fn wait_until_left(target: &Target, range: &Range<u64>) -> Result<Stopped> {
         if !stopped.uses(&target.mem, &maps, std::slice::from_ref(range)) {
             return Ok(stopped);
         }
-        drop(stopped);
         if Instant::now() > deadline {
             return fail(FailKind::Busy, "a thread may still run in the memory");
         }
-        std::thread::sleep(Duration::from_millis(1));
+        stopped.release_for_a_while(Duration::from_millis(1));
     }
 }
 

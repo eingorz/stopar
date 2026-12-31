@@ -117,11 +117,10 @@ fn send_threads(target: &Target, gate: u64, function: u64, size: u64) -> Result<
         take_back(mem, gate, &stopped.registers())?;
         // A thread sent there before may still be on its way back.
         if stopped.uses(mem, &[], std::slice::from_ref(&page)) {
-            drop(stopped);
             if Instant::now() > deadline {
                 return fail(FailKind::NoSpace, "an earlier request for memory has not finished yet");
             }
-            std::thread::sleep(PAUSE);
+            stopped.release_for_a_while(PAUSE);
             continue;
         }
         let threads = stopped.registers();
