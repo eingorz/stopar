@@ -28,7 +28,7 @@ The question before Lua (08) differs from its design in these points: adding cod
 
 Everything is in one window with panels that remember their layout. Colors have a fixed meaning: blue is focus, selection, the main action and freezing; amber a change or a warning; red an error and a breakpoint; green a static address and a state that is all right. A selected row in a panel without focus is grey. Below 1240 px the address detail is hidden and search shrinks to an icon.
 
-The elements match GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. The disassembler with jump arrows and the hex view need custom drawing. The Inter and JetBrains Mono fonts (OFL) are in `assets/fonts`.
+The elements match GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. The disassembler with jump arrows and the hex view need custom drawing. The Inter and JetBrains Mono fonts (OFL) are in `assets/fonts`. Hinting was removed from the Inter files, because it distorts small text.
 
 `logo/` contains the Stopar mark and the logotype in light, dark and single-color variants. `logo/build.py` regenerates them together with the app icon `assets/icon.svg` (needs fontTools).
 
