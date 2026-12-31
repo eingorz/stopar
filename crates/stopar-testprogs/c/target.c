@@ -176,6 +176,74 @@ static void wait_a_bit(void) {
     while (sem_timedwait(&semaphore, &until) && errno == EINTR) {}
 }
 #endif
+/* What is unusual about waits, for the code that changes the speed. The results are numbers in g_checked. */
+static volatile u64 g_checked[12];
+#ifndef _WIN32
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
+static pthread_mutex_t g_check_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_check_cond = PTHREAD_COND_INITIALIZER;
+static sem_t g_check_semaphore;
+static volatile u64 g_released;
+
+/* Runs when the thread leaves the function, also when it is cancelled, like a destructor in C++. */
+static void release(pthread_mutex_t **mutex) {
+    pthread_mutex_unlock(*mutex);
+    __sync_fetch_and_add(&g_released, 1);
+}
+
+static void *cancelled(void *how) {
+    static pthread_mutex_t mutexes[3] = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER};
+    pthread_mutex_t *mutex __attribute__((cleanup(release))) = &mutexes[(size_t)how];
+    struct timespec until;
+    pthread_mutex_lock(mutex);
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 1000;
+    if (how == (void *)0) while (!pthread_cond_timedwait(&g_check_cond, mutex, &until)) {}
+    else if (how == (void *)1) while (sem_timedwait(&g_check_semaphore, &until)) {}
+    else for (;;) sleep(1000);
+    return mutex;
+}
+
+static void check_waits(void) {
+    /* A time of the wall clock that was over long ago, but larger than any time since the start of the system. */
+    struct timespec old = {900000000, 0}, half = {500000000, 0};
+    struct itimerspec alarm = {{0, 0}, {0, 0}}, left;
+    pthread_t threads[3];
+    static int word;
+    size_t i;
+    int fd = timerfd_create(CLOCK_REALTIME, 0);
+    g_released = 0;
+    pthread_mutex_lock(&g_check_mutex);
+    g_checked[0] = sem_timedwait(&g_check_semaphore, &old) == -1 && errno == ETIMEDOUT;
+    g_checked[1] = pthread_mutex_timedlock(&g_check_mutex, &half) == ETIMEDOUT;
+    g_checked[2] = pthread_cond_timedwait(&g_check_cond, &g_check_mutex, &old) == ETIMEDOUT;
+    g_checked[3] = syscall(SYS_futex, &word, FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME, 0, &old, NULL, -1) == -1 && errno == ETIMEDOUT;
+    pthread_mutex_unlock(&g_check_mutex);
+    /* As good as never: seventeen years, and the last second a small number can hold. */
+    clock_gettime(CLOCK_REALTIME, &old);
+    alarm.it_value.tv_sec = 2147483647;
+    g_checked[4] = !timerfd_settime(fd, TFD_TIMER_ABSTIME, &alarm, NULL) && !timerfd_gettime(fd, &left)
+        && left.it_value.tv_sec > 100000000;
+    alarm.it_value.tv_sec = old.tv_sec + 300000000 < 2147483000 ? old.tv_sec + 300000000 : 2147483000;
+    /* Nine years are still one at ten times the speed. */
+    g_checked[5] = !timerfd_settime(fd, TFD_TIMER_ABSTIME, &alarm, NULL) && !timerfd_gettime(fd, &left)
+        && left.it_value.tv_sec > 20000000;
+    close(fd);
+    for (i = 0; i < 3; i++) pthread_create(&threads[i], NULL, cancelled, (void *)i);
+    usleep(100000);
+    for (i = 0; i < 3; i++) pthread_cancel(threads[i]);
+    for (i = 0; i < 3; i++) {
+        void *result;
+        pthread_join(threads[i], &result);
+        g_checked[6] += result == PTHREAD_CANCELED;
+    }
+    g_checked[7] = g_released;
+}
+#else
+static void check_waits(void) {}
+#endif
 static volatile u64 g_time[8] __attribute__((aligned(64)));
 static volatile u64 g_backwards;
 /* How many times the thread below has waited, and the longest wait by the clock of the program. */
@@ -243,7 +311,7 @@ static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' 
 static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
 static volatile int g_action;
 static volatile int g_actions;
-enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6 };
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6, CHECK_WAITS = 7 };
 static char **g_argv;
 
 /* Four pages, the last one read-only. An int crosses the border of the first two pages and
@@ -377,6 +445,8 @@ static void act(void) {
 #endif
         );
         for (i = 0; i < POKERS; i++) SPAWN(poke_thread);
+    } else if (action == CHECK_WAITS) {
+        check_waits();
     } else if (action == USE_UP_MEMORY) {
         use_up_memory();
     } else if (action == FREE_MEMORY && g_doomed) {
@@ -521,6 +591,7 @@ int main(int argc, char **argv) {
            "poke_copy=%llx poke_call=%llx ",
            addr(&g_hot_hp), addr(&g_hot_every), addr(&g_poked[4]), addr(&g_pokers), addr(&g_call), addr(poke_write), addr(poke_read),
            addr(poke_add), addr(poke_copy), addr(poke_call));
+    fprintf(report, "checked=%llx ", addr(g_checked));
     fprintf(report, "time=%llx backwards=%llx waits=%llx longest_wait=%llx ", addr(g_time), addr(&g_backwards),
            addr(&g_waits), addr(&g_longest_wait));
     fprintf(report, "player_health=%llx shown_health=%llx world=%llx engine=%llx object=%llx .\n",

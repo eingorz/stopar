@@ -11,8 +11,8 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = env::var("OUT_DIR").unwrap();
     let builds: [(&str, &str, &str, &[&str]); 5] = [
-        ("LINUX64", "target64", "target.c", &["gcc", "-m64", "-O1", "-pthread"]),
-        ("LINUX32", "target32", "target.c", &["gcc", "-m32", "-O1", "-pthread"]),
+        ("LINUX64", "target64", "target.c", &["gcc", "-m64", "-O1", "-pthread", "-fexceptions"]),
+        ("LINUX32", "target32", "target.c", &["gcc", "-m32", "-O1", "-pthread", "-fexceptions"]),
         ("WIN64", "target64.exe", "target.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", ALIGN, "-O1"]),
         ("WIN32", "target32.exe", "target.c", &["winegcc", "-b", "i386-windows", "-mwindows", ALIGN, "-O1"]),
         ("LAUNCHER", "GameLauncher.exe", "launcher.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", ALIGN, "-O1"]),

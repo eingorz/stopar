@@ -12,34 +12,33 @@ fn main() {
     let out = env::var("OUT_DIR").unwrap();
     let compiler = env::var("CC").unwrap_or_else(|_| "cc".into());
     for (bits, processor) in [("64", "x86-64"), ("32", "i686")] {
-        let file = Path::new(&out).join(format!("speed{bits}.elf"));
-        let result = Command::new(&compiler)
-            .args([&format!("-m{bits}"), &format!("-march={processor}")])
-            .args([
-                "-O2",
-                "-std=gnu11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-ffreestanding",
-                "-fPIC",
-                "-fvisibility=hidden",
-            ])
-            // Registers for vectors belong to the function that asks for the time.
-            .args(["-mgeneral-regs-only", "-fno-stack-protector", "-fcf-protection=none", "-fno-jump-tables"])
-            .args(["-fno-asynchronous-unwind-tables", "-fno-tree-loop-distribute-patterns"])
-            .args(["-nostdlib", "-static", "-no-pie", "-Wl,-T,c/payload.ld", "-Wl,--build-id=none"])
-            .args(["-Wl,-z,noexecstack", "c/speed.c", "-o"])
-            .arg(&file)
-            .output();
-        let error = match result {
-            Ok(result) if result.status.success() => {
-                let image = image(&fs::read(&file).unwrap()).expect("the linker writes ELF");
-                fs::write(file.with_extension("bin"), image).unwrap();
+        let build = |place: &str| -> Result<Vec<u8>, String> {
+            let file = Path::new(&out).join(format!("speed{bits}-{place}.elf"));
+            let result = Command::new(&compiler)
+                .args([&format!("-m{bits}"), &format!("-march={processor}")])
+                .args(["-O2", "-std=gnu11", "-Wall", "-Wextra", "-Werror"])
+                .args(["-ffreestanding", "-fPIC", "-fvisibility=hidden"])
+                // Registers for vectors belong to the function that asks for the time.
+                .args(["-mgeneral-regs-only", "-fno-stack-protector", "-fcf-protection=none", "-fno-jump-tables"])
+                .args(["-fasynchronous-unwind-tables", "-fno-tree-loop-distribute-patterns"])
+                .args(["-nostdlib", "-static", "-no-pie", "-Wl,-T,c/payload.ld", "-Wl,--build-id=none"])
+                .args([&format!("-Wl,--defsym=PLACE={place}"), "-Wl,-z,noexecstack", "c/speed.c", "-o"])
+                .arg(&file)
+                .output()
+                .map_err(|e| format!("{compiler}: {e}"))?;
+            if !result.status.success() {
+                return Err(String::from_utf8_lossy(&result.stderr).into_owned());
+            }
+            Ok(image(&fs::read(&file).unwrap()).expect("the linker writes ELF"))
+        };
+        // The same bytes for two places mean that nothing in them is an address.
+        let error = match (build("0"), build("0x10000000")) {
+            (Ok(code), Ok(elsewhere)) if code == elsewhere => {
+                fs::write(Path::new(&out).join(format!("speed{bits}.bin")), code).unwrap();
                 continue;
             }
-            Ok(result) => String::from_utf8_lossy(&result.stderr).into_owned(),
-            Err(e) => format!("{compiler}: {e}"),
+            (Ok(_), Ok(_)) => "the code depends on where it lies, because it contains an address".into(),
+            (Err(e), _) | (_, Err(e)) => e,
         };
         eprintln!("A C compiler for x86-64 is needed (GCC). Building the {bits}-bit code for games failed:\n{error}");
         exit(1);

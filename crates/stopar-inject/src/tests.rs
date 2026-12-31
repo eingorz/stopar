@@ -52,6 +52,7 @@ impl Loaded {
             (8, libc::pthread_cond_timedwait as *const ()),
             (10, libc::sem_timedwait as *const ()),
             (22, libc::syscall as *const ()),
+            (23, libc::timerfd_settime as *const ()),
         ];
         for (hook, function) in originals {
             loaded.write(at::ORIGINAL + hook * 8, &(function as u64).to_le_bytes());
@@ -127,7 +128,7 @@ fn the_code_has_all_hooks() {
     for (bits, wide) in [(64, false), (32, true)] {
         let payload = Payload::for_bits(bits);
         for hook in 0..HOOKS {
-            let expected = hook <= 30 || wide && (32..=55).contains(&hook) && ![38, 39, 54].contains(&hook);
+            let expected = hook <= 31 || wide && (32..=55).contains(&hook) && ![38, 39, 54].contains(&hook);
             assert_eq!(payload.hook(hook).is_some(), expected, "{bits} {hook}");
             assert!(payload.hook(hook).is_none_or(|at| at > 0 && at < payload.data()));
         }
@@ -329,6 +330,35 @@ fn waits_follow_the_time_of_the_game() {
         assert_eq!(sem_timedwait(&mut semaphore, &spec(loaded.clock_gettime(0) + SECOND)), 0);
         assert_eq!(nanosleep(&libc::timespec { tv_sec: 0, tv_nsec: SECOND }, ptr::null_mut()), -1);
         assert_eq!(*libc::__errno_location(), libc::EINVAL);
+    }
+}
+
+#[test]
+fn an_alarm_that_is_as_good_as_never_stays_one() {
+    let loaded = Loaded::new();
+    let mut setter = Setter::new(&loaded);
+    // SAFETY: the hook has the signature of the original function, and all pointers are to valid variables.
+    unsafe {
+        let settime: extern "C" fn(i32, i32, *const libc::itimerspec, *mut libc::itimerspec) -> i32 =
+            std::mem::transmute(loaded.hook(23));
+        let fd = libc::timerfd_create(libc::CLOCK_REALTIME, 0);
+        assert!(fd >= 0);
+        for times in [0.1, 10.] {
+            setter.set(speed(times));
+            thread::sleep(Duration::from_millis(5));
+            // An hour, and then up to what the largest number of nanoseconds holds.
+            for years in [0i64, 9, 11, 50, 200] {
+                let mut spec: libc::itimerspec = std::mem::zeroed();
+                let wanted = years * 31_536_000 + 3600;
+                spec.it_value.tv_sec = loaded.clock_gettime(0) / SECOND + wanted;
+                assert_eq!(settime(fd, libc::TIMER_ABSTIME, &spec, ptr::null_mut()), 0);
+                libc::timerfd_gettime(fd, &mut spec);
+                let left = spec.it_value.tv_sec as f64;
+                let expected = if years > 10 { wanted as f64 } else { wanted as f64 / times };
+                assert!((left / expected - 1.).abs() < 0.05, "{years} years at {times}: {left} instead of {expected}");
+            }
+        }
+        libc::close(fd);
     }
 }
 

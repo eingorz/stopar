@@ -57,7 +57,7 @@ struct data {
     u8 active;      /* the valid record */
     u8 active_list; /* the valid list of ranges */
     u8 wide;        /* the functions in `now` and `sleep` take 64-bit seconds */
-    u8 unused0;
+    u8 framed;      /* the tables for unwinding are registered */
     u32 owner;      /* which Stopar sets the speed */
     u64 now;        /* clock_gettime, without a hook */
     u64 sleep;      /* clock_nanosleep, without a hook */
@@ -66,6 +66,9 @@ struct data {
     u64 pages[3];   /* jumps to the hooks, for a Stopar that comes later */
     u8 used[64];    /* which hooks the game has called */
     u64 original[64];
+    u64 open;       /* dlopen */
+    u64 find;       /* dlsym */
+    u64 unused[6];
     struct last last[16];
     struct list lists[4];
     struct record records[256];
@@ -81,7 +84,7 @@ extern struct data data __attribute__((visibility("hidden")));
     X(16, rwlock_clockrdlock) X(17, rwlock_clockwrlock) X(18, timedjoin) X(19, clockjoin) \
     X(20, cnd_timedwait) X(21, mtx_timedlock) X(22, syscall) X(23, timerfd_settime) \
     X(24, nt_counter) X(25, tick32_nt) X(26, tick32_kernel32) X(27, tick32_kernelbase) \
-    X(28, tick64_kernel32) X(29, tick64_kernelbase) X(30, nt_delay)
+    X(28, tick64_kernel32) X(29, tick64_kernelbase) X(30, nt_delay) X(31, cancel)
 #define HOOKS_WIDE(X) \
     X(32, clock_gettime) X(33, gettimeofday) X(34, time) X(35, timespec_get) \
     X(36, nanosleep) X(37, clock_nanosleep) \
@@ -207,6 +210,9 @@ struct wide { i64 sec; i32 part, unused; };
 enum { MOST_SECONDS = 1 << 30 };
 #define VALID(t, unit) ((t)->sec >= 0 && (u64)(t)->sec < 8ULL * MOST_SECONDS && (t)->part >= 0 && (t)->part < (unit))
 #define LOAD(t) ((i64)(t)->sec * SECOND + (t)->part)
+#define SMALL(t) (sizeof((t)->sec) == 4)
+/* A time so far away that a slow speed would take it out of all bounds: ten years. */
+#define FAR_AWAY (315360000LL * SECOND)
 #define STORE(t, ns) do { \
         u32 part_; \
         (t)->sec = divide((u64)(ns), SECOND, &part_); \
@@ -291,26 +297,37 @@ static i32 sleep_until(i32 clock, i64 until, i64 *left) {
 /* What a function does when its time runs out. */
 enum { CODE, CODE_OR_WAKE, ERRNO, ERRNO_OR_WAKE };
 
-/* A wait for something until a time of the game. `at` is the position of the time among the arguments. When the
+/* Most functions say which clock they mean. For the others, the size of the time tells: no monotonic clock gets that
+ * far, and the wall clock is always there, except in a time that was over long ago. */
+enum { GUESS = -1 };
+#define GUESSED(t) ((t)->sec > 1000000000 ? 0 : 1)
+
+/* A wait for something until a time of the game on `clock`. `at` is the position of the time among the arguments. When the
  * short wait ends too early, functions that may wake up without a reason do so: the game checks what it waits
  * for, and nothing that happened between two waits is lost. The others wait again. */
 #define WAIT(name, type) \
-    static long name(uptr function, long a, long b, long c, u32 at, u32 style, i32 code, struct type *time) { \
-        /* No monotonic clock gets that far, and the wall clock is always there. */ \
+    static long name(uptr function, long a, long b, long c, u32 at, u32 style, i32 code, i32 clock, struct type *time) { \
         i64 until = LOAD(time); \
-        i32 clock = time->sec > 1000000000 ? 0 : 1; \
-        i32 line = line_of(clock); \
+        u32 guessed = clock == GUESS; \
+        i32 line; \
+        if (guessed) clock = GUESSED(time); \
+        line = line_of(clock); \
         for (;;) { \
             struct moment m = moment(clock, line); \
             struct type t = *time; \
+            i64 step = next_step(&m, until); \
             long result; \
-            STORE(&t, next_step(&m, until)); \
+            STORE(&t, step); \
             if (at == 1) result = ((i32(*)(long, struct type *))function)(a, &t); \
             else if (at == 2) result = ((i32(*)(long, long, struct type *))function)(a, b, &t); \
             else if (at == 3) result = ((i32(*)(long, long, long, struct type *))function)(a, b, c, &t); \
             else result = 0; \
             if (style == ERRNO ? result != -1 || *error() != code : result != code) return result; \
-            if (m.game >= until || moment(clock, line).game >= until) return result; \
+            if (m.game >= until) return result; \
+            m = moment(clock, line); \
+            if (m.game >= until) return result; \
+            /* The time was over before it could be by this clock, so the wait is for another one and really over. */ \
+            if (guessed && m.real + SECOND / 1000 < step) return result; \
             if (style == CODE_OR_WAKE) return 0; \
         } \
     }
@@ -321,9 +338,8 @@ WAIT(wait_wide, wide)
 
 /* A futex with a time at which to stop. */
 #define FUTEX(name, type) \
-    static long name(long n, long a, long b, long c, struct type *time, long e, long f) { \
+    static long name(long n, long a, long b, long c, struct type *time, long e, long f, i32 clock) { \
         i64 until = LOAD(time); \
-        i32 clock = time->sec > 1000000000 ? 0 : 1; \
         struct moment m = moment(clock, line_of(clock)); \
         struct type t = *time; \
         long result; \
@@ -344,14 +360,21 @@ HOOK long hook_syscall(long n, long a, long b, long c, long d, long e, long f) {
 #else
     enum { FUTEX_CALL = 240, FUTEX_WIDE = 422 };
 #endif
-    enum { WAIT_BITSET = 9, WAITV = 449 };
+    enum { WAIT_BITSET = 9, WAITV = 449, REAL_FLAG = 256 };
+    i32 clock = b & REAL_FLAG ? 0 : 1;
     if (n == FUTEX_CALL && (b & 127) == WAIT_BITSET && d && VALID((struct narrow *)d, SECOND))
-        return futex_narrow(n, a, b, c, (struct narrow *)d, e, f);
+        return futex_narrow(n, a, b, c, (struct narrow *)d, e, f, clock);
+    /* Any other clock is an error, which the system reports. */
+    if (n == WAITV && d && (e == 0 || e == 1)) {
 #ifdef __x86_64__
-    if (n == WAITV && d && VALID((struct narrow *)d, SECOND)) return futex_narrow(n, a, b, c, (struct narrow *)d, e, f);
+        if (VALID((struct narrow *)d, SECOND)) return futex_narrow(n, a, b, c, (struct narrow *)d, e, f, (i32)e);
 #else
-    if ((n == WAITV || (n == FUTEX_WIDE && (b & 127) == WAIT_BITSET)) && d && VALID((struct wide *)d, SECOND))
-        return futex_wide(n, a, b, c, (struct wide *)d, e, f);
+        if (VALID((struct wide *)d, SECOND)) return futex_wide(n, a, b, c, (struct wide *)d, e, f, (i32)e);
+#endif
+    }
+#ifndef __x86_64__
+    if (n == FUTEX_WIDE && (b & 127) == WAIT_BITSET && d && VALID((struct wide *)d, SECOND))
+        return futex_wide(n, a, b, c, (struct wide *)d, e, f, clock);
 #endif
     return ORIGINAL(22, long (*)(long, long, long, long, long, long, long))(n, a, b, c, d, e, f);
 }
@@ -425,38 +448,38 @@ HOOK long hook_syscall(long n, long a, long b, long c, long d, long e, long f) {
         if (result == EINTR && rest) STORE(rest, left); \
         return result; \
     } \
-    /* The functions below give up at a time that the game has computed from its own. */ \
+    /* The functions below give up at a time that the game has computed from its own, mostly by the wall clock. */ \
     HOOK i32 P##cond_timedwait(long cond, long mutex, struct T *time) { \
         ENTER(H + 8, ORIGINAL(H + 8, i32(*)(long, long, struct T *))(cond, mutex, time)); \
         if (!VALID(time, SECOND)) return ORIGINAL(H + 8, i32(*)(long, long, struct T *))(cond, mutex, time); \
-        return wait(data.original[H + 8], cond, mutex, 0, 2, CODE_OR_WAKE, ETIMEDOUT, time); \
+        return wait(data.original[H + 8], cond, mutex, 0, 2, CODE_OR_WAKE, ETIMEDOUT, GUESS, time); \
     } \
     HOOK i32 P##cond_clockwait(long cond, long mutex, long clock, struct T *time) { \
         ENTER(H + 9, ORIGINAL(H + 9, i32(*)(long, long, long, struct T *))(cond, mutex, clock, time)); \
-        if (!VALID(time, SECOND)) \
+        if (!VALID(time, SECOND) || (clock != 0 && clock != 1)) \
             return ORIGINAL(H + 9, i32(*)(long, long, long, struct T *))(cond, mutex, clock, time); \
-        return wait(data.original[H + 9], cond, mutex, clock, 3, CODE_OR_WAKE, ETIMEDOUT, time); \
+        return wait(data.original[H + 9], cond, mutex, clock, 3, CODE_OR_WAKE, ETIMEDOUT, (i32)clock, time); \
     } \
     HOOK i32 P##cnd_timedwait(long cond, long mutex, struct T *time) { \
         ENTER(H + 20, ORIGINAL(H + 20, i32(*)(long, long, struct T *))(cond, mutex, time)); \
         if (!VALID(time, SECOND)) return ORIGINAL(H + 20, i32(*)(long, long, struct T *))(cond, mutex, time); \
-        return wait(data.original[H + 20], cond, mutex, 0, 2, CODE_OR_WAKE, 4, time); \
+        return wait(data.original[H + 20], cond, mutex, 0, 2, CODE_OR_WAKE, 4, 0, time); \
     } \
     WAIT_FOR_ONE(H + 10, P##sem_timedwait, T, wait, ERRNO, ETIMEDOUT) \
     WAIT_FOR_ONE(H + 12, P##mutex_timedlock, T, wait, CODE, ETIMEDOUT) \
     WAIT_FOR_ONE(H + 14, P##rwlock_timedrdlock, T, wait, CODE, ETIMEDOUT) \
     WAIT_FOR_ONE(H + 15, P##rwlock_timedwrlock, T, wait, CODE, ETIMEDOUT) \
     WAIT_FOR_ONE(H + 21, P##mtx_timedlock, T, wait, CODE, 4) \
-    WAIT_WITH_TWO(H + 11, P##sem_clockwait, T, wait, ERRNO) \
-    WAIT_WITH_TWO(H + 13, P##mutex_clocklock, T, wait, CODE) \
-    WAIT_WITH_TWO(H + 16, P##rwlock_clockrdlock, T, wait, CODE) \
-    WAIT_WITH_TWO(H + 17, P##rwlock_clockwrlock, T, wait, CODE) \
-    WAIT_WITH_TWO(H + 18, P##timedjoin, T, wait, CODE) \
+    WAIT_WITH_TWO(H + 11, P##sem_clockwait, T, wait, ERRNO, second) \
+    WAIT_WITH_TWO(H + 13, P##mutex_clocklock, T, wait, CODE, second) \
+    WAIT_WITH_TWO(H + 16, P##rwlock_clockrdlock, T, wait, CODE, second) \
+    WAIT_WITH_TWO(H + 17, P##rwlock_clockwrlock, T, wait, CODE, second) \
+    WAIT_WITH_TWO(H + 18, P##timedjoin, T, wait, CODE, 0) \
     HOOK i32 P##clockjoin(long thread, long out, long clock, struct T *time) { \
         ENTER(H + 19, ORIGINAL(H + 19, i32(*)(long, long, long, struct T *))(thread, out, clock, time)); \
-        if (!time || !VALID(time, SECOND)) \
+        if (!time || !VALID(time, SECOND) || (clock != 0 && clock != 1)) \
             return ORIGINAL(H + 19, i32(*)(long, long, long, struct T *))(thread, out, clock, time); \
-        return wait(data.original[H + 19], thread, out, clock, 3, CODE, ETIMEDOUT, time); \
+        return wait(data.original[H + 19], thread, out, clock, 3, CODE, ETIMEDOUT, (i32)clock, time); \
     } \
     HOOK i32 P##timerfd_settime(i32 fd, i32 flags, const struct T *value, struct T *old) { \
         struct T new[2]; \
@@ -465,12 +488,18 @@ HOOK long hook_syscall(long n, long a, long b, long c, long d, long e, long f) {
         if (!(flags & ABSOLUTE) || !value || !VALID(&value[1], SECOND) || !LOAD(&value[1])) \
             return ORIGINAL(H + 23, i32(*)(i32, i32, const struct T *, struct T *))(fd, flags, value, old); \
         { \
-            i32 clock = value[1].sec > 1000000000 ? 0 : 1; \
+            i32 clock = GUESSED(&value[1]); \
             struct moment m = moment(clock, line_of(clock)); \
-            i64 left = LOAD(&value[1]) - m.game; \
+            i64 left = LOAD(&value[1]) - m.game, until; \
+            /* As good as never, at any speed. */ \
+            if (left > FAR_AWAY) \
+                return ORIGINAL(H + 23, i32(*)(i32, i32, const struct T *, struct T *))(fd, flags, value, old); \
+            until = left > 0 ? m.real + unscaled(left, m.speed) : m.real; \
             new[0] = value[0]; \
             new[1] = value[1]; \
-            STORE(&new[1], left > 0 ? m.real + unscaled(left, m.speed) : m.real); \
+            /* The last second that fits into a small number. */ \
+            if (SMALL(&new[1]) && until > 0x7fffffffLL * SECOND) until = 0x7fffffffLL * SECOND; \
+            STORE(&new[1], until); \
         } \
         return ORIGINAL(H + 23, i32(*)(i32, i32, const struct T *, struct T *))(fd, flags, new, old); \
     }
@@ -479,15 +508,15 @@ HOOK long hook_syscall(long n, long a, long b, long c, long d, long e, long f) {
     HOOK i32 name(long object, struct T *time) { \
         ENTER(hook, ORIGINAL(hook, i32(*)(long, struct T *))(object, time)); \
         if (!VALID(time, SECOND)) return ORIGINAL(hook, i32(*)(long, struct T *))(object, time); \
-        return wait(data.original[hook], object, 0, 0, 1, style, code, time); \
+        return wait(data.original[hook], object, 0, 0, 1, style, code, 0, time); \
     }
-/* The second argument is a clock, or where to put the result of a thread. */
-#define WAIT_WITH_TWO(hook, name, T, wait, style) \
+/* The second argument is a clock, or where to put the result of a thread; then the clock is the wall clock. */
+#define WAIT_WITH_TWO(hook, name, T, wait, style, which) \
     HOOK i32 name(long object, long second, struct T *time) { \
         ENTER(hook, ORIGINAL(hook, i32(*)(long, long, struct T *))(object, second, time)); \
-        if (!time || !VALID(time, SECOND)) \
+        if (!time || !VALID(time, SECOND) || ((which) != 0 && (which) != 1)) \
             return ORIGINAL(hook, i32(*)(long, long, struct T *))(object, second, time); \
-        return wait(data.original[hook], object, second, 0, 2, style, ETIMEDOUT, time); \
+        return wait(data.original[hook], object, second, 0, 2, style, ETIMEDOUT, (i32)(which), time); \
     }
 
 TIMES(0, hook_, narrow, long, wait_narrow)
@@ -513,6 +542,23 @@ HOOK u32 hook_sleep(u32 seconds) {
     if (!seconds) return 0;
     if (!sleep_until(1, moment(1, MONO).game + (i64)seconds * SECOND, &left)) return 0;
     return (u32)divide((u64)left + SECOND - 1, SECOND, &part);
+}
+
+/* When a thread is cancelled, the system goes back through its functions and lets each of them clean up. It would
+ * stop at ours, which it does not know, and leave locks of the game locked. So the first time that the game cancels
+ * a thread, it is told about them. Programs that never do so are left alone. */
+extern const char frames[] __attribute__((visibility("hidden")));
+
+HOOK i32 hook_cancel(uptr thread) {
+    if (!is_system(__builtin_return_address(0)) && __sync_bool_compare_and_swap(&data.framed, 0, 1) && data.open && data.find) {
+        /* The one that the C library uses for this, too. It stays loaded. */
+        void *library = ((void *(*)(const char *, i32))(uptr)data.open)("libgcc_s.so.1", 2);
+        if (library) {
+            void (*add)(const void *) = (void (*)(const void *))((void *(*)(void *, const char *))(uptr)data.find)(library, "__register_frame");
+            if (add) add(frames);
+        }
+    }
+    return ORIGINAL(31, i32(*)(uptr))(thread);
 }
 
 /* ---- Windows ---- */
@@ -592,7 +638,7 @@ __asm__(
     ".pushsection .head, \"ax\", @progbits\n"
     ".globl head\n"
     "head:\n"
-    ".ascii \"stopar speed v1\\0\"\n"
+    ".ascii \"stopar speed v2\\0\"\n"
 #define ENTRY(number, name) ".long " #number ", hook_" #name " - head\n"
     HOOKS(ENTRY)
 #ifndef __x86_64__

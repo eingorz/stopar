@@ -22,7 +22,7 @@ use stopar_helper::{
     Client,
     protocol::{Change, FailKind},
 };
-use stopar_inject::{self as inject, Goal, LINES, Line, ONE, Payload, Record, at};
+use stopar_inject::{self as inject, COUNTER, Goal, LINES, Line, ONE, Payload, Record, TICKS, at};
 use stopar_target::{Bits, Mapping, Memory, ModuleKind, Runtime, maps, modules};
 
 /// Speeds that can be set. Outside of them, games tend to break, and waits get very long or very short.
@@ -40,6 +40,9 @@ const FIRST: Duration = Duration::from_millis(100);
 const LISTEN: Duration = Duration::from_secs(3);
 /// How often to look for libraries that the game has loaded since.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
+/// How long to try to write a speed while the clocks of the game stand still, and how long at the end.
+const TRY: Duration = Duration::from_millis(500);
+const TRY_AT_THE_END: Duration = Duration::from_millis(100);
 /// Longest part of a function that is replaced: a jump in the middle of its last instruction.
 const MAX_START: usize = 24;
 const JUMP: usize = 5;
@@ -64,6 +67,8 @@ pub enum SpeedState {
     Returning {
         left: Duration,
     },
+    /// It should be there, but only an answer that the game gets can prove it. Until then the code stays.
+    Listening,
 }
 
 /// Whether the game asks for the time where Stopar can answer.
@@ -86,7 +91,7 @@ fn tells_time(hook: usize) -> bool {
     matches!(hook, 0..=3 | 32..=35 | 24..=29)
 }
 
-const NATIVE: [(&str, usize); 24] = [
+const NATIVE: [(&str, usize); 25] = [
     ("clock_gettime", 0),
     ("gettimeofday", 1),
     ("time", 2),
@@ -111,6 +116,7 @@ const NATIVE: [(&str, usize); 24] = [
     ("mtx_timedlock", 21),
     ("syscall", 22),
     ("timerfd_settime", 23),
+    ("pthread_cancel", 31),
 ];
 /// The same with 64-bit seconds in 32-bit programs.
 const NATIVE_WIDE: [(&str, usize); 21] = [
@@ -150,7 +156,26 @@ const WINDOWS: [(&str, &str, usize); 7] = [
 /// Libraries that get the real time: the C library itself, drivers, sound, the window system. They compare it with
 /// the clock of the system, and with another time they could wait forever.
 const SYSTEM: &[&str] = &[
+    "amdvlk",
     "gameoverlayrenderer",
+    "iHD_drv",
+    "i965_drv",
+    "nvidia_drv",
+    "radeonsi_drv",
+    "libOpenCL",
+    "libVk",
+    "libamd",
+    "libcuda",
+    "libigc",
+    "libigd",
+    "libnvcuvid",
+    "libnvoptix",
+    "libsndio",
+    "libva-",
+    "libva.",
+    "libvdpau",
+    "libvk_",
+    "libze_",
     "ld-linux",
     "ld-musl",
     "libEGL",
@@ -262,6 +287,8 @@ struct Found {
     sites: Vec<(usize, String, u64)>,
     /// `__errno_location`
     error: u64,
+    /// `dlopen` and `dlsym`, or 0
+    loader: [u64; 2],
 }
 
 fn unusable(why: impl Into<String>) -> Error {
@@ -286,27 +313,32 @@ fn find(memory: &Memory, maps: &[Mapping], bits: Bits, runtime: Runtime) -> Resu
                 return Err(unusable("the functions that tell the time were not found in Wine, is the game starting?"));
             }
         }
-        return Ok(Found { sites, error: 0 });
+        return Ok(Found { sites, error: 0, loader: [0; 2] });
     }
     let namespace = |pid: &str| fs::read_link(format!("/proc/{pid}/ns/time")).ok();
     if namespace(&memory.pid().to_string()) != namespace("self") {
         return Err(unusable("the game runs in a container with a time of its own"));
     }
     let library = |m: &&modules::Module| {
-        let named = ["libc.so", "libc-2", "libpthread", "librt", "ld-musl", "libc.musl"];
+        let named = ["libc.so", "libc-2", "libpthread", "librt", "libdl", "ld-musl", "libc.musl"];
         m.kind == ModuleKind::Elf && m.bits == bits && named.iter().any(|n| m.name.starts_with(n))
     };
     let mut libraries: Vec<_> = modules.iter().filter(library).collect();
     // In an old C library, threads have a library of their own and the main one only leads there.
     libraries.sort_by_key(|m| !m.name.starts_with("libpthread"));
     let names: Vec<_> = NATIVE.iter().chain(NATIVE_WIDE.iter().filter(|_| bits == Bits::B32)).collect();
-    let (mut sites, mut error) = (Vec::<(usize, String, u64)>::new(), 0);
+    let (mut sites, mut error, mut loader) = (Vec::<(usize, String, u64)>::new(), 0, [0; 2]);
     for library in libraries {
         let threads = library.name.starts_with("libpthread");
-        let wanted = |n: &str| n == "__errno_location" || names.iter().any(|(name, _)| *name == n);
+        let others = ["__errno_location", "dlopen", "dlsym"];
+        let wanted = |n: &str| others.contains(&n) || names.iter().any(|(name, _)| *name == n);
         for function in modules::elf_functions(memory, library.base, bits, wanted) {
             let Some((name, hook)) = names.iter().find(|(name, _)| *name == function.name) else {
-                error = function.addr;
+                match function.name.as_str() {
+                    "dlopen" => loader[0] = function.addr,
+                    "dlsym" => loader[1] = function.addr,
+                    _ => error = function.addr,
+                }
                 continue;
             };
             let of_threads = ["pthread_", "__pthread_", "sem_", "__sem_"].iter().any(|p| name.starts_with(p));
@@ -331,12 +363,16 @@ fn find(memory: &Memory, maps: &[Mapping], bits: Bits, runtime: Runtime) -> Resu
     if !has(0) || !has(5) || error == 0 {
         return Err(unusable("this program has no C library of the system, so its waits could not follow the time"));
     }
-    Ok(Found { sites, error })
+    Ok(Found { sites, error, loader })
 }
 
 /// A page with jumps to the hooks and the moved starts of functions, near the functions.
 mod page {
-    pub const MARK: &[u8; 16] = b"stopar jumps v1\0";
+    pub const MARK: &[u8; 16] = b"stopar jumps v2\0";
+    /// What the pages of all versions begin with.
+    pub const FAMILY: &[u8] = b"stopar jumps v";
+    /// Mark, code, version of the data, count of functions, hash and size of the code.
+    pub const HEAD: usize = 56;
     pub const CODE: u64 = 0x40;
     /// Space for one function: a jump to its hook, then its start.
     pub const SLOT: u64 = 0x40;
@@ -358,46 +394,86 @@ struct Installed {
 }
 
 impl Installed {
-    /// Finds what an earlier Stopar has left. `None` if there is nothing.
+    /// Finds what an earlier Stopar has left. `None` if there is nothing. The game can write to all of it, so nothing
+    /// there is believed before it is checked.
     fn left(memory: &Memory, maps: &[Mapping], bits: Bits, runtime: Runtime) -> Result<Option<Self>, Error> {
         let Ok(found) = find(memory, maps, bits, runtime) else { return Ok(None) };
-        let payload = payload(bits);
-        for (_, _, addr) in &found.sites {
+        for (hook, _, addr) in &found.sites {
             let Some(target) = jump_target(memory, *addr, bits) else { continue };
             let page = target & !0xfff;
-            let Ok(head) = memory.read_array::<32>(page) else { continue };
-            if head[..16] != *page::MARK {
+            let Ok(head) = memory.read_array::<{ page::HEAD }>(page) else { continue };
+            if !head.starts_with(page::FAMILY) {
                 continue;
             }
-            let word = |i: usize| u64::from_le_bytes(head.as_chunks::<8>().0[i]);
-            let (code, version) = (word(2), word(3));
-            if version != payload.version {
+            let words = head.as_chunks::<8>().0;
+            if head[..16] != *page::MARK || u64::from_le_bytes(words[3]) != inject::VERSION {
                 return Err(unusable(
                     "another version of Stopar has left its speed control in the game, restart the game",
                 ));
             }
-            let data = code.wrapping_add(payload.data());
-            let mut sites = Vec::new();
-            for i in 0..3 {
-                let page = memory.read_u64(data.wrapping_add(at::PAGES + i * 8))?;
-                if page == 0 {
-                    continue;
-                }
-                let count = (memory.read_u64(page.wrapping_add(32))? as usize).min(page::MOST);
-                let bytes = memory.read_vec(page.wrapping_add(page::SITES), count * Site::SIZE)?;
-                for bytes in bytes.as_chunks::<{ Site::SIZE }>().0 {
-                    let mut site =
-                        Site::from_bytes(bytes).ok_or_else(|| unusable("its data in the game are damaged"))?;
-                    // Only functions that would be replaced now may ever be written to.
-                    let known = found.sites.iter().find(|(hook, _, addr)| (*hook, *addr) == (site.hook, site.addr));
-                    let Some((_, name, _)) = known else { continue };
-                    site.name = name.clone();
-                    sites.push(site);
-                }
-            }
-            return Ok(Some(Self { data, sites }));
+            let left = Self::check(memory, maps, bits, &found.sites, &head, *hook);
+            return left
+                .map(Some)
+                .ok_or_else(|| unusable("what an earlier Stopar has left in the game is damaged, restart the game"));
         }
         Ok(None)
+    }
+
+    /// What the head of a page describes, if all of it is really there: the whole code, and for each function a jump
+    /// that leads to its hook. `through` is the hook of the function that has led here.
+    fn check(
+        memory: &Memory,
+        maps: &[Mapping],
+        bits: Bits,
+        functions: &[(usize, String, u64)],
+        head: &[u8; page::HEAD],
+        through: usize,
+    ) -> Option<Self> {
+        let word = |head: &[u8; page::HEAD], i: usize| u64::from_le_bytes(head.as_chunks::<8>().0[i]);
+        let (code, hash, size) = (word(head, 2), word(head, 5), usize::try_from(word(head, 6)).ok()?);
+        if size > inject::MAX_IMAGE || !is_own_memory(maps, code, size + inject::DATA) {
+            return None;
+        }
+        let hooks = inject::check_image(&memory.read_vec(code, size).ok()?, hash)?;
+        let data = code + size as u64;
+        let mut sites: Vec<Site> = Vec::new();
+        for i in 0..3 {
+            let page = memory.read_u64(data + at::PAGES + i * 8).ok()?;
+            if page == 0 {
+                continue;
+            }
+            if !is_own_memory(maps, page, page::SIZE as usize) {
+                return None;
+            }
+            let own: [u8; page::HEAD] = memory.read_array(page).ok()?;
+            let count = usize::try_from(word(&own, 4)).ok().filter(|count| (1..=page::MOST).contains(count))?;
+            if own[..16] != *page::MARK || word(&own, 2) != code {
+                return None;
+            }
+            let bytes = memory.read_vec(page + page::SITES, count * Site::SIZE).ok()?;
+            for bytes in bytes.as_chunks::<{ Site::SIZE }>().0 {
+                let mut site = Site::from_bytes(bytes)?;
+                // Only functions that would be replaced now may ever be written to.
+                let known = functions.iter().find(|(hook, _, addr)| (*hook, *addr) == (site.hook, site.addr));
+                site.name = known?.1.clone();
+                let slot = leads_to(&site.jump, site.addr, bits)?;
+                let there: [u8; 14] = memory.read_array(slot).ok()?;
+                let hook_at = match bits {
+                    Bits::B64 if there[..6] == [0xff, 0x25, 0, 0, 0, 0] => {
+                        Some(u64::from_le_bytes(*there[6..].as_chunks::<8>().0.first()?))
+                    }
+                    Bits::B64 => None,
+                    Bits::B32 => leads_to(&there, slot, bits),
+                };
+                let expected = hooks.iter().find(|(hook, _)| *hook == site.hook).map(|(_, offset)| code + offset);
+                let inside = (page..page + u64::from(page::SIZE)).contains(&slot);
+                if !inside || hook_at.is_none() || hook_at != expected {
+                    return None;
+                }
+                sites.push(site);
+            }
+        }
+        sites.iter().any(|s| s.hook == through).then_some(Self { data, sites })
     }
 
     /// Puts the code into the game. It does nothing yet, and the functions do not lead to it.
@@ -485,7 +561,8 @@ impl Installed {
                 let original = function[..moved.len].to_vec();
                 list.push(Site { hook: *hook, name: name.clone(), addr: *addr, original, jump: bytes });
             }
-            let numbers = [code, payload.version, list.len() as u64];
+            let size = payload.image.len() as u64;
+            let numbers = [code, inject::VERSION, list.len() as u64, payload.hash, size];
             let head = [&page::MARK[..], &numbers.map(u64::to_le_bytes).concat()].concat();
             memory.write(page, &head)?;
             memory.write(page + page::SITES, &list.iter().flat_map(Site::to_bytes).collect::<Vec<u8>>())?;
@@ -500,6 +577,8 @@ impl Installed {
         write(at::NOW, originals[if wide { 32 } else { 0 }])?;
         write(at::SLEEP, originals[if wide { 37 } else { 5 }])?;
         write(at::ERROR, found.error)?;
+        write(at::OPEN, found.loader[0])?;
+        write(at::FIND, found.loader[1])?;
         memory.write(data + at::WIDE, &[u8::from(wide)])?;
         for (i, page) in pages.iter().enumerate() {
             write(at::PAGES + i as u64 * 8, *page)?;
@@ -558,35 +637,154 @@ fn jump(from: u64, to: u64, bits: Bits) -> Option<Vec<u8>> {
     Some([&[0xe9][..], &distance.to_le_bytes()].concat())
 }
 
+/// Whether all of it is memory that belongs to no file and can be written and run, as the helper allocates it.
+fn is_own_memory(maps: &[Mapping], start: u64, size: usize) -> bool {
+    let Some(end) = start.checked_add(size as u64) else { return false };
+    let mut at = start;
+    for m in maps.iter().filter(|m| m.end > start && m.start < end) {
+        if m.start > at || !(m.read && m.write && m.exec) || m.is_file() {
+            return false;
+        }
+        at = m.end;
+    }
+    at >= end
+}
+
 fn jump_target(memory: &Memory, addr: u64, bits: Bits) -> Option<u64> {
-    let bytes: [u8; JUMP] = memory.read_array(addr).ok()?;
+    leads_to(&memory.read_array::<JUMP>(addr).ok()?, addr, bits)
+}
+
+/// Where a `jmp rel32` at the address leads. `None` if the bytes are something else.
+fn leads_to(bytes: &[u8], addr: u64, bits: Bits) -> Option<u64> {
+    let bytes = bytes.first_chunk::<JUMP>()?;
     let distance = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let target = addr.wrapping_add(JUMP as u64).wrapping_add_signed(distance.into());
     (bytes[0] == 0xe9).then_some(if bits == Bits::B32 { target & 0xffff_ffff } else { target })
 }
+
+/// Where the clocks of the system are read. Tests have clocks of their own, because the real ones cannot be moved.
+#[derive(Clone, Copy)]
+struct Source {
+    clock: fn(i32) -> i64,
+    /// Address of `TickCount` in the game.
+    ticks: u64,
+}
+
+/// `TickCount` in the page that Windows shares with all programs.
+const SYSTEM_CLOCKS: Source = Source { clock, ticks: 0x7ffe_0320 };
 
 /// The clocks of the game as Stopar reads them, in the units of the code.
 struct Clocks {
     memory: Arc<Memory>,
     data: u64,
     native: bool,
-    /// The clock of the system behind `QueryPerformanceCounter`, once it is known.
-    counter: Option<i32>,
-    /// How closely each candidate has followed it so far.
-    distances: [i64; CANDIDATES.len()],
-    looks: u32,
+    source: Source,
+    counter: Counter,
 }
 
 /// Wine and Proton use different ones, and some are the same until the computer sleeps for the first time.
 const CANDIDATES: [i32; 3] = [libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_BOOTTIME, libc::CLOCK_MONOTONIC];
-/// `TickCount` in the page that Windows shares with all programs.
-const TICK_COUNT: u64 = 0x7ffe_0320;
+/// By how much clocks may move apart until nobody knows any more which one the game has, in units of 100 ns.
+const APART: i64 = 500_000;
+
+/// Which clock of the system is behind `QueryPerformanceCounter`. The answers that the game gets say so: each new one
+/// lies between the last look and this one, but only by the right clock. That is checked all the time, because
+/// clocks that were the same differ once the computer has slept.
+struct Counter {
+    known: Option<usize>,
+    /// The last answer, and the candidates at the look before.
+    raw: i64,
+    looked: Option<[i64; CANDIDATES.len()]>,
+    /// The candidates when the known one was confirmed last.
+    confirmed: [i64; CANDIDATES.len()],
+    /// How closely each of them has followed the answers so far; `None` once it could not be the right one.
+    distances: [Option<i64>; CANDIDATES.len()],
+    answers: u32,
+}
+
+impl Counter {
+    const UNKNOWN: Self = Self {
+        known: None,
+        raw: 0,
+        looked: None,
+        confirmed: [0; CANDIDATES.len()],
+        distances: [Some(i64::MAX); CANDIDATES.len()],
+        answers: 0,
+    };
+
+    fn candidates(source: Source) -> [i64; CANDIDATES.len()] {
+        CANDIDATES.map(|id| (source.clock)(id) / 100)
+    }
+
+    fn forget(&mut self) {
+        *self = Self { raw: self.raw, looked: self.looked, ..Self::UNKNOWN };
+    }
+
+    /// The counter now, if the clocks have moved together since the known one was confirmed.
+    fn now(&self, source: Source) -> Option<i64> {
+        let known = self.known?;
+        let now = Self::candidates(source);
+        let together = |i: usize| {
+            let passed = |i: usize| now[i] - self.confirmed[i];
+            (passed(i) - passed(known)).abs() < APART
+        };
+        (0..CANDIDATES.len()).all(together).then_some(now[known])
+    }
+
+    /// Looks at the last answer. Returns whether the clock has just become known.
+    fn look(&mut self, source: Source, read: impl FnOnce() -> Option<i64>) -> bool {
+        const ANSWERS: u32 = 4;
+        let before = Self::candidates(source);
+        let Some(raw) = read().filter(|raw| *raw != 0) else { return false };
+        let after = Self::candidates(source);
+        let last = self.looked.replace(before);
+        let fresh = std::mem::replace(&mut self.raw, raw) != raw;
+        if self.known.is_some() && self.now(source).is_none() {
+            self.forget();
+        }
+        let Some(last) = last.filter(|_| fresh) else { return false };
+        let fits = |i: usize| (last[i]..=after[i]).contains(&raw);
+        if let Some(known) = self.known {
+            if fits(known) {
+                self.confirmed = after;
+            } else {
+                self.forget();
+            }
+            return false;
+        }
+        for (i, distance) in self.distances.iter_mut().enumerate() {
+            *distance = distance.filter(|_| fits(i)).map(|d| d.min(after[i] - raw));
+        }
+        self.answers += 1;
+        if self.answers < ANSWERS {
+            return false;
+        }
+        let possible = (0..CANDIDATES.len()).filter_map(|i| Some((self.distances[i]?, i)));
+        match possible.min() {
+            Some((_, best)) => (self.known, self.confirmed) = (Some(best), after),
+            None => self.forget(),
+        }
+        self.known.is_some()
+    }
+}
 
 fn clock(id: i32) -> i64 {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: t is a valid variable.
     unsafe { libc::clock_gettime(id, &mut t) };
     t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
+const NATIVE_CLOCKS: [i32; LINES] =
+    [libc::CLOCK_REALTIME, libc::CLOCK_MONOTONIC, libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_BOOTTIME];
+
+fn read_ticks(memory: &Memory, source: Source) -> Option<i64> {
+    memory.read_u64(source.ticks).ok().map(|t| (t as i64).saturating_mul(10_000))
+}
+
+/// The last answer of the performance counter that the game has got, without the change.
+fn read_raw(memory: &Memory, data: u64) -> Option<i64> {
+    memory.read_u64(data + at::RAW).ok().map(|raw| raw as i64)
 }
 
 impl Clocks {
@@ -596,33 +794,14 @@ impl Clocks {
 
     fn now(&self) -> [Option<i64>; LINES] {
         if self.native {
-            return [libc::CLOCK_REALTIME, libc::CLOCK_MONOTONIC, libc::CLOCK_MONOTONIC_RAW, libc::CLOCK_BOOTTIME]
-                .map(|id| Some(clock(id)));
+            return NATIVE_CLOCKS.map(|id| Some((self.source.clock)(id)));
         }
-        let ticks = self.memory.read_u64(TICK_COUNT).ok().map(|t| (t as i64).saturating_mul(10_000));
-        [self.counter.map(|id| clock(id) / 100), ticks, None, None]
+        [self.counter.now(self.source), read_ticks(&self.memory, self.source), None, None]
     }
 
-    /// Finds out which clock the counter is from what the game was told last. Returns whether it has just become known.
+    /// Checks the clock of the counter. Returns whether it has just become known.
     fn listen(&mut self) -> bool {
-        const LOOKS: u32 = 8;
-        const NEAR: i64 = 500_000;
-        if self.native || self.counter.is_some() {
-            return false;
-        }
-        let Some(raw) = self.memory.read_u64(self.data + at::RAW).ok().filter(|raw| *raw != 0) else { return false };
-        for (distance, id) in self.distances.iter_mut().zip(CANDIDATES) {
-            let now = clock(id) / 100 - raw as i64;
-            // The game asked before this moment.
-            *distance = if now < 0 { i64::MAX } else { now.min(*distance) };
-        }
-        self.looks += 1;
-        if self.looks < LOOKS {
-            return false;
-        }
-        let best = (0..CANDIDATES.len()).min_by_key(|i| self.distances[*i]).filter(|i| self.distances[*i] < NEAR);
-        self.counter = best.map(|i| CANDIDATES[i]);
-        self.counter.is_some()
+        !self.native && self.counter.look(self.source, || read_raw(&self.memory, self.data))
     }
 }
 
@@ -638,7 +817,7 @@ struct State {
     changed: bool,
     stop: bool,
     record: Record,
-    /// The clock behind `QueryPerformanceCounter`, see [`Clocks`].
+    /// The clock behind `QueryPerformanceCounter`, only to estimate how long something takes.
     counter: Option<i32>,
     problem: Option<String>,
 }
@@ -659,8 +838,29 @@ impl Shared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn run(&self, mut clocks: Clocks, mut number: u8, owner: u32, begin: Instant) {
-        thread::sleep(begin.saturating_duration_since(Instant::now()));
+    fn is_stopped(&self) -> bool {
+        self.state().stop
+    }
+
+    /// Whether this Stopar still sets the speed.
+    fn is_ours(clocks: &Clocks, owner: u32) -> bool {
+        clocks.memory.read_u32(clocks.data + at::OWNER).is_ok_and(|now| now == owner)
+    }
+
+    fn run(&self, mut clocks: Clocks, owner: u32, begin: Instant) {
+        let mut state = self.state();
+        while Instant::now() < begin && !state.stop {
+            let left = begin.saturating_duration_since(Instant::now());
+            state = self.wake.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        if state.stop {
+            // Nothing was written, and what was there before ends on its own.
+            return;
+        }
+        drop(state);
+        // Only now: until a moment ago, another Stopar may have written.
+        let Ok((mut number, record)) = read_record(&clocks.memory, clocks.data) else { return };
+        self.state().record = record;
         let mut ranges = None;
         let mut looked = Instant::now();
         let mut written = Instant::now();
@@ -669,7 +869,7 @@ impl Shared {
             let fixed = matches!(state.wanted, Wanted::Speed(speed) if speed != 1.);
             let wait = match () {
                 _ if state.changed || state.stop => Duration::ZERO,
-                _ if !clocks.native && clocks.counter.is_none() => Duration::from_millis(25),
+                _ if !clocks.native && clocks.counter.known.is_none() => Duration::from_millis(25),
                 _ => RENEW,
             };
             if !wait.is_zero() {
@@ -682,14 +882,12 @@ impl Shared {
             if !memory.is_alive() {
                 return;
             }
-            if !memory.read_u32(clocks.data + at::OWNER).is_ok_and(|now| now == owner) {
+            if !Self::is_ours(&clocks, owner) {
                 self.state().problem = Some("another window of Stopar has taken over the speed of this game".into());
                 return;
             }
             let known = clocks.listen();
-            if known {
-                self.state().counter = clocks.counter;
-            }
+            self.state().counter = clocks.counter.known.map(|i| CANDIDATES[i]);
             if changed || known || stop || fixed && written.elapsed() >= RENEW {
                 // At the end, only a speed has to be ended; the way back to the real time does so on its own.
                 let goal = match wanted {
@@ -701,12 +899,18 @@ impl Shared {
                     Wanted::Real => Some(Goal::Real),
                 };
                 if let Some(goal) = goal {
-                    match publish(&clocks, record, number.wrapping_add(1), goal) {
-                        Ok(record) => {
+                    let until = Instant::now() + if stop { TRY_AT_THE_END } else { TRY };
+                    let go_on = || (stop || !self.is_stopped()) && Self::is_ours(&clocks, owner);
+                    match publish(&clocks, record, number.wrapping_add(1), goal, until, &go_on) {
+                        Ok(Some(record)) => {
                             number = number.wrapping_add(1);
                             written = Instant::now();
                             self.state().record = record;
                         }
+                        // The clocks of the game stand still, so the game does as well. The speed that is valid ends
+                        // on its own.
+                        Ok(None) if stop => {}
+                        Ok(None) => self.state().changed = true,
                         // The game has ended.
                         Err(_) => return,
                     }
@@ -732,10 +936,25 @@ impl Shared {
     }
 }
 
-/// Writes a record that goes on from the last one and says that it is valid.
-fn publish(clocks: &Clocks, last: Record, number: u8, goal: Goal) -> stopar_target::Result<Record> {
+/// The number of the valid record, and the record.
+fn read_record(memory: &Memory, data: u64) -> stopar_target::Result<(u8, Record)> {
+    let [number] = memory.read_array(data + at::ACTIVE)?;
+    let bytes = memory.read_array::<{ inject::RECORD_SIZE }>(data + inject::record_at(number))?;
+    Ok((number, inject::record_from(&bytes)))
+}
+
+/// Writes a record that goes on from the last one and says that it is valid. `None` if that was not possible in
+/// time, or if `go_on` said no.
+fn publish(
+    clocks: &Clocks,
+    last: Record,
+    number: u8,
+    goal: Goal,
+    until: Instant,
+    go_on: &dyn Fn() -> bool,
+) -> stopar_target::Result<Option<Record>> {
     let lead = clocks.unit(LEAD);
-    loop {
+    while Instant::now() < until && go_on() {
         let started = Instant::now();
         let now = clocks.now();
         // Another change may come on its own soon: the one before, or the end of its time.
@@ -746,30 +965,32 @@ fn publish(clocks: &Clocks, last: Record, number: u8, goal: Goal) -> stopar_targ
         }
         let record: Record = std::array::from_fn(|i| now[i].map_or(last[i], |now| last[i].then(now, now + lead, goal)));
         clocks.memory.write(clocks.data + inject::record_at(number), &inject::record_bytes(&record))?;
-        // When this thread was held up, the moment of the change would be over already.
-        if started.elapsed() < LEAD / 2 {
+        // When this thread was held up, the moment of the change would be over already, or another Stopar may have
+        // come meanwhile.
+        if go_on() && started.elapsed() < LEAD / 2 {
             clocks.memory.write(clocks.data + at::ACTIVE, &[number])?;
-            return Ok(record);
+            return Ok(Some(record));
         }
     }
+    Ok(None)
 }
 
 impl Keeper {
-    fn start(memory: Arc<Memory>, data: u64, native: bool, begin: Instant) -> Result<Self, Error> {
+    fn start(memory: Arc<Memory>, data: u64, native: bool, source: Source, begin: Instant) -> Result<Self, Error> {
+        /// The one before notices within this time that it is not the owner any more.
+        const TAKE_OVER: Duration = Duration::from_millis(100);
         static OWNERS: AtomicU32 = AtomicU32::new(0);
         let owner = std::process::id().wrapping_mul(0x9e37_79b1).wrapping_add(OWNERS.fetch_add(1, Ordering::Relaxed));
         memory.write(data + at::OWNER, &owner.to_le_bytes())?;
-        let [number] = memory.read_array(data + at::ACTIVE)?;
-        let record =
-            inject::record_from(&memory.read_array::<{ inject::RECORD_SIZE }>(data + inject::record_at(number))?);
+        let begin = begin.max(Instant::now() + TAKE_OVER);
+        // Only to be shown until then.
+        let (_, record) = read_record(&memory, data)?;
         let state =
             State { wanted: Wanted::Speed(1.), changed: true, stop: false, record, counter: None, problem: None };
         let shared = Arc::new(Shared { state: Mutex::new(state), wake: Condvar::new() });
-        let mut clocks =
-            Clocks { memory, data, native, counter: None, distances: [i64::MAX; CANDIDATES.len()], looks: 0 };
-        clocks.listen();
+        let clocks = Clocks { memory, data, native, source, counter: Counter::UNKNOWN };
         let run = shared.clone();
-        let thread = thread::Builder::new().name("speed".into()).spawn(move || run.run(clocks, number, owner, begin));
+        let thread = thread::Builder::new().name("speed".into()).spawn(move || run.run(clocks, owner, begin));
         Ok(Self { shared, thread: Some(thread.map_err(|e| Error::Helper(e.into()))?) })
     }
 
@@ -799,6 +1020,7 @@ pub(crate) struct Speed {
     installed: Installed,
     memory: Arc<Memory>,
     native: bool,
+    source: Source,
     asked: f64,
     /// When a speed was set for the first time.
     since: Option<Instant>,
@@ -814,9 +1036,12 @@ impl Speed {
     }
 
     fn of(installed: Installed, memory: &Arc<Memory>, runtime: Runtime) -> Result<Self, Error> {
-        let native = runtime == Runtime::Native;
-        let keeper = Some(Keeper::start(memory.clone(), installed.data, native, Instant::now() + FIRST)?);
-        Ok(Self { keeper, installed, memory: memory.clone(), native, asked: 1., since: None, failed: None })
+        Self::with(installed, memory, runtime == Runtime::Native, SYSTEM_CLOCKS)
+    }
+
+    fn with(installed: Installed, memory: &Arc<Memory>, native: bool, source: Source) -> Result<Self, Error> {
+        let keeper = Some(Keeper::start(memory.clone(), installed.data, native, source, Instant::now() + FIRST)?);
+        Ok(Self { keeper, installed, memory: memory.clone(), native, source, asked: 1., since: None, failed: None })
     }
 
     /// Adds the code to the game. `taken` are ranges that others have replaced, with what they are.
@@ -846,7 +1071,8 @@ impl Speed {
         }
         if self.keeper.as_ref().is_none_or(|k| k.shared.state().problem.is_some()) {
             self.keeper = None;
-            self.keeper = Some(Keeper::start(self.memory.clone(), self.installed.data, self.native, begin)?);
+            self.keeper =
+                Some(Keeper::start(self.memory.clone(), self.installed.data, self.native, self.source, begin)?);
         }
         if let Some(keeper) = &self.keeper {
             keeper.set(Wanted::Speed(speed));
@@ -871,7 +1097,7 @@ impl Speed {
         let Some(keeper) = &self.keeper else { return false };
         let tried = self.failed.as_ref().is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(2));
         let state = keeper.shared.state();
-        !tried && state.wanted == Wanted::Real && !state.changed && self.left_until_real(&state) == 0
+        !tried && state.wanted == Wanted::Real && !state.changed && self.is_real(&state.record)
     }
 
     /// Takes the functions away from the code, which stays in the memory: a thread may still be in it.
@@ -885,15 +1111,33 @@ impl Speed {
         self.failed = Some((Instant::now(), why));
     }
 
+    /// Whether every clock of the game is the real one. For the counter, only an answer that the game has got since
+    /// proves that: Stopar may be wrong about the clock behind it, for example after the computer has slept.
+    fn is_real(&self, record: &Record) -> bool {
+        if self.native {
+            return (0..LINES).all(|i| record[i].is_real((self.source.clock)(NATIVE_CLOCKS[i])));
+        }
+        let ticks = record[TICKS].is_real(read_ticks(&self.memory, self.source).unwrap_or(i64::MIN));
+        // 32-bit code writes the answer in two halves, so it has to be the same for a moment, and not in the future.
+        let answer = || read_raw(&self.memory, self.installed.data);
+        let latest = Counter::candidates(self.source).into_iter().max().unwrap_or(0);
+        let is_real = |raw: i64| record[COUNTER].is_real(raw) && raw <= latest + APART;
+        ticks && (record[COUNTER] == Line::SAME || (0..2).all(|_| answer().is_some_and(is_real)))
+    }
+
+    /// The clocks as well as Stopar knows them, to show how far time is.
     fn now(&self, state: &State) -> [Option<i64>; LINES] {
-        let (memory, data, counter) = (self.memory.clone(), self.installed.data, state.counter);
-        Clocks { memory, data, native: self.native, counter, distances: [0; 3], looks: 0 }.now()
+        if self.native {
+            return NATIVE_CLOCKS.map(|id| Some((self.source.clock)(id)));
+        }
+        let counter = state.counter.map(|id| (self.source.clock)(id) / 100);
+        let counter = counter.or_else(|| read_raw(&self.memory, self.installed.data).filter(|raw| *raw != 0));
+        [counter, read_ticks(&self.memory, self.source), None, None]
     }
 
     /// In the units of the clocks.
     fn left_until_real(&self, state: &State) -> i64 {
         let now = self.now(state);
-        // A counter that is not known has never been changed.
         let left = |i: usize| {
             now[i].filter(|_| state.record[i] != Line::SAME).map_or(0, |now| (state.record[i].r2 - now).max(0))
         };
@@ -929,6 +1173,7 @@ impl Speed {
         SpeedInfo {
             speed: self.asked,
             state: match state.wanted {
+                Wanted::Real if left == 0. && !self.is_real(&state.record) && !state.changed => SpeedState::Listening,
                 Wanted::Real => SpeedState::Returning { left: Duration::from_secs_f64(left) },
                 Wanted::Speed(_) => SpeedState::On,
             },
@@ -942,6 +1187,216 @@ impl Speed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64};
+
+    /// A game that is only the data of the code, in memory of the test, and asks for the time when it is told to.
+    struct Fake {
+        _data: Vec<u64>,
+        at: u64,
+        memory: Arc<Memory>,
+        ticks: Arc<AtomicU64>,
+        frozen: Arc<AtomicBool>,
+        source: Source,
+        /// The clock that the game really has.
+        real: i32,
+        last: AtomicI64,
+    }
+
+    impl Fake {
+        fn new(clock: fn(i32) -> i64, real: i32) -> Self {
+            let data = vec![0u64; inject::DATA / 8 + 1];
+            let ticks = Arc::new(AtomicU64::new(1_000_000));
+            let frozen = Arc::new(AtomicBool::new(false));
+            let source = Source { clock, ticks: Arc::as_ptr(&ticks) as u64 };
+            let (weak, stop) = (Arc::downgrade(&ticks), frozen.clone());
+            thread::spawn(move || {
+                while let Some(ticks) = weak.upgrade() {
+                    if !stop.load(Ordering::SeqCst) {
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                    }
+                    drop(ticks);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let memory = Arc::new(Memory::open(std::process::id() as i32).unwrap());
+            let at = data.as_ptr() as u64;
+            let game = Self { _data: data, at, memory, ticks, frozen, source, real, last: AtomicI64::new(0) };
+            game.publish(0, &[Line::SAME; LINES]);
+            game
+        }
+
+        fn publish(&self, number: u8, record: &Record) {
+            self.memory.write(self.at + inject::record_at(number), &inject::record_bytes(record)).unwrap();
+            self.memory.write(self.at + at::ACTIVE, &[number]).unwrap();
+        }
+
+        fn speed(&self) -> Speed {
+            let installed = Installed { data: self.at, sites: Vec::new() };
+            Speed::with(installed, &self.memory, false, self.source).unwrap()
+        }
+
+        /// The real counter and what the game gets for it, like the code does it.
+        fn ask(&self) -> (i64, i64) {
+            let real = (self.source.clock)(self.real) / 100;
+            self.memory.write(self.at + at::RAW, &real.to_le_bytes()).unwrap();
+            let time = loop {
+                let (number, record) = read_record(&self.memory, self.at).unwrap();
+                if self.memory.read_array(self.at + at::ACTIVE).unwrap() == [number] {
+                    break record[COUNTER].at(real);
+                }
+            };
+            let last = self.last.fetch_max(time, Ordering::SeqCst);
+            assert!(time >= last, "time went back by {} ms", (last - time) / 10_000);
+            (real, time)
+        }
+
+        /// Asks for so long, and returns how fast time went in the last part.
+        fn play(&self, time: Duration) -> f64 {
+            let (start, mut first) = (Instant::now(), None);
+            loop {
+                let now = self.ask();
+                if start.elapsed() > time / 2 {
+                    first.get_or_insert(now);
+                }
+                if let Some(first) = first.filter(|_| start.elapsed() > time) {
+                    return (now.1 - first.1) as f64 / (now.0 - first.0) as f64;
+                }
+                thread::sleep(Duration::from_millis(3));
+            }
+        }
+    }
+
+    fn until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < deadline, "did not happen: {what}");
+            thread::sleep(Duration::from_millis(3));
+        }
+    }
+
+    const SECOND: i64 = 1_000_000_000;
+
+    /// The computer sleeps, which only one of the clocks counts. Until then it was the same as the one that Stopar
+    /// has chosen.
+    fn sleeps(clock: fn(i32) -> i64, slept: &AtomicI64, real: i32) {
+        let game = Fake::new(clock, real);
+        let mut speed = game.speed();
+        speed.set(2., None).unwrap();
+        assert!((game.play(Duration::from_millis(1200)) - 2.).abs() < 0.05);
+        let chosen = speed.keeper.as_ref().unwrap().shared.state().counter;
+        assert!(chosen.is_some_and(|id| id != real), "the test has to begin with the wrong clock, not {chosen:?}");
+        slept.store(100 * SECOND, Ordering::SeqCst);
+        // The change is noticed, and the speed is valid again after a moment.
+        let pace = game.play(Duration::from_millis(3000));
+        assert!((pace - 2.).abs() < 0.05, "{pace} after the sleep");
+        // And once more while time returns.
+        speed.stop();
+        game.play(Duration::from_millis(300));
+        slept.store(200 * SECOND, Ordering::SeqCst);
+        until("the return", || {
+            let returned = speed.has_returned();
+            let (real, time) = game.ask();
+            assert!(!returned || real == time, "said to be back, but {} ms ahead", (time - real) / 10_000);
+            returned
+        });
+    }
+
+    #[test]
+    fn a_sleep_that_the_counter_goes_through_does_no_harm() {
+        static SLEPT: AtomicI64 = AtomicI64::new(0);
+        fn time(id: i32) -> i64 {
+            clock(libc::CLOCK_MONOTONIC) + if id == libc::CLOCK_BOOTTIME { SLEPT.load(Ordering::SeqCst) } else { 0 }
+        }
+        sleeps(time, &SLEPT, libc::CLOCK_BOOTTIME);
+    }
+
+    #[test]
+    fn a_sleep_that_the_counter_does_not_see_does_no_harm() {
+        static SLEPT: AtomicI64 = AtomicI64::new(0);
+        fn time(id: i32) -> i64 {
+            let slept = SLEPT.load(Ordering::SeqCst);
+            let now = clock(libc::CLOCK_MONOTONIC);
+            match id {
+                libc::CLOCK_BOOTTIME => now + slept,
+                // Far from the others from the beginning.
+                libc::CLOCK_MONOTONIC_RAW => now - 10 * SECOND,
+                _ => now,
+            }
+        }
+        sleeps(time, &SLEPT, libc::CLOCK_MONOTONIC);
+    }
+
+    #[test]
+    fn code_stays_until_a_game_that_was_left_ahead_asks_for_the_time() {
+        let game = Fake::new(clock, libc::CLOCK_MONOTONIC_RAW);
+        // An earlier Stopar has crashed and left the game 0.4 s ahead.
+        let (real, _) = game.ask();
+        let ahead =
+            Line { r0: 0, g0: 0, r1: real, g1: real + 4_000_000, r2: real, g2: real + 4_000_000, s0: ONE, s1: ONE };
+        game.publish(7, &[ahead, Line::SAME, Line::SAME, Line::SAME]);
+        assert!(game.ask().1 > game.ask().0);
+        let mut speed = game.speed();
+        speed.stop();
+        // The game is paused.
+        for _ in 0..60 {
+            thread::sleep(Duration::from_millis(20));
+            assert!(!speed.has_returned(), "the code would go while the game is ahead");
+        }
+        assert_eq!(speed.info().state, SpeedState::Listening);
+        let mut seen = false;
+        until("the return", || {
+            let returned = speed.has_returned();
+            let (real, time) = game.ask();
+            assert!(!returned || real == time);
+            seen |= matches!(speed.info().state, SpeedState::Returning { left } if left > Duration::from_millis(100));
+            returned
+        });
+        assert!(seen, "it does not say how long it takes");
+    }
+
+    #[test]
+    fn a_game_that_stands_still_holds_nobody() {
+        let game = Fake::new(clock, libc::CLOCK_MONOTONIC_RAW);
+        let mut speed = game.speed();
+        speed.set(2., None).unwrap();
+        assert!((game.play(Duration::from_millis(1000)) - 2.).abs() < 0.05);
+        // The moment of the next change is in the future of its clocks, which do not move any more.
+        for wait in [5, 1200] {
+            speed.set(if wait == 5 { 3. } else { 4. }, None).unwrap();
+            thread::sleep(Duration::from_millis(wait));
+            game.frozen.store(true, Ordering::SeqCst);
+        }
+        let start = Instant::now();
+        drop(speed);
+        assert!(start.elapsed() < Duration::from_millis(400), "it took {:?}", start.elapsed());
+        // It goes on, and the speed has ended.
+        game.frozen.store(false, Ordering::SeqCst);
+        thread::sleep(LEASE);
+        assert!((game.play(Duration::from_millis(400)) - 1.).abs() < 0.05);
+        drop(game.ticks);
+    }
+
+    #[test]
+    fn a_new_window_goes_on_from_the_last_thing_the_old_one_wrote() {
+        let game = Fake::new(clock, libc::CLOCK_MONOTONIC_RAW);
+        let keeper = Keeper::start(game.memory.clone(), game.at, false, game.source, Instant::now()).unwrap();
+        // The old one has checked that it is the owner, was held up, and writes only now.
+        thread::sleep(Duration::from_millis(40));
+        let (real, _) = game.ask();
+        let late = Line { r0: real, g0: real, r1: real, g1: real, r2: real, g2: real + 9_000_000, s0: ONE, s1: ONE };
+        let record = [late, Line::SAME, Line::SAME, Line::SAME];
+        game.publish(1, &record);
+        for _ in 0..100 {
+            game.ask();
+            thread::sleep(Duration::from_millis(3));
+        }
+        let first = inject::record_from(&game.memory.read_array(game.at + inject::record_at(1)).unwrap());
+        assert_eq!(first, record, "a record that was valid has been overwritten");
+        let (number, _) = read_record(&game.memory, game.at).unwrap();
+        let (real, time) = game.ask();
+        assert!(number >= 2 && time - real == 9_000_000, "{number}, {} ms", (time - real) / 10_000);
+        drop(keeper);
+    }
 
     #[test]
     fn drivers_and_sound_get_the_real_time() {

@@ -296,7 +296,7 @@ pub fn killed_at_any_moment(kind: Kind) -> Outcome {
         let ready = next_line(&mut lines)?;
         ensure!(ready == "ready", "{ready}");
         // The first ones hit the moment when the code is added, the others when speeds change.
-        sleep(Duration::from_micros(random(if round < 6 { 60_000 } else { 400_000 })));
+        sleep(Duration::from_micros(if round < 6 { random(60_000) } else { 300_000 + random(500_000) }));
         let tree = process::tree(&process::list(), child.id() as i32);
         let helpers: Vec<i32> = tree.iter().filter(|p| p.name == "stopar-helper").map(|p| p.pid).collect();
         if round % 2 == 1
@@ -349,6 +349,82 @@ pub fn change_forever(args: &[String]) {
         }
         sleep(Duration::from_millis(i as u64 % 40));
     }
+}
+
+/// What an earlier Stopar has left is used only when all of it is there.
+pub fn left_is_checked(kind: Kind) -> Outcome {
+    let mut u = start(kind)?;
+    let before = code(&u.rig)?;
+    u.run(Command::SetSpeed { speed: 2. })?;
+    sleep(Duration::from_millis(300));
+    // The page with the jumps says where the code is.
+    let maps = stopar_target::maps::read(u.rig.pid)?;
+    let own = maps.iter().filter(|m| m.read && m.write && m.exec && !m.is_file());
+    let pages = own.flat_map(|m| (m.start..m.end).step_by(0x1000));
+    let page = pages.into_iter().find(|p| u.rig.mem.read_array(*p).is_ok_and(|b: [u8; 14]| b == *b"stopar jumps v"));
+    let page = page.ok_or("no page with jumps")?;
+    let word = |at: u64| u.rig.mem.read_u64(at);
+    let (code_at, size) = (word(page + 16)?, word(page + 48)?);
+    let version = word(page + 24)?;
+    let new_session = |u: User, name: &str| -> Result<User, Failed> {
+        let id = u.rig.id.clone();
+        let User { rig, session } = u;
+        drop(session);
+        let mut u = User { session: Session::new(config(&format!("{id}-{name}"))), rig };
+        u.run(Command::Attach { pid: u.rig.pid })?;
+        Ok(u)
+    };
+    // Each of them is damage that a game could do to its own memory: where, what, and what is said about it.
+    let last = code_at + size - 1;
+    // The jump as it is remembered for the first function; the game does not run through that.
+    let jump = page + 0x1000 + 24 + 24 + 1;
+    let damages: [(&str, u64, Vec<u8>, &str); 6] = [
+        ("code", last, vec![0x5a], "damaged"),
+        ("place", page + 16, (code_at + 0x1000).to_le_bytes().to_vec(), "damaged"),
+        ("count", page + 32, vec![0; 8], "damaged"),
+        ("jump", jump, vec![0x33], "damaged"),
+        ("size", page + 48, vec![0xff; 8], "damaged"),
+        ("version", page + 24, (version + 1).to_le_bytes().to_vec(), "another version"),
+    ];
+    for (name, at, bytes, expected) in damages {
+        let good = u.rig.mem.read_vec(at, bytes.len())?;
+        ensure!(good != bytes, "{name} is no damage");
+        u.rig.mem.write(at, &bytes)?;
+        u = new_session(u, name)?;
+        let e = u.refused(Command::SetSpeed { speed: 3. })?;
+        ensure!(matches!(&e, Error::NoSpeed(why) if why.contains(expected)), "{name}: {e}");
+        u.rig.mem.write(at, &good)?;
+    }
+    u = new_session(u, "good")?;
+    ensure!(u.speed()?.state == SpeedState::On, "what is whole is not used");
+    u.stop()?;
+    code_unchanged(&u.rig, &before)?;
+    never_back(&u.rig)?;
+    runs(&u.rig)
+}
+
+/// Waits that are unusual: over long ago, as good as endless, and cancelled in the middle.
+pub fn unusual_waits(kind: Kind) -> Outcome {
+    let mut u = start_with(kind, Options { args: &[], ..Default::default() })?;
+    let check = |rig: &Rig| -> Result<Vec<u64>, Failed> {
+        let actions = rig.mem.read_u32(rig.addr("actions"))?;
+        rig.mem.write(rig.addr("checked"), &[0; 96])?;
+        rig.act(7);
+        wait_until("the waits are checked", || rig.mem.read_u32(rig.addr("actions")).is_ok_and(|now| now > actions))?;
+        (0..8).map(|i| Ok(rig.mem.read_u64(rig.addr("checked") + i * 8)?)).collect()
+    };
+    // All of it is as it should be, and all three threads have cleaned up.
+    let good = [1, 1, 1, 1, 1, 1, 3, 3];
+    let without = check(&u.rig)?;
+    ensure!(without == good, "{without:?} without the speed");
+    for speed in [0.1, 1., 10.] {
+        u.set(speed)?;
+        sleep(Duration::from_millis(200));
+        let with = check(&u.rig)?;
+        ensure!(with == good, "{with:?} at {speed}");
+    }
+    never_back(&u.rig)?;
+    runs(&u.rig)
 }
 
 pub fn of_a_silent_program(kind: Kind) -> Outcome {

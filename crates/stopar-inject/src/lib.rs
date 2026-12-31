@@ -29,10 +29,12 @@ pub mod at {
     pub const PAGES: u64 = 40;
     pub const USED: u64 = 64;
     pub const ORIGINAL: u64 = 128;
-    pub const LISTS: u64 = 1664;
-    pub const RECORDS: u64 = 18016;
+    pub const OPEN: u64 = 640;
+    pub const FIND: u64 = 648;
+    pub const LISTS: u64 = 1728;
+    pub const RECORDS: u64 = 18080;
 }
-const MARK: &[u8; 16] = b"stopar speed v1\0";
+const MARK: &[u8; 16] = b"stopar speed v2\0";
 const RECORD: usize = 64 * LINES;
 const RECORDS: usize = 256;
 const LIST: usize = 8 + 16 * MAX_RANGES;
@@ -42,14 +44,41 @@ pub const MAX_RANGES: usize = 255;
 /// Most hooks, and the number that is added for functions with 64-bit seconds in 32-bit programs.
 pub const HOOKS: usize = 64;
 pub const WIDE: usize = 32;
-const DATA: usize = at::RECORDS as usize + RECORDS * RECORD;
+/// Size of the data.
+pub const DATA: usize = at::RECORDS as usize + RECORDS * RECORD;
 
 /// The code for one bitness. Its data follow right behind it.
 pub struct Payload {
     pub image: &'static [u8],
-    hooks: [Option<u32>; HOOKS],
-    /// Tells this version of the code from others.
-    pub version: u64,
+    hooks: [Option<u64>; HOOKS],
+    /// Of the whole image, to find out whether it is still whole in a game.
+    pub hash: u64,
+}
+
+/// The number of the data and of the way they are used. It has to change with every change of the offsets in
+/// [`at`], of [`Line`], or of what they mean. The code itself may be different: another compiler makes other code
+/// that works with the same data.
+pub const VERSION: u64 = 2;
+
+/// What the code in a game has to have in common with ours, whichever compiler made it: it is whole, and its data
+/// begin right behind it. Returns the offsets of its hooks.
+pub fn check_image(image: &[u8], expected: u64) -> Option<Vec<(usize, u64)>> {
+    let valid = image.starts_with(MARK) && image.len().is_multiple_of(4096) && hash(image) == expected;
+    valid.then(|| hooks(image).collect())
+}
+
+/// Longest image that is read from a game.
+pub const MAX_IMAGE: usize = 1 << 18;
+
+fn hash(image: &[u8]) -> u64 {
+    image.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3))
+}
+
+fn hooks(image: &[u8]) -> impl Iterator<Item = (usize, u64)> + '_ {
+    let word = |entry: &[u8; 8], at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|k| entry[at + k]));
+    let entries = image[MARK.len()..].as_chunks::<8>().0.iter();
+    let entries = entries.map(move |entry| (word(entry, 0) as usize, u64::from(word(entry, 4))));
+    entries.take_while(|(number, _)| *number < HOOKS).filter(|(_, offset)| *offset < image.len() as u64)
 }
 
 impl Payload {
@@ -63,15 +92,9 @@ impl Payload {
 
     fn read(image: &'static [u8]) -> Self {
         assert!(image.starts_with(MARK) && image.len().is_multiple_of(4096));
-        let mut hooks = [None; HOOKS];
-        for entry in image[MARK.len()..].as_chunks::<8>().0 {
-            let [number, offset] = [0, 4].map(|i| u32::from_le_bytes([0, 1, 2, 3].map(|k| entry[i + k])));
-            let Some(slot) = hooks.get_mut(number as usize) else { break };
-            *slot = Some(offset);
-        }
-        let version =
-            image.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| (hash ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
-        Self { image, hooks, version }
+        let mut slots = [None; HOOKS];
+        hooks(image).for_each(|(number, offset)| slots[number] = Some(offset));
+        Self { image, hooks: slots, hash: hash(image) }
     }
 
     /// Where the data begin, from the start of the code.
@@ -86,7 +109,7 @@ impl Payload {
 
     /// Where the function for a hook begins.
     pub fn hook(&self, number: usize) -> Option<u64> {
-        self.hooks.get(number).copied().flatten().map(u64::from)
+        self.hooks.get(number).copied().flatten()
     }
 }
 
@@ -160,12 +183,15 @@ impl Line {
         Line { r0, g0, r1: from, g1, r2: from + lasts, g2: g1 + scaled(lasts, s1), s0, s1 }
     }
 
-    /// Whether nothing changes on its own from `now` until `from`. The wall clock may have been set back far
-    /// before the last change, which would not come for a long time.
+    /// Whether nothing changes on its own from `now` until `from`. A change that is to come at `from` or later is
+    /// replaced by the new one.
     pub fn is_settled(&self, now: i64, from: i64) -> bool {
-        const FAR: i64 = 1_000_000_000;
-        let changes = |at: i64| now < at && at <= from.saturating_add(FAR) && (at <= from || at == self.r1);
-        !changes(self.r1) && !changes(self.r2)
+        ![self.r1, self.r2].iter().any(|at| now < *at && *at < from)
+    }
+
+    /// Whether the time is the real one from `real` on.
+    pub fn is_real(&self, real: i64) -> bool {
+        *self == Self::SAME || self.g2 == self.r2 && real >= self.r2
     }
 
     pub fn to_bytes(&self) -> [u8; 64] {

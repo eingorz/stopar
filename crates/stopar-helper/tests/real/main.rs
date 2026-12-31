@@ -107,6 +107,7 @@ fn trials() -> Vec<Trial> {
         each("script_from_a_table_after_a_restart", foreign, script::from_a_table);
         each("script_killed_at_any_moment", foreign, script::killed_at_any_moment);
         each("script_half_taken_back_keeps_its_memory", foreign, script::half_taken_back);
+        each("speed_left_in_a_game_is_checked", foreign, speed::left_is_checked);
         each("speed_is_as_set_and_goes_away", foreign, speed::is_as_set);
         each("speed_changes_from_many_threads", foreign, speed::changes_from_many_threads);
         each("speed_with_scripts", foreign, speed::with_scripts);
@@ -141,6 +142,7 @@ fn trials() -> Vec<Trial> {
         }
         if kind.platform == Platform::Native {
             each("root_helper_refuses_protected_processes", &root_namespace, root::refuses_protected_processes);
+            each("speed_and_unusual_waits", foreign, speed::unusual_waits);
             each("refuses_disabled_dumps", &None, checks::refuses_disabled_dumps);
             each("restart_with_active_hook", &None, checks::restart_with_active_hook);
             each("revert_under_a_busy_thread", &None, checks::revert_under_a_busy_thread);

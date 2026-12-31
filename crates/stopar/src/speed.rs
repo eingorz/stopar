@@ -62,6 +62,10 @@ impl Main {
         px(if window.viewport_size().width < NARROW { 50. } else { 288. } + frame)
     }
 
+    fn turning_off(&self) -> bool {
+        matches!(self.speed.state, SpeedState::Returning { .. } | SpeedState::Listening)
+    }
+
     fn can_set_speed(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.running)
     }
@@ -148,7 +152,7 @@ impl Main {
         }
         let enabled = self.can_set_speed();
         let speed = &self.speed;
-        let returning = matches!(speed.state, SpeedState::Returning { .. });
+        let returning = self.turning_off();
         let changed = enabled && (speed.speed != 1. || returning);
         let (text, value) = match () {
             () if changed => (CHANGED, CHANGED),
@@ -158,6 +162,7 @@ impl Main {
         let shown = match speed.state {
             _ if !enabled => times(1.),
             SpeedState::Returning { left } => format!("off in {}", lasting(left)),
+            SpeedState::Listening => "turning off".into(),
             _ => times(speed.speed),
         };
         let label = format!("Speed {shown}");
@@ -195,11 +200,11 @@ impl Main {
         let now = self.speed.speed;
         let on = self.speed.state != SpeedState::Off;
         let title = match self.speed.state {
-            SpeedState::Returning { .. } => "turning off".into(),
+            SpeedState::Returning { .. } | SpeedState::Listening => "turning off".into(),
             _ => times(now),
         };
         let quick = QUICK.iter().map(|(speed, id, label)| {
-            let chosen = *speed == now && !matches!(self.speed.state, SpeedState::Returning { .. });
+            let chosen = *speed == now && !self.turning_off();
             let speed = *speed;
             row()
                 .id(*id)
@@ -295,6 +300,7 @@ impl Main {
                 );
                 ("undo-2", CHANGED, text)
             }
+            (SpeedState::Listening, _) => ("undo-2", CHANGED, LISTENING.into()),
             (SpeedState::On, Heard::Never) => ("triangle-alert", CHANGED, DEAF.into()),
             (SpeedState::On, Heard::Waiting) => ("gauge", TEXT_3, "Waiting for the game to ask for the time.".into()),
             (SpeedState::On, Heard::Yes) => {
@@ -312,6 +318,8 @@ impl Main {
     }
 }
 
+const LISTENING: &str = "Waiting for the game to ask for the time once more. Only then is it certain that time will not \
+                         jump, and the original code comes back. If the game is paused, let it run.";
 const DEAF: &str = "The game does not ask the system for the time, so the speed has no effect. It may read the counter \
                     of the processor itself or take its time from a server.";
 
