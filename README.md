@@ -37,8 +37,8 @@ More screens are in [design/png](design/png).
 
 ## Status and roadmap
 
-Steps 1 and 2 are done, except for the password-protected helper: its tests passed
-on one machine (native 64-bit and Wine 32-bit), but it is not ready for use, see
+Steps 1 and 2 are done. The password-protected helper was reworked after a review
+and has yet to be tested again with a real password, see
 [Safety and limits](#safety-and-limits).
 
 What works, so far only as commands for the future window:
@@ -66,6 +66,8 @@ It also checks these things on small programs built for the purpose, 64-bit and
   the program
 - a simple code hook, and restoring the original bytes
 - the program keeps running after Stopar's processes are killed mid-operation
+- the helper gives up root and refuses protected processes (native and Wine, the
+  refusals native only; root is simulated in a user namespace)
 
 With the default `ptrace_scope=1`, a Proton program could be opened directly. A
 plain Wine or native program could not, unless Stopar started it. 32-bit programs
@@ -144,8 +146,13 @@ These are design rules for version 1:
   stop.
 - **The window never runs as root.** If the system denies access to a game, a
   small helper asks for a password. System-wide protection stays as it is.
-- **The privileged helper is not ready for use.** A review found problems that are
-  not fixed yet, so do not run it through `pkexec`.
+- **The helper keeps one right.** After the password it switches back to your user
+  and keeps only the permission to debug processes. It serves one game, so each
+  attached game needs the password again. It refuses programs of other users and
+  programs that protect themselves, such as `ssh-agent`.
+- **The password path is not verified yet.** The findings of a review are fixed and
+  tested without a password. A test through the real `pkexec` and with an
+  [installed helper](packaging/README.md) is still missing.
 - **Table scripts are untrusted.** Lua will run only after consent, without access
   to files or the network. Code that a script injects into the game is outside
   that sandbox and can do anything your account can, so only open tables from

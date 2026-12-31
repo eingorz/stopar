@@ -52,20 +52,29 @@ With `ptrace_scope=1`, a process may open the memory of others for writing only 
 | Option | Assessment |
 |---|---|
 | Direct access | Works for a process in a user namespace created by the same user. **Verified for Proton in the Steam Runtime**, 64-bit and 32-bit, for ptrace as well. The kernel denies access to an ordinary unrelated process and to plain Wine. |
-| **Polkit helper** | **Recommended.** Password once per session, only a small process holds the rights, the system does not change. |
+| **Polkit helper** | **Recommended.** Password once for each attached game, only a small process holds the rights, the system does not change. |
 | `cap_sys_ptrace` on the binary | No password, but anyone under the same user can misuse the program to read other processes. |
 | Starting the game through `stopar run` | No root, the game is a descendant of the helper. **Verified** natively and in Wine. It cannot attach to a running game, and access ends with the helper. If the game starts in its own user namespace, access need not end; access from outside is verified, but some distributions restrict these namespaces. |
 | `ptrace_scope=0` | Weakens the whole system. Stopar will never do or offer this. |
 
-Procedure: try direct access first and offer the helper if it is denied. The helper checks that the target belongs to the calling user and is not protected (setuid, capabilities, dumps disabled), opens `/proc/pid/mem` and passes the file descriptor through a unix socket. It always performs the ptrace operations; where direct access is enough, it runs without root and without a password. The protocol has four requests: open, allocate, replace at most 32 bytes, revert. The UI never runs as root.
+Procedure: try direct access first and offer the helper if it is denied. The helper checks that the target belongs to the calling user and is not protected, opens `/proc/pid/mem` and passes the file descriptor through a unix socket. It always performs the ptrace operations; where direct access is enough, it runs without root and without a password. The protocol has four requests: open, allocate, replace at most 32 bytes, revert. The UI never runs as root.
 
-The path with a password through `pkexec` is **not ready for use**: a review of the helper found problems that are not fixed yet. The tests passed on one machine, natively 64-bit and in Wine 32-bit: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1` (two password prompts).
+**The helper with a password:**
+
+- **What runs as root:** only `/usr/lib/stopar/stopar-helper`, started through `/usr/bin/pkexec`. The path is fixed in the code, and the file and all directories above it must belong to root and be writable only by root. Only the user can ask for the helper, not a script. The polkit policy and the installation are in [packaging](packaging/README.md).
+- **Giving up root:** before it does anything else, the helper switches to the UID, GID and groups of the user and keeps only `CAP_SYS_PTRACE`. It empties the bounding set, sets `no_new_privs` and disables its own dumps.
+- **One helper, one game:** the password is needed once for each attached game, not once per session. A helper that accepted more targets would turn one password into access to all programs of the user for as long as it runs.
+- **Order:** the helper opens a pidfd and the `/proc/PID` directory, checks the owner, stops the process, checks again and only then opens its memory. These descriptors stay open, so a reused PID or an `exec` never leads it to another program. The watchdog gets the same descriptors.
+- **Refused:** a process in which any UID or GID differs from the user's, one with capabilities, one that disabled dumps, and one in a user namespace that somebody else created.
+
+**Verified** without a password as root of a separate user namespace, natively and in Wine, 64-bit and 32-bit; the refusals natively only. After these changes, the path through the real `pkexec` and the installed policy is **not verified yet**. Two password prompts: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1`.
 
 ## Breakpoints and injection
 
 - **Find what writes/accesses:** a hardware watchpoint through `perf_event_open`, which does not stop the game. The kernel requires only the right to read for it, so Yama does not restrict it: **verified**, it works even on a process whose memory we may not open. It shows the address behind the instruction; the disassembler finds the previous one. At most 4 at a time, 8 bytes each. It does not see writes that the kernel makes for the program. Measured with `perf_event_paranoid=2`; a stricter value will probably need the helper. The fallback through debug registers and ptrace is not written yet.
 - **Wine:** `wineserver` uses ptrace as well, and a process can have only one tracer. So we attach briefly and detach right away.
-- **Safe detaching:** the tracer is the helper, not the UI. Before each intervention it records the original bytes and the state of registers. After an error, a timeout or a crash of the UI it restores the bytes, clears the debug registers, detaches and lets the game run on. The kernel removes `perf` watchpoints itself. For a crash of the helper itself, a watchdog process also holds the record. We do not use `PTRACE_O_EXITKILL`. **Verified** with `kill -9` of the UI, of the helper at six points of an intervention, and of a process with a watchpoint: the program runs on and the code is unchanged.
+- **Safe detaching:** the tracer is the helper, not the UI. Before each intervention it records the original bytes and the state of registers. After an error, a timeout or a crash of the UI it restores the bytes, clears the debug registers, detaches and lets the game run on. The kernel removes `perf` watchpoints itself. For a crash of the helper itself, a watchdog process also holds the record. We do not use `PTRACE_O_EXITKILL`. **Verified** with `kill -9` of the UI, of the helper at seven points of an intervention, and of a process with a watchpoint: the program runs on and the code is unchanged. If one part cannot be restored, the others still are, and what remains is reported.
+- **Patches:** two active patches must not overlap. Bytes are restored only when no thread stands inside them; otherwise the helper lets the game run for a moment and tries again for up to half a second. Then the patch stays whole and the helper reports it.
 - **Orphaned thread:** after the death of the tracer the kernel releases the threads at once, so registers cannot be restored in time. A syscall in the target therefore runs from the code `syscall; jmp $`: the thread waits in it until the watchdog restores it. The code lies in the unused end of a page.
 - **Crash of the helper and the watchdog at once:** a finished hook stays written and the program runs on (verified). If both crashed in the middle of a syscall, one thread would stay stuck; we neither verify nor handle this.
 - **32-bit:** new Wine (WoW64) runs a 32-bit game in a 64-bit process. We take the bitness from the PE header and the `CS` selector, not from ELF. **Verified** in Wine and in Proton.
@@ -156,7 +165,8 @@ Measured on kernel 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 and Proton Exper
 | `perf` watchpoint, also from a process without access to the memory | yes | yes | yes |
 | Allocation, hook, restoring bytes, the program runs on | yes | yes, only a few pages for 32-bit | yes |
 | `kill -9` of the helper, the UI and the watchpoint | runs on | runs on | runs on |
-| Helper with a password through `pkexec` (not ready for use) | yes, 64-bit only | yes, 32-bit only | not needed |
+| Helper with root rights, simulated in a user namespace | yes | yes | not needed |
+| Helper with a password through `pkexec`, before the fixes from the review | yes, 64-bit only | yes, 32-bit only | not needed |
 
 **Not verified:** a real game, Proton started by the Steam client, other versions of Proton and the runtime, Steam in Flatpak, Intel CPUs, other distributions, and running alongside an application that `wineserver` is just debugging.
 
@@ -179,7 +189,7 @@ The scan commands are in `stopar-app`, there is no window yet. `cargo test` comp
 
 ## Order of steps
 
-1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. Fixing the findings of the helper review remains.
+1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. The findings of the helper review are fixed; the path through `pkexec` has to be verified again.
 2. **Done:** scan, filter for fluctuating values, snapshot groups.
 3. UI: process picker, scan, results, table, freezing; `.CT`.
 4. Pointer scan, search for the base address, comparison after a restart.
