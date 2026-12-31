@@ -7,13 +7,14 @@ use crate::{
 };
 use libtest_mimic::Failed;
 use std::{
+    collections::BTreeSet,
     sync::{Condvar, Mutex, PoisonError},
     thread::sleep,
     time::{Duration, Instant},
 };
 use stopar_app::{
-    BytesView, CodeView, Command, Effect, Error, Fields, JobState, Origin, PathRow, Reply, Session, ValueKind,
-    WatchInfo, WatchRow, WatchState, Watching, core::Kind as Number,
+    BytesView, CodeView, Command, Effect, Error, Fields, JobState, Origin, PathModules, PathOptions, PathRow, Reply,
+    Session, ValueKind, WatchInfo, WatchRow, WatchState, Watching, core::Kind as Number,
 };
 use stopar_target::watch::Refused;
 
@@ -301,18 +302,40 @@ pub fn narrows_the_pointer_scan(kind: Kind) -> Outcome {
     let found = info.rows[0].last.as_ref()?;
     ensure!((found.offset, found.object) == (last, health - last as u64), "{:#x?}", info.rows[0]);
 
-    let mut find = |last| -> Result<Vec<PathRow>, Failed> {
+    let mut find = |last| -> Result<(Vec<PathRow>, PathOptions), Failed> {
         u.run(Command::FindPaths { addr: health, kind: FLOAT, name: "Health".into(), options: None, last })?;
         let wait = Command::WaitJob { time: Duration::from_secs(60) };
         ask!(u, wait, Reply::Job(JobState::Finished(s)) => ensure!(s.paths, "{s:?}"));
-        ask!(u, Command::Paths { offset: 0, limit: usize::MAX }, Reply::PathRows(rows) => Ok(rows))
+        let info = ask!(u, Command::PathsInfo, Reply::Paths(info) => info.ok_or("no paths")?);
+        ask!(u, Command::Paths { offset: 0, limit: usize::MAX }, Reply::PathRows(rows) => Ok((rows, info.options)))
     };
-    let (all, exact) = (find(None)?, find(Some(last))?);
+    let ((all, first), (exact, second)) = (find(None)?, find(Some(last))?);
     ensure!(exact.iter().all(|r| r.offsets.last() == Some(&last) && r.end() == Some(health)), "{exact:?}");
     let way = [0x38, 0x2b0, last];
     ensure!(exact.iter().any(|r| r.offsets == way), "the path that always works is missing");
-    let short = |rows: &[PathRow]| rows.iter().filter(|r| r.offsets.len() <= 3).count();
-    ensure!(!exact.is_empty() && short(&exact) <= short(&all), "{} of {}", exact.len(), all.len());
+    // The automatic search tries longer paths and offsets until it has enough of them, so the second one may go
+    // further. Within what both of them have tried, it finds exactly those paths of the first that end this way.
+    let exe = std::path::Path::new(kind.program()?).file_name().unwrap().to_str().unwrap();
+    let tried = |r: &PathRow, o: &PathOptions| {
+        let reach = if o.negative { -i64::from(o.max_offset) } else { 0 }..=i64::from(o.max_offset);
+        let near = r.offsets.iter().all(|offset| reach.contains(&i64::from(*offset)));
+        near && r.offsets.len() <= o.depth && (o.modules == PathModules::All || *r.module == *exe)
+    };
+    // A counter can look like a pointer for a moment, so it starts a path in one search and not in the other.
+    let bases: BTreeSet<u64> = all.iter().chain(&exact).map(|r| r.through[0]).collect();
+    let rig = &u.rig;
+    let values = || bases.iter().map(|base| rig.mem.read_u64(*base).ok()).collect::<Vec<_>>();
+    let before = values();
+    sleep(Duration::from_millis(100));
+    let moving = bases.iter().zip(before.into_iter().zip(values()));
+    let moving: BTreeSet<u64> = moving.filter(|(_, (before, now))| before != now).map(|(base, _)| *base).collect();
+    let common = |rows: &[PathRow]| -> BTreeSet<(String, u64, Vec<i32>)> {
+        let ours = rows.iter().filter(|r| r.offsets.last() == Some(&last) && tried(r, &first) && tried(r, &second));
+        let ours = ours.filter(|r| !moving.contains(&r.through[0]));
+        ours.map(|r| (r.module.to_string(), r.offset, r.offsets.clone())).collect()
+    };
+    let (of_all, of_exact) = (common(&all), common(&exact));
+    ensure!(!of_exact.is_empty() && of_exact == of_all, "{} and {} paths differ", of_exact.len(), of_all.len());
     let info = ask!(u, Command::PathsInfo, Reply::Paths(info) => info.ok_or("no paths")?);
     ensure!(info.automatic && info.options.last == Some(last), "{info:?}");
     runs(&u.rig)
