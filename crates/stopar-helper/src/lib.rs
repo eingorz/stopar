@@ -1,12 +1,13 @@
 //! Protocol and client of the helper.
 //!
-//! The helper gets one end of a `SOCK_SEQPACKET` socketpair as stdin. It can do only four things:
-//! open the memory of a process of the calling user, allocate in it, replace a few bytes and restore them.
+//! The helper gets one end of a `SOCK_SEQPACKET` socketpair as stdin. It can do only five things:
+//! open the memory of a process of the calling user, allocate in it and free that again, replace a few bytes
+//! and restore them.
 //! It restores everything it replaced when the connection closes.
 
 pub mod protocol;
 
-use protocol::{FailKind, Request, Response};
+use protocol::{Change, FailKind, Request, Response};
 use std::{
     ffi::OsStr,
     fmt, fs, io,
@@ -166,10 +167,22 @@ impl Client {
         }
     }
 
+    /// Frees memory from [`alloc`](Self::alloc). Fails with `Busy` while a thread may still run in it.
+    pub fn free(&mut self, addr: u64) -> Result<()> {
+        match self.call(&Request::Free { addr })?.0 {
+            Response::Freed => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
     /// Replaces `expect` with `new`. `moves` says where to move a thread that stands in the middle.
     pub fn patch(&mut self, addr: u64, expect: &[u8], new: &[u8], moves: &[(u64, u64)]) -> Result<u32> {
-        let request = Request::Patch { addr, expect: expect.to_vec(), new: new.to_vec(), moves: moves.to_vec() };
-        match self.call(&request)?.0 {
+        self.patch_all(vec![Change { addr, expect: expect.to_vec(), new: new.to_vec(), moves: moves.to_vec() }])
+    }
+
+    /// Makes all the changes at once, or none of them. They are also reverted together.
+    pub fn patch_all(&mut self, changes: Vec<Change>) -> Result<u32> {
+        match self.call(&Request::Patch { changes })?.0 {
             Response::Patched { id } => Ok(id),
             other => Err(unexpected(other)),
         }

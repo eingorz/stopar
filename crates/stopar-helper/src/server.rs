@@ -2,17 +2,18 @@
 
 use crate::{
     journal::Journal,
+    space::Space,
     target::{Caller, Target, pidfd_open},
-    tracer::{self, Failure, Place, Result, Stopped, fail, fault},
+    tracer::{self, Failure, Result, fail},
 };
 use std::{
     os::fd::{AsRawFd, OwnedFd},
     ptr,
 };
-use stopar_helper::protocol::{self, FailKind, MAX_ALLOC, MAX_PATCH, Request, Response};
-use stopar_target::{Bits, maps, modules::CodeSpace};
-
-const PAGE: u64 = 0x1000;
+use stopar_helper::protocol::{
+    self, Change, FailKind, MAX_ALLOC, MAX_CHANGE, MAX_CHANGES, MAX_PATCH, Request, Response,
+};
+use stopar_target::maps;
 
 pub struct Server {
     pub socket: OwnedFd,
@@ -21,6 +22,7 @@ pub struct Server {
     pub caller: Caller,
     pub journal: Journal,
     pub target: Option<Target>,
+    pub space: Space,
 }
 
 impl Server {
@@ -76,20 +78,26 @@ impl Server {
                 if size == 0 || size > MAX_ALLOC {
                     return fail(FailKind::Invalid, "invalid allocation size");
                 }
-                let addr = self.alloc(near, u64::from(size).next_multiple_of(PAGE))?;
+                let addr = self.space.alloc(target(&self.target)?, &self.journal, near, size)?;
                 Ok((Response::Allocated { addr }, None))
             }
-            Request::Patch { addr, expect, new, moves } => {
-                let end = addr.checked_add(expect.len() as u64);
-                if expect.is_empty() || expect.len() != new.len() || new.len() > MAX_PATCH || end.is_none() {
+            Request::Free { addr } => {
+                self.space.free(target(&self.target)?, &self.journal, addr)?;
+                Ok((Response::Freed, None))
+            }
+            Request::Patch { changes } => {
+                let size: usize = changes.iter().map(|c| c.new.len()).sum();
+                if changes.is_empty() || changes.len() > MAX_CHANGES || size > MAX_PATCH || !changes.iter().all(valid) {
                     return fail(FailKind::Invalid, "invalid patch size");
                 }
-                let target = self.target()?;
-                let id = intervene(target)?.patch(&target.mem, &self.journal, addr, &expect, &new, &moves)?;
+                let target = target(&self.target)?;
+                let stopped = target.intervene()?;
+                let maps = maps::read_in(&target.process.dir)?;
+                let id = stopped.patch(&target.mem, &maps, &self.journal, &changes)?;
                 Ok((Response::Patched { id }, None))
             }
             Request::Revert { id } => {
-                tracer::revert(self.target()?, &self.journal, id)?;
+                tracer::revert(target(&self.target)?, &self.journal, id)?;
                 Ok((Response::Reverted, None))
             }
         }
@@ -105,36 +113,13 @@ impl Server {
         self.target = Some(target);
         Ok(())
     }
-
-    fn target(&self) -> Result<&Target> {
-        self.target.as_ref().map_or_else(|| fail(FailKind::Invalid, "no target"), Ok)
-    }
-
-    fn alloc(&self, near: Option<u64>, size: u64) -> Result<u64> {
-        const LIMIT32: u64 = 0xffff_0000;
-        const LIMIT64: u64 = 0x7fff_ffff_0000;
-        const MIDDLE32: u64 = 0x4000_0000;
-        let Target { process, mem } = self.target()?;
-        // The search takes long, so it comes before the game is stopped.
-        let space = CodeSpace::find(mem, &maps::read_in(&process.dir)?, &process.dir.file("exe")?)?;
-        let stopped = intervene(self.target()?)?;
-        let maps = maps::read_in(&process.dir)?;
-        let place = match (space.bits, near) {
-            (Bits::B64, None) => Some(Place::Anywhere),
-            (Bits::B64, Some(near)) => maps::free_near(&maps, near, size, LIMIT64).map(Place::Free),
-            (Bits::B32, near) => maps::free_near(&maps, near.unwrap_or(MIDDLE32), size, LIMIT32)
-                .map(Place::Free)
-                .or_else(|| space.wine_slack(&maps, size).map(Place::Reserved)),
-        };
-        match place {
-            Some(place) => stopped.mmap(mem, &maps, &self.journal, place, size),
-            None => fail(FailKind::NoSpace, "no free memory within jump range"),
-        }
-    }
 }
 
-fn intervene(target: &Target) -> Result<Stopped> {
-    let stopped = target.stop()?;
-    fault("stopped");
-    Ok(stopped)
+fn target(target: &Option<Target>) -> Result<&Target> {
+    target.as_ref().map_or_else(|| fail(FailKind::Invalid, "no target"), Ok)
+}
+
+fn valid(change: &Change) -> bool {
+    let (len, new) = (change.expect.len(), change.new.len());
+    len != 0 && len == new && len <= MAX_CHANGE && change.addr.checked_add(len as u64).is_some()
 }

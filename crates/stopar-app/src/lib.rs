@@ -43,17 +43,14 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_core::{Compare, FloatMatch, InputError, Kind, Relation, ValueType};
-use stopar_helper::{
-    Client,
-    protocol::{FailKind, MAX_PATCH},
-};
+use stopar_helper::{Client, protocol::FailKind};
 use stopar_table::AddressError;
 use stopar_target::{Mapping, Memory, Module, Process, anticheat, maps, modules, process, watch::Refused};
 use table::OpenTable;
 use watch::Watches;
 
-/// Most bytes of code that can be changed at once.
-pub const MAX_CODE: usize = MAX_PATCH;
+/// Most bytes of code that the user can change at once by hand.
+pub const MAX_CODE: usize = 32;
 
 /// The memory map of a game can have thousands of lines, so visible values share one for a while.
 const MAPS_FOR: Duration = Duration::from_millis(250);

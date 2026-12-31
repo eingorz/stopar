@@ -134,6 +134,13 @@ impl Target {
         Ok(stopped)
     }
 
+    /// [`stop`](Self::stop) for a change of the target.
+    pub fn intervene(&self) -> Result<Stopped> {
+        let stopped = self.stop()?;
+        tracer::fault("stopped");
+        Ok(stopped)
+    }
+
     /// Whether there is anything left to restore: neither the process nor its program has ended.
     pub fn is_alive(&self) -> bool {
         !has_ended(&self.process.pidfd) && self.mem.is_alive()

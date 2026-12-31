@@ -4,12 +4,15 @@
 //! `kill -9`, and the watchdog restores the target from it.
 
 use std::{
-    io, ptr,
+    io,
+    ops::Range,
+    ptr,
     sync::atomic::{AtomicU32, Ordering},
 };
-use stopar_helper::protocol::MAX_PATCH;
+use stopar_helper::protocol::MAX_CHANGE;
 
-pub const MAX_PATCHES: usize = 64;
+/// Most changes at once, of all patches together.
+const MAX_ACTIVE: usize = 2048;
 
 /// A thread that is executing our syscall.
 #[derive(Clone, Copy)]
@@ -26,11 +29,40 @@ pub struct Hijack {
 
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct Patch {
+pub struct Patched {
+    /// The patch this change belongs to.
+    pub patch: u32,
     pub addr: u64,
-    pub len: usize,
-    pub original: [u8; MAX_PATCH],
-    pub new: [u8; MAX_PATCH],
+    len: usize,
+    original: [u8; MAX_CHANGE],
+    new: [u8; MAX_CHANGE],
+}
+
+impl Patched {
+    /// Both have the same length, at most `MAX_CHANGE`.
+    pub fn new(patch: u32, addr: u64, original: &[u8], new: &[u8]) -> Self {
+        let mut change = Self { patch, addr, len: new.len(), original: [0; MAX_CHANGE], new: [0; MAX_CHANGE] };
+        change.original[..original.len()].copy_from_slice(original);
+        change.new[..new.len()].copy_from_slice(new);
+        change
+    }
+
+    pub fn original(&self) -> &[u8] {
+        &self.original[..self.len]
+    }
+
+    pub fn new_bytes(&self) -> &[u8] {
+        &self.new[..self.len]
+    }
+
+    pub fn range(&self) -> Range<u64> {
+        self.addr..self.addr + self.len as u64
+    }
+
+    /// Without the first byte: a thread that is to continue here would land inside an instruction.
+    pub fn inside(&self) -> Range<u64> {
+        self.addr + 1..self.addr + self.len as u64
+    }
 }
 
 #[repr(C)]
@@ -42,7 +74,7 @@ struct Slot<T> {
 #[repr(C)]
 struct Shared {
     hijack: Slot<Hijack>,
-    patches: [Slot<Patch>; MAX_PATCHES],
+    changes: [Slot<Patched>; MAX_ACTIVE],
 }
 
 #[derive(Clone, Copy)]
@@ -79,33 +111,50 @@ impl Journal {
         unsafe { clear(&raw const (*self.0).hijack) }
     }
 
-    pub fn add_patch(&self, value: Patch) -> Option<u32> {
-        let id = (0..MAX_PATCHES as u32).find(|id| self.patch(*id).is_none())?;
-        // SAFETY: id is within the array, otherwise see set_hijack.
-        unsafe { set(&raw mut (*self.0).patches[id as usize], value) }
-        Some(id)
-    }
-
-    pub fn patch(&self, id: u32) -> Option<Patch> {
-        if id as usize >= MAX_PATCHES {
-            return None;
+    /// Records all changes of a patch, or none if there is no room.
+    pub fn add(&self, changes: &[Patched]) -> bool {
+        let free: Vec<usize> = (0..MAX_ACTIVE).filter(|i| !self.is_active(*i)).take(changes.len()).collect();
+        if free.len() < changes.len() {
+            return false;
         }
-        // SAFETY: id is within the array, otherwise see set_hijack.
-        unsafe { get(&raw const (*self.0).patches[id as usize]) }
+        for (i, change) in free.into_iter().zip(changes) {
+            // SAFETY: i is within the array, otherwise see set_hijack.
+            unsafe { set(&raw mut (*self.0).changes[i], *change) }
+        }
+        true
     }
 
-    pub fn clear_patch(&self, id: u32) {
-        assert!((id as usize) < MAX_PATCHES);
-        // SAFETY: id is within the array, otherwise see set_hijack.
-        unsafe { clear(&raw const (*self.0).patches[id as usize]) }
+    fn is_active(&self, i: usize) -> bool {
+        // SAFETY: every caller passes an index within the array, otherwise see set_hijack.
+        unsafe { (*self.0).changes[i].active.load(Ordering::SeqCst) == 1 }
     }
 
-    pub fn patches(&self) -> Vec<(u32, Patch)> {
-        (0..MAX_PATCHES as u32).filter_map(|id| Some((id, self.patch(id)?))).collect()
+    /// All active changes with their place in the record.
+    pub fn changes(&self) -> Vec<(usize, Patched)> {
+        // SAFETY: i is within the array, otherwise see set_hijack.
+        (0..MAX_ACTIVE).filter_map(|i| Some((i, unsafe { get(&raw const (*self.0).changes[i]) }?))).collect()
+    }
+
+    pub fn of_patch(&self, patch: u32) -> Vec<(usize, Patched)> {
+        self.changes().into_iter().filter(|(_, c)| c.patch == patch).collect()
+    }
+
+    /// Numbers of patches with something left to revert.
+    pub fn patches(&self) -> Vec<u32> {
+        let mut patches: Vec<u32> = self.changes().iter().map(|(_, c)| c.patch).collect();
+        patches.sort_unstable();
+        patches.dedup();
+        patches
+    }
+
+    pub fn clear(&self, i: usize) {
+        assert!(i < MAX_ACTIVE);
+        // SAFETY: i is within the array, otherwise see set_hijack.
+        unsafe { clear(&raw const (*self.0).changes[i]) }
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.hijack().is_some() || !self.patches().is_empty()
+        self.hijack().is_some() || (0..MAX_ACTIVE).any(|i| self.is_active(i))
     }
 }
 

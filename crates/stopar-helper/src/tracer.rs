@@ -7,16 +7,19 @@
 //! - a thread inside the bytes to be patched is moved first, and only then are the bytes replaced.
 
 use crate::{
-    journal::{Hijack, Journal, Patch},
+    journal::{Hijack, Journal, Patched},
+    stacks,
     target::{Process, Target},
 };
 use std::{
     collections::BTreeSet,
-    io, ptr,
+    io,
+    ops::Range,
+    ptr,
     time::{Duration, Instant},
 };
-use stopar_helper::protocol::{FailKind, MAX_PATCH};
-use stopar_target::{Mapping, Memory, ProcDir};
+use stopar_helper::protocol::{Change, FailKind};
+use stopar_target::{Mapping, Memory, ProcDir, maps};
 
 #[derive(Debug)]
 pub struct Failure {
@@ -326,81 +329,119 @@ impl Stopped {
         Ok(get_regs(tid)?.rax)
     }
 
-    /// Replaces the bytes at `addr`. Moves threads inside them according to `moves`.
-    pub fn patch(
-        &self,
-        mem: &Memory,
-        journal: &Journal,
-        addr: u64,
-        expect: &[u8],
-        new: &[u8],
-        moves: &[(u64, u64)],
-    ) -> Result<u32> {
-        // Two patches over each other could be reverted only in the right order.
-        let end = addr + expect.len() as u64;
-        if journal.patches().iter().any(|(_, p)| p.addr < end && addr < p.addr + p.len as u64) {
-            return fail(FailKind::Conflict, format!("bytes at {addr:#x} belong to an active patch"));
+    /// Frees memory that `mmap` returned.
+    pub fn munmap(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, addr: u64, size: u64) -> Result<()> {
+        const SYS_MUNMAP: u64 = 11;
+        match self.syscall(mem, maps, journal, SYS_MUNMAP, [addr, size, 0, 0, 0, 0])? as i64 {
+            0 => Ok(()),
+            e => Err(io::Error::from_raw_os_error(-e as i32).into()),
         }
-        if mem.read_vec(addr, expect.len())? != expect {
-            return fail(FailKind::Conflict, format!("unexpected bytes at {addr:#x}"));
+    }
+
+    /// Makes all changes and returns their number. Moves threads inside them according to `moves`.
+    pub fn patch(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, changes: &[Change]) -> Result<u32> {
+        let id = journal.patches().last().map_or(1, |last| last.wrapping_add(1));
+        let new: Vec<Patched> = changes.iter().map(|c| Patched::new(id, c.addr, &c.expect, &c.new)).collect();
+        // Two changes over each other could be reverted only in the right order.
+        let mut taken: Vec<_> = journal.changes().iter().map(|(_, c)| c.range()).collect();
+        for change in &new {
+            let range = change.range();
+            if taken.iter().any(|t| t.start < range.end && range.start < t.end) {
+                return fail(FailKind::Conflict, format!("bytes at {:#x} belong to an active patch", change.addr));
+            }
+            taken.push(range);
+            if mem.read_vec(change.addr, change.original().len())? != change.original() {
+                return fail(FailKind::Conflict, format!("unexpected bytes at {:#x}", change.addr));
+            }
         }
+        let inside: Vec<_> = new.iter().map(Patched::inside).collect();
         let mut moved = Vec::new();
         for &tid in &self.tids {
             let regs = get_regs(tid)?;
-            if regs.rip <= addr || regs.rip >= end {
-                continue;
-            }
-            let destination = moves.iter().find(|(from, _)| *from == regs.rip);
-            match destination {
-                Some((_, to)) if (regs.orig_rax as i64) < 0 => {
-                    moved.push((tid, libc::user_regs_struct { rip: *to, ..regs }));
+            if inside.iter().any(|i| i.contains(&regs.rip)) {
+                let destination = changes.iter().flat_map(|c| &c.moves).find(|(from, _)| *from == regs.rip);
+                match destination {
+                    Some((_, to)) if (regs.orig_rax as i64) < 0 => {
+                        moved.push((tid, libc::user_regs_struct { rip: *to, ..regs }));
+                    }
+                    _ => return fail(FailKind::Busy, format!("thread {tid} is inside the patched bytes")),
                 }
-                _ => return fail(FailKind::Busy, format!("thread {tid} is inside the patched bytes")),
+            }
+            if stacks::leads_into(mem, maps, &regs, &inside) {
+                return fail(FailKind::Busy, format!("thread {tid} will return into the patched bytes"));
             }
         }
-        let mut entry = Patch { addr, len: expect.len(), original: [0; MAX_PATCH], new: [0; MAX_PATCH] };
-        entry.original[..expect.len()].copy_from_slice(expect);
-        entry.new[..new.len()].copy_from_slice(new);
-        let Some(id) = journal.add_patch(entry) else {
+        if !journal.add(&new) {
             return fail(FailKind::NoSpace, "too many active patches");
-        };
+        }
         for (tid, regs) in &moved {
             set_regs(*tid, regs)?;
         }
         fault("patch-before-write");
-        // In one write. SIGKILL does not interrupt it within a page; at a page border there is
-        // a theoretical window before the watchdog restores the bytes.
-        if let Err(e) = mem.write(addr, new) {
-            // A write restores the original bytes, and if that fails too, the watchdog does it from the record.
-            mem.write(addr, expect)?;
-            journal.clear_patch(id);
-            return Err(e.into());
+        // Each change in one write. SIGKILL does not interrupt it within a page.
+        for (i, change) in new.iter().enumerate() {
+            if let Err(e) = mem.write(change.addr, change.new_bytes()) {
+                // If that fails too, the watchdog does it from the record.
+                for change in &new[..=i] {
+                    mem.write(change.addr, change.original())?;
+                }
+                journal.of_patch(id).iter().for_each(|(i, _)| journal.clear(*i));
+                return Err(e.into());
+            }
+            fault("patch-halfway");
         }
         fault("patch-after-write");
         Ok(id)
     }
-}
 
-impl Stopped {
-    /// A thread in the middle of the patched bytes would go on inside an original instruction.
-    fn is_inside(&self, patch: &Patch) -> bool {
-        let inside = patch.addr + 1..patch.addr + patch.len as u64;
-        self.tids.iter().any(|tid| get_regs(*tid).is_ok_and(|regs| inside.contains(&regs.rip)))
+    /// Whether a thread runs in one of the ranges or will return there.
+    pub fn uses(&self, mem: &Memory, maps: &[Mapping], ranges: &[Range<u64>]) -> bool {
+        self.tids
+            .iter()
+            .filter_map(|tid| get_regs(*tid).ok())
+            .any(|regs| ranges.iter().any(|r| r.contains(&regs.rip)) || stacks::leads_into(mem, maps, &regs, ranges))
     }
 
-    /// Restores the bytes, unless somebody else has replaced them meanwhile.
-    fn revert(&self, mem: &Memory, journal: &Journal, id: u32, patch: &Patch) -> Result<()> {
-        let current = mem.read_vec(patch.addr, patch.len)?;
-        if current == patch.new[..patch.len] {
-            if self.is_inside(patch) {
-                return fail(FailKind::Busy, format!("a thread stays inside the patch at {:#x}", patch.addr));
+    /// Restores all bytes of a patch and returns how many changes it had. While a thread is inside one of them,
+    /// nothing is restored. Bytes that somebody else has replaced stay, and so does their record; only data are
+    /// expected to be changed by the program itself.
+    fn revert(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, patch: u32) -> Result<usize> {
+        let changes = journal.of_patch(patch);
+        let (mut ours, mut done, mut foreign) = (Vec::new(), Vec::new(), None);
+        for (i, change) in &changes {
+            let now = mem.read_vec(change.addr, change.original().len())?;
+            if now == change.new_bytes() || is_torn(change, &now) {
+                ours.push(change);
+                done.push(*i);
+            } else if now == change.original() || is_data(maps, change) {
+                done.push(*i);
+            } else {
+                foreign = Some(change.addr);
             }
-            mem.write(patch.addr, &patch.original[..patch.len])?;
-        } else if current != patch.original[..patch.len] {
-            return fail(FailKind::Conflict, format!("bytes at {:#x} were changed by someone else", patch.addr));
         }
-        journal.clear_patch(id);
-        Ok(())
+        let inside: Vec<_> = ours.iter().map(|c| c.inside()).filter(|r| !r.is_empty()).collect();
+        if self.uses(mem, maps, &inside) {
+            return fail(FailKind::Busy, "a thread stays inside the patched bytes");
+        }
+        for change in &ours {
+            mem.write(change.addr, change.original())?;
+            fault("revert-halfway");
+        }
+        done.iter().for_each(|i| journal.clear(*i));
+        match foreign {
+            Some(addr) => fail(FailKind::Conflict, format!("bytes at {addr:#x} were changed by someone else")),
+            None => Ok(done.len()),
+        }
+    }
+
+    /// Threads in 32-bit Windows code.
+    pub fn in_wine32(&self, mem: &Memory) -> Option<(i32, libc::user_regs_struct)> {
+        self.tids.iter().find_map(|tid| Some((*tid, get_regs(*tid).ok().filter(|r| stacks::in_wine32(mem, r))?)))
+    }
+
+    /// Lets a thread continue elsewhere.
+    pub fn send_to(&self, tid: i32, regs: &libc::user_regs_struct, rip: u64) -> Result<()> {
+        Ok(set_regs(tid, &libc::user_regs_struct { rip, ..*regs })?)
     }
 
     /// Restores a thread after our syscall. Each part is restored only if it is still as we left it:
@@ -433,13 +474,18 @@ impl Stopped {
 
 /// Reverts one patch. If a thread stands inside, lets the target run for a moment and tries again.
 pub fn revert(target: &Target, journal: &Journal, id: u32) -> Result<()> {
-    let Some(patch) = journal.patch(id) else { return fail(FailKind::Invalid, "unknown patch") };
+    if journal.of_patch(id).is_empty() {
+        return fail(FailKind::Invalid, "unknown patch");
+    }
     let deadline = Instant::now() + LEAVE_TIMEOUT;
     loop {
-        match target.stop()?.revert(&target.mem, journal, id, &patch) {
+        let stopped = target.stop()?;
+        let maps = maps::read_in(&target.process.dir)?;
+        match stopped.revert(&target.mem, &maps, journal, id) {
             Err(e) if e.kind == FailKind::Busy && Instant::now() < deadline => {}
-            result => return result,
+            result => return result.map(drop),
         }
+        drop(stopped);
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -459,6 +505,7 @@ pub fn restore_all(target: &Target, journal: &Journal) -> (usize, Vec<String>) {
             Err(_) if !target.is_alive() => return (restored, Vec::new()),
             Err(e) => return (restored, vec![e.message]),
         };
+        let maps = maps::read_in(&target.process.dir).unwrap_or_default();
         let mut failures = Vec::new();
         if let Some(saved) = journal.hijack() {
             match stopped.restore_hijack(&target.mem, &saved) {
@@ -469,9 +516,9 @@ pub fn restore_all(target: &Target, journal: &Journal) -> (usize, Vec<String>) {
                 Err(e) => failures.push(e),
             }
         }
-        for (id, patch) in journal.patches() {
-            match stopped.revert(&target.mem, journal, id, &patch) {
-                Ok(()) => restored += 1,
+        for patch in journal.patches() {
+            match stopped.revert(&target.mem, &maps, journal, patch) {
+                Ok(count) => restored += count,
                 Err(e) => failures.push(e),
             }
         }
@@ -481,6 +528,21 @@ pub fn restore_all(target: &Target, journal: &Journal) -> (usize, Vec<String>) {
         }
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// A write across the border of two pages that was killed in between.
+fn is_torn(change: &Patched, now: &[u8]) -> bool {
+    let first = (change.addr.next_multiple_of(0x1000) - change.addr) as usize;
+    (first..now.len())
+        .step_by(0x1000)
+        .any(|at| now[..at] == change.new_bytes()[..at] && now[at..] == change.original()[at..])
+}
+
+/// Memory for values, which the program changes as it runs.
+fn is_data(maps: &[Mapping], change: &Patched) -> bool {
+    let range = change.range();
+    let mut touched = maps.iter().filter(|m| m.start < range.end && range.start < m.end).peekable();
+    touched.peek().is_some() && touched.all(|m| m.write && !m.exec)
 }
 
 /// Place for the stub: the unused end of a code page in a file mapping. The linker fills it with
@@ -550,6 +612,11 @@ mod tests {
         }
     }
 
+    fn patch(stopped: &Stopped, mem: &Memory, journal: &Journal, addr: u64, expect: &[u8], new: &[u8]) -> Result<u32> {
+        let change = Change { addr, expect: expect.to_vec(), new: new.to_vec(), moves: Vec::new() };
+        stopped.patch(mem, &[], journal, &[change])
+    }
+
     #[test]
     fn a_failed_thread_does_not_keep_patches_from_being_reverted() {
         let program = Program::start("continue");
@@ -557,7 +624,7 @@ mod tests {
         let journal = Journal::new().unwrap();
         let original: [u8; 8] = mem.read_array(at).unwrap();
         let stopped = program.target.stop().unwrap();
-        stopped.patch(mem, &journal, at, &original, &[7; 8], &[]).unwrap();
+        patch(&stopped, mem, &journal, at, &original, &[7; 8]).unwrap();
         // Nothing is mapped there, so restoring the thread fails.
         journal.set_hijack(program.hijack(0x10));
 
@@ -597,15 +664,56 @@ mod tests {
         let journal = Journal::new().unwrap();
         mem.write(at, &[1; 8]).unwrap();
         let stopped = program.target.stop().unwrap();
-        stopped.patch(mem, &journal, at + 2, &[1; 4], &[2; 4], &[]).unwrap();
+        patch(&stopped, mem, &journal, at + 2, &[1; 4], &[2; 4]).unwrap();
         for (from, bytes) in [(0, &[1, 1, 2][..]), (2, &[2; 4]), (3, &[2]), (5, &[2, 1])] {
-            let refused = stopped.patch(mem, &journal, at + from, bytes, &vec![3; bytes.len()], &[]).unwrap_err();
+            let refused = patch(&stopped, mem, &journal, at + from, bytes, &vec![3; bytes.len()]).unwrap_err();
             assert_eq!(refused.kind, FailKind::Conflict);
         }
-        stopped.patch(mem, &journal, at, &[1; 2], &[3; 2], &[]).unwrap();
-        stopped.patch(mem, &journal, at + 6, &[1; 2], &[3; 2], &[]).unwrap();
+        patch(&stopped, mem, &journal, at, &[1; 2], &[3; 2]).unwrap();
+        patch(&stopped, mem, &journal, at + 6, &[1; 2], &[3; 2]).unwrap();
         drop(stopped);
         assert_eq!(restore_all(&program.target, &journal), (3, Vec::new()));
         assert_eq!(mem.read_array(at).unwrap(), [1; 8]);
+    }
+
+    #[test]
+    fn a_patch_with_one_wrong_change_changes_nothing() {
+        let program = Program::start("group");
+        let (mem, at) = (&program.target.mem, program.scratch);
+        let journal = Journal::new().unwrap();
+        mem.write(at, &[1; 8]).unwrap();
+        let change = |offset: u64, expect: u8| Change {
+            addr: at + offset,
+            expect: vec![expect; 2],
+            new: vec![9; 2],
+            moves: Vec::new(),
+        };
+        let stopped = program.target.stop().unwrap();
+        for (second, third) in [(change(2, 5), change(4, 1)), (change(1, 1), change(4, 1))] {
+            let refused = stopped.patch(mem, &[], &journal, &[change(0, 1), second, third]).unwrap_err();
+            assert_eq!(refused.kind, FailKind::Conflict);
+            assert!(!journal.is_dirty());
+            assert_eq!(mem.read_array(at).unwrap(), [1; 8]);
+        }
+        let id = stopped.patch(mem, &[], &journal, &[change(0, 1), change(4, 1)]).unwrap();
+        assert_eq!(mem.read_array(at).unwrap(), [9, 9, 1, 1, 9, 9, 1, 1]);
+        // Somebody else has changed one of the places in the meantime. The other one is still restored.
+        mem.write(at + 4, &[7]).unwrap();
+        assert_eq!(stopped.revert(mem, &[], &journal, id).unwrap_err().kind, FailKind::Conflict);
+        assert_eq!(mem.read_array(at).unwrap(), [1, 1, 1, 1, 7, 9, 1, 1]);
+        // In memory for values that is nothing unusual.
+        let maps = maps::read_in(&program.target.process.dir).unwrap();
+        assert_eq!(stopped.revert(mem, &maps, &journal, id).unwrap(), 1);
+        assert_eq!(mem.read_array(at).unwrap(), [1, 1, 1, 1, 7, 9, 1, 1]);
+        assert!(!journal.is_dirty());
+    }
+
+    #[test]
+    fn a_write_killed_between_two_pages_is_reverted() {
+        let change = Patched::new(1, 0x1ffc, &[1, 1, 1, 1, 1, 1], &[2, 2, 2, 2, 2, 2]);
+        assert!(is_torn(&change, &[2, 2, 2, 2, 1, 1]));
+        for other in [[1, 1, 1, 1, 2, 2], [2, 2, 2, 1, 1, 1], [2, 2, 2, 2, 1, 3]] {
+            assert!(!is_torn(&change, &other));
+        }
     }
 }

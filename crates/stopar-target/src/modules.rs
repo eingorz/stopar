@@ -93,6 +93,8 @@ pub struct CodeSpace {
     pub bits: Bits,
     /// Ends of modules that are never unloaded; only in 32-bit programs under Wine.
     module_ends: Vec<u64>,
+    /// The 32-bit `NtAllocateVirtualMemory`, there as well.
+    pub wine_allocate: Option<u64>,
 }
 
 impl CodeSpace {
@@ -100,11 +102,13 @@ impl CodeSpace {
     pub fn find(mem: &Memory, maps: &[Mapping], exe: &File) -> Result<Self> {
         let image = main_image(mem, maps);
         let bits = program_bits(mem, image, exe)?;
-        let module_ends = match image {
-            Some(image) if bits == Bits::B32 => permanent_module_ends(mem, maps, image),
-            _ => Vec::new(),
+        let Some(image) = image.filter(|_| bits == Bits::B32) else {
+            return Ok(Self { bits, module_ends: Vec::new(), wine_allocate: None });
         };
-        Ok(Self { bits, module_ends })
+        let modules = list(mem, maps);
+        let ntdll = modules.iter().find(|m| m.name.eq_ignore_ascii_case("ntdll.dll") && m.bits == Bits::B32);
+        let wine_allocate = ntdll.and_then(|m| export(mem, m, "NtAllocateVirtualMemory"));
+        Ok(Self { bits, module_ends: permanent_module_ends(&modules, image), wine_allocate })
     }
 
     /// Space for code in a 32-bit program under new Wine.
@@ -124,13 +128,13 @@ impl CodeSpace {
     }
 }
 
-fn permanent_module_ends(mem: &Memory, maps: &[Mapping], image: u64) -> Vec<u64> {
+fn permanent_module_ends(modules: &[Module], image: u64) -> Vec<u64> {
     const PERMANENT: &[&str] =
         &["ntdll.dll", "kernel32.dll", "kernelbase.dll", "wow64.dll", "wow64cpu.dll", "wow64win.dll"];
     let permanent =
         |m: &Module| m.base == image || m.in_loader && PERMANENT.contains(&m.name.to_ascii_lowercase().as_str());
     let end = |m: &Module| m.base.checked_add(m.size)?.checked_next_multiple_of(0x1000);
-    list(mem, maps).iter().filter(|m| permanent(m)).filter_map(end).collect()
+    modules.iter().filter(|m| permanent(m)).filter_map(end).collect()
 }
 
 /// Bitness of the program: with Wine from the PE header of the main `.exe`, otherwise from ELF.
@@ -183,6 +187,48 @@ fn pe_header(mem: &Memory, base: u64) -> Option<PeHeader> {
         _ => return None,
     };
     Some(PeHeader { size: mem.read_u32(pe.checked_add(24 + 56)?).ok()?.into(), bits })
+}
+
+/// Address of a function that a PE module exports under a name. One that only leads to another module is not found.
+pub fn export(mem: &Memory, module: &Module, name: &str) -> Option<u64> {
+    const MAX_NAMES: u32 = 1 << 16;
+    if module.kind != ModuleKind::Pe {
+        return None;
+    }
+    let at = |offset: u32| module.base.checked_add(offset.into());
+    let pe = at(mem.read_u32(at(0x3c)?).ok()?)?;
+    let directory = pe.checked_add(if module.bits == Bits::B32 { 24 + 96 } else { 24 + 112 })?;
+    let (start, size) = (mem.read_u32(directory).ok()?, mem.read_u32(directory.checked_add(4)?).ok()?);
+    let field = |offset: u32| mem.read_u32(at(start.checked_add(offset)?)?).ok();
+    let count = field(24)?.min(MAX_NAMES);
+    let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
+    let names = mem.read_vec(at(names)?, count as usize * 4).ok()?;
+    let names = names.as_chunks::<4>().0;
+    // Names are sorted by their bytes.
+    let name_at = |i: usize| {
+        let mut text = vec![0; name.len() + 1];
+        let got = mem.read_partial(at(u32::from_le_bytes(names[i]))?, &mut text);
+        text.truncate(got);
+        let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
+        text.truncate(end);
+        Some(text)
+    };
+    let (mut low, mut high) = (0, names.len());
+    while low < high {
+        let middle = (low + high) / 2;
+        match name_at(middle)?.as_slice().cmp(name.as_bytes()) {
+            std::cmp::Ordering::Less => low = middle + 1,
+            std::cmp::Ordering::Greater => high = middle,
+            std::cmp::Ordering::Equal => {
+                let ordinal = mem.read_u16(at(ordinals.checked_add(middle as u32 * 2)?)?).ok()?;
+                let function = functions.checked_add(u32::from(ordinal) * 4)?;
+                let function = mem.read_u32(at(function)?).ok()?;
+                let forwarded = (start..start.saturating_add(size)).contains(&function);
+                return (!forwarded && function != 0).then(|| at(function))?;
+            }
+        }
+    }
+    None
 }
 
 /// Names of the sections of a PE module, such as `.data`, with their offsets and sizes.
@@ -393,7 +439,7 @@ mod tests {
 
     #[test]
     fn wine_slack_uses_only_reserved_space_behind_a_module() {
-        let space = |end| CodeSpace { bits: Bits::B32, module_ends: vec![end] };
+        let space = |end| CodeSpace { bits: Bits::B32, module_ends: vec![end], wine_allocate: None };
         let maps = parse("400000-40a000 r-xp 0 0:0 7 /g.exe\n40a000-900000 ---p 0 0:0 0\n");
         assert_eq!(space(0x40a000).wine_slack(&maps, 0x1000), Some(0x40a000));
         assert_eq!(space(0x40a000).wine_slack(&maps, 0x7000), None);

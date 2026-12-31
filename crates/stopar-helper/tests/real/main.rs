@@ -75,6 +75,7 @@ fn trials() -> Vec<Trial> {
         each("access_as_foreign_process", &yama, checks::access_as_foreign_process);
         each("session_reads_writes_and_lists_modules", &None, checks::session);
         each("watchpoint", &perf, checks::watchpoint);
+        each("allocations_are_safe_and_can_be_freed", &None, checks::allocations);
         each("hook_and_revert", &None, checks::hook_and_revert);
         each("kill_helper_with_active_hook", &None, checks::kill_worker);
         each("kill_ui_with_active_hook", &None, checks::kill_ui);
@@ -118,7 +119,8 @@ fn trials() -> Vec<Trial> {
         if kind.platform != Platform::Native {
             each("finds_game_behind_launcher", &None, checks::finds_game);
         }
-        for stage in checks::STAGES {
+        let wine32 = kind.platform == Platform::Wine && kind.bits == 32;
+        for stage in checks::STAGES.into_iter().chain(checks::WINE_STAGES.into_iter().filter(|_| wine32)) {
             let reason = kind.missing().or(faults.clone());
             add(
                 format!("{}::kill_during::{stage}", kind.name()),

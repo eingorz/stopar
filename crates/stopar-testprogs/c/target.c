@@ -151,7 +151,7 @@ static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' 
 static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
 static volatile int g_action;
 static volatile int g_actions;
-enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5 };
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6 };
 static char **g_argv;
 
 /* Four pages, the last one read-only. An int crosses the border of the first two pages and
@@ -254,6 +254,15 @@ static void make_graph(size_t count) {
     }
 }
 
+/* Takes nearly all addresses a 32-bit program has, writes there and gives them back. */
+static void use_up_memory(void) {
+    enum { BLOCK = 1 << 20, MOST = 4000 };
+    static char *blocks[MOST];
+    int i, count = 0;
+    while (count < MOST && (blocks[count] = pages(BLOCK))) memset(blocks[count++], 0x5a, PAGE);
+    for (i = 0; i < count; i++) free_pages(blocks[i], BLOCK);
+}
+
 static void act(void) {
     int action = g_action;
     if (!action) return;
@@ -276,6 +285,8 @@ static void act(void) {
 #endif
         );
         for (i = 0; i < POKERS; i++) SPAWN(poke_thread);
+    } else if (action == USE_UP_MEMORY) {
+        use_up_memory();
     } else if (action == FREE_MEMORY && g_doomed) {
         free_pages(g_doomed, PAGE);
         g_doomed = NULL;

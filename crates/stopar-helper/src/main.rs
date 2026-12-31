@@ -9,11 +9,15 @@
 mod journal;
 mod privileges;
 mod server;
+mod space;
+mod stacks;
 mod target;
 mod tracer;
+mod wine;
 
 use journal::Journal;
 use server::Server;
+use space::Space;
 use std::{
     env,
     ffi::OsString,
@@ -73,7 +77,8 @@ fn run() -> Result<u8, String> {
             // SAFETY: getppid changes nothing.
             let watchdog = unsafe { libc::getppid() };
             drop(from_worker);
-            let server = Server { socket, watchdog: to_watchdog, caller, journal, target: None };
+            let server =
+                Server { socket, watchdog: to_watchdog, caller, journal, target: None, space: Space::default() };
             exit(work(server, &launch, watchdog))
         }
         worker => {

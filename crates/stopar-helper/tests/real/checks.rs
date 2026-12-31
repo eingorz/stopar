@@ -320,8 +320,55 @@ fn hook(kind: Kind, far: bool) -> Outcome {
 }
 
 /// Points at which the helper can kill itself with SIGKILL in a debug build.
-pub const STAGES: [&str; 7] =
-    ["open-stopped", "stopped", "hijacked", "syscall-entry", "syscall-exit", "patch-before-write", "patch-after-write"];
+pub const STAGES: [&str; 8] = [
+    "open-stopped",
+    "stopped",
+    "hijacked",
+    "syscall-entry",
+    "syscall-exit",
+    "patch-before-write",
+    "patch-halfway",
+    "patch-after-write",
+];
+/// The same while Wine is asked for memory, only in 32-bit programs in Wine.
+pub const WINE_STAGES: [&str; 2] = ["wine-before-call", "wine-called"];
+
+/// Enough memory for large scripts, which stays ours whatever the program allocates, and is free again later.
+pub fn allocations(kind: Kind) -> Outcome {
+    let mut rig = Rig::start(kind, kind.via(), Options::default());
+    let before = code(&rig)?;
+    let mut client = rig.take_client("");
+    let mem = client.open(rig.pid)?;
+    let site = rig.addr("hook_site");
+    let mut blocks = Vec::new();
+    for (i, size) in [0x1000, 0x10_0000, 0x3000, 0x1_0000, 0x8_0000].into_iter().cycle().take(20).enumerate() {
+        let addr = client.alloc(Some(site), size)?;
+        ensure!(kind.bits == 64 || addr + u64::from(size) <= 1 << 32, "{addr:#x} is out of reach");
+        let fill: Vec<u8> = (0..size).map(|at| (at / 7 + i as u32) as u8).collect();
+        ensure!(mem.read_vec(addr, fill.len())?.iter().all(|b| *b == 0), "the memory is not empty");
+        mem.write(addr, &fill)?;
+        blocks.push((addr, fill));
+    }
+    let actions = rig.mem.read_u32(rig.addr("actions"))?;
+    rig.act(6);
+    wait_until("the program used up its memory", || {
+        rig.mem.read_u32(rig.addr("actions")).is_ok_and(|now| now > actions)
+    })?;
+    for (addr, fill) in &blocks {
+        ensure!(mem.read_vec(*addr, fill.len())? == *fill, "somebody has overwritten {addr:#x}");
+        client.free(*addr)?;
+        ensure!(client.free(*addr).is_err_and(|e| e.is(FailKind::Invalid)), "{addr:#x} was freed twice");
+    }
+    ensure!(client.free(site).is_err_and(|e| e.is(FailKind::Invalid)), "memory of the program was freed");
+    // The hook goes through the memory all the time, so it cannot be freed until the hook is gone.
+    let hook = install(&mut client, &mem, site, kind.bits, false)?;
+    hook_works(&rig, &hook)?;
+    client.revert(hook.patch)?;
+    client.free(hook.counter - 0x800)?;
+    code_unchanged(&rig, &before)?;
+    hp_falls(&rig)?;
+    runs(&rig)
+}
 
 pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
     let mut rig = Rig::start(kind, kind.via(), Options { fault: stage, ..Default::default() });

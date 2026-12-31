@@ -9,17 +9,46 @@ use std::{
     time::Duration,
 };
 
-/// Longest patch: enough for a 14-byte jump padded to whole instructions.
-pub const MAX_PATCH: usize = 32;
+/// Most bytes replaced in one place.
+pub const MAX_CHANGE: usize = 256;
+/// Most places and bytes in one patch.
+pub const MAX_CHANGES: usize = 512;
+pub const MAX_PATCH: usize = 8 << 10;
 pub const MAX_ALLOC: u32 = 1 << 20;
-const MAX_MESSAGE: usize = 16 << 10;
+/// A patch with the most bytes in the most places fits in, see the test.
+const MAX_MESSAGE: usize = 160 << 10;
+
+/// Bytes to replace in one place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    pub addr: u64,
+    /// What has to be there now.
+    pub expect: Vec<u8>,
+    pub new: Vec<u8>,
+    /// Where to move a thread that stands in the middle.
+    pub moves: Vec<(u64, u64)>,
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Request {
-    Open { pid: i32 },
-    Alloc { near: Option<u64>, size: u32 },
-    Patch { addr: u64, expect: Vec<u8>, new: Vec<u8>, moves: Vec<(u64, u64)> },
-    Revert { id: u32 },
+    Open {
+        pid: i32,
+    },
+    Alloc {
+        near: Option<u64>,
+        size: u32,
+    },
+    /// Memory from `Alloc` of this helper.
+    Free {
+        addr: u64,
+    },
+    /// All the changes, or none of them.
+    Patch {
+        changes: Vec<Change>,
+    },
+    Revert {
+        id: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -27,6 +56,7 @@ pub enum Response {
     Ready { launched: Option<i32>, worker: i32 },
     Opened,
     Allocated { addr: u64 },
+    Freed,
     Patched { id: u32 },
     Reverted,
     Failed { kind: FailKind, message: String },
@@ -171,6 +201,16 @@ mod tests {
             assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1, "a descriptor stayed open");
             assert_eq!(reader.read(&mut [0]).unwrap(), 0);
         }
+    }
+
+    #[test]
+    fn the_largest_patch_fits_into_a_message() {
+        let bytes = vec![255; MAX_PATCH / MAX_CHANGES];
+        let change = Change { addr: u64::MAX, expect: bytes.clone(), new: bytes, moves: Vec::new() };
+        let (ours, theirs) = socketpair().unwrap();
+        send(&ours, &Request::Patch { changes: vec![change; MAX_CHANGES] }, &[]).unwrap();
+        let (request, _) = receive::<Request>(&theirs, None, 0).unwrap();
+        assert!(matches!(request, Request::Patch { changes } if changes.len() == MAX_CHANGES));
     }
 
     #[test]
