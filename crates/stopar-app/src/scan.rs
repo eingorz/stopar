@@ -40,7 +40,7 @@ pub struct Config {
     pub paths: PathBuf,
     /// Most paths one pointer scan may find.
     pub max_paths: u64,
-    /// Most RAM for the search for paths, in bytes.
+    /// Most RAM for the search for paths, in bytes. It never takes more than a quarter of what is free.
     pub path_memory: u64,
 }
 
@@ -52,7 +52,7 @@ impl Default for Config {
         Self {
             paths: data.unwrap_or_else(env::temp_dir).join("stopar/pointers"),
             max_paths: 5_000_000,
-            path_memory: 1 << 30,
+            path_memory: 2 << 30,
             scratch: cache.unwrap_or_else(env::temp_dir).join("stopar"),
             disk_limit: 16 << 30,
             // The other half of the processor stays free for the game.
@@ -104,6 +104,8 @@ pub struct ScanInfo {
     pub can_undo: bool,
     pub snapshots: Vec<SnapshotInfo>,
     pub disk_used: u64,
+    /// Highest use since the last job began.
+    pub disk_peak: u64,
     pub disk_limit: u64,
 }
 
@@ -475,6 +477,7 @@ impl Scan {
     ) -> Result<(), Error> {
         self.idle()?;
         self.make_room();
+        self.engine.disk.reset_peak();
         let (engine, memory) = (self.engine.clone(), memory.clone());
         let control = Arc::new(Control::default());
         let shared = control.clone();
@@ -749,6 +752,7 @@ impl Scan {
             can_undo: earlier.unwrap_or(last.is_some_and(|s| s.comparison)),
             snapshots: self.snapshots.iter().map(|s| s.info.clone()).collect(),
             disk_used: self.engine.disk.used(),
+            disk_peak: self.engine.disk.peak(),
             disk_limit: self.engine.disk.limit(),
         }
     }

@@ -382,9 +382,16 @@ impl Engine {
         let mut limit = None;
         let mut complete = depth;
         for step in 1..=depth {
-            let only = (step == depth).then_some(query.bases);
             let room = max_nodes.saturating_sub(nodes.addrs.len());
-            let Some(found) = self.places(map, &windows, only, room, control)? else {
+            let mut last = step == depth;
+            let mut found = self.places(map, &windows, last.then_some(query.bases), room, control)?;
+            if found.is_none() && !last {
+                // Too many to go on from, but paths of this length can still be found.
+                last = true;
+                found = self.places(map, &windows, Some(query.bases), room, control)?;
+                limit = Some(PathLimit { what: Limited::Memory, complete: step });
+            }
+            let Some(found) = found else {
                 limit = Some(PathLimit { what: Limited::Memory, complete: step - 1 });
                 complete = step - 1;
                 break;
@@ -394,6 +401,10 @@ impl Engine {
                 break;
             }
             nodes.merge(&found, 1 << step);
+            if last {
+                complete = step;
+                break;
+            }
             let between = found.iter().map(|(addr, _)| *addr);
             windows = Windows::new(between.filter(|a| *a != query.target && base_of(query.bases, *a).is_none()), reach);
         }

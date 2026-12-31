@@ -593,7 +593,8 @@ impl Pointers {
             elapsed_ms: 0,
         };
         let regions = Scan::regions(game.memory, &crate::Selection::default())?;
-        let (dir, max_paths, memory) = (self.dir.clone(), self.max_paths, self.memory);
+        let free = free_memory().map_or(u64::MAX, |free| free / 4);
+        let (dir, max_paths, memory) = (self.dir.clone(), self.max_paths, self.memory.min(free));
         scan.start_paths(game.memory, move |engine, live, control| {
             let start = std::time::Instant::now();
             let leads_to = [&regions[..], &[Region { start: addr, end: addr.saturating_add(1) }]].concat();
@@ -879,6 +880,13 @@ impl Pointers {
 /// An offset as people write it.
 fn signed(offset: i32) -> String {
     if offset < 0 { format!("-{:X}", offset.unsigned_abs()) } else { format!("{offset:X}") }
+}
+
+/// What programs can still use without swapping, in bytes.
+fn free_memory() -> Option<u64> {
+    let info = fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    line.trim().trim_end_matches(" kB").parse::<u64>().ok().map(|kb| kb * 1024)
 }
 
 fn addresses(modules: &[String], places: &Places) -> Vec<Option<u64>> {
