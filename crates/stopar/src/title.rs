@@ -224,6 +224,7 @@ impl Main {
             .whitespace_nowrap()
             .children(keys)
             .child(space())
+            .children(self.agents_free(cx))
             .children(self.agents_doing())
             .child(line(right))
     }

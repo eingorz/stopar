@@ -129,6 +129,7 @@ fn trials() -> Vec<Trial> {
         each("lua_can_be_stopped", with_lua, lua::can_be_stopped);
         each("lua_killed_leaves_nothing", with_lua, lua::killed_leaves_nothing);
         each("agent_finds_and_changes_a_value", &None, agent::finds_and_changes_a_value);
+        each("agent_searches_with_the_player", &None, agent::searches_with_the_player);
         each("agent_changes_code_only_after_consent", foreign, agent::changes_code);
         each("agent_goes_from_a_value_to_its_code", &foreign.clone().or(perf.clone()), agent::finds_code);
         each("agent_keeps_pointers_over_a_restart", &None, agent::keeps_pointers);

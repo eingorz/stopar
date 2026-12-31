@@ -276,7 +276,7 @@ pub struct AgentInfo {
     /// What agents have changed in the game, the last one at the end.
     pub changes: Vec<String>,
     /// The search an agent does with the player.
-    pub guided: Option<GuidedInfo>,
+    pub guided: Option<Box<GuidedInfo>>,
     /// Counts finished searches with the player, so that the window can tell when one ends.
     pub guided_ended: u64,
 }
@@ -404,7 +404,7 @@ impl Agents {
             question: self.question.as_ref().map(|q| q.show(&self.names)),
             free: self.free.is_some(),
             changes: self.changes.iter().cloned().collect(),
-            guided: self.guided.as_ref().map(guided::Guided::show),
+            guided: self.guided.as_ref().map(|g| Box::new(g.show())),
             guided_ended: self.guided_ended,
         }
     }

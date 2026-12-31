@@ -142,7 +142,7 @@ fn number_matches(kind: Kind, compare: &Compare, new: &[u8], old: Option<&[u8]>)
     };
     let value = if signed { Num::Int((new[0] as i8).into()) } else { load(kind, new) };
     match (compare, value) {
-        (Unknown, _) => true,
+        (Unknown | Now, _) => true,
         (Exact(t), Num::Int(v)) => {
             let bits = 8 * size as u32;
             let wanted = typed(t).0;
@@ -307,6 +307,7 @@ fn scans_match_the_reference(ty: ValueType, kinds: &[Kind]) {
             assert_eq!(stats.bytes_read + stats.bytes_failed, mapped, "{what}");
             let nexts = [
                 Changed,
+                Now,
                 Unchanged,
                 Increased,
                 Decreased,

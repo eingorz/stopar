@@ -20,6 +20,11 @@ pub struct Settings {
     pub columns: Vec<String>,
     /// Tables opened or saved last, the newest first.
     pub recent: Vec<Recent>,
+    /// Keys of the player for a search by an agent: the value has changed, and nothing has happened. As Windows numbers
+    /// them.
+    pub agent_keys: [Vec<u8>; 2],
+    /// A sound after each round of such a search.
+    pub agent_sound: bool,
     /// Programs with an anti-cheat that the user chose to attach to anyway.
     pub anti_cheat_accepted: Vec<String>,
     pub freeze_interval_ms: u64,
@@ -72,6 +77,9 @@ impl Default for Settings {
             scan: Scan::default(),
             columns: ["4 Bytes", "2 Bytes", "Byte"].map(str::to_owned).to_vec(),
             recent: Vec::new(),
+            // Home and End. Function keys save and load in many games.
+            agent_keys: [vec![0x24], vec![0x23]],
+            agent_sound: true,
             anti_cheat_accepted: Vec::new(),
             freeze_interval_ms: 50,
             disk_limit_gb: 16,

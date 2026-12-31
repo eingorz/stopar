@@ -56,6 +56,8 @@ pub enum Modal {
     Lua(crate::lua::LuaConsent),
     /// Access for AI agents.
     Agents(crate::agents::AccessForm),
+    /// A search that the player leads with two keys.
+    Guided(crate::guided::GuidedForm),
     /// A change that an agent wants.
     Change(crate::agents::ChangeForm),
     /// The speed of time in the game.
@@ -129,6 +131,7 @@ impl Modal {
             Modal::Speed(s) => &s.focus,
             Modal::Agents(a) => &a.focus,
             Modal::Change(c) => &c.focus,
+            Modal::Guided(g) => &g.focus,
             Modal::Consent(c) => &c.focus,
             Modal::Lua(l) => &l.focus,
             Modal::Name { focus, .. }
@@ -613,7 +616,7 @@ impl Main {
             Modal::Palette(_) => 96.,
             Modal::Speed(_) | Modal::Agents(_) => 42.,
             // There may be a lot to read, and it is below the title bar.
-            Modal::Change(_) => 16.,
+            Modal::Change(_) | Modal::Guided(_) => 16.,
             _ => 120.,
         };
         let content = match modal {
@@ -625,8 +628,9 @@ impl Main {
             Modal::Path { .. } => self.path_view(window, cx),
             Modal::Bytes(_) => self.bytes_view(window, cx),
             Modal::Speed(_) => self.speed_view(window, cx),
-            Modal::Agents(_) => self.agents_view(cx),
+            Modal::Agents(_) => self.agents_view(window, cx),
             Modal::Change(_) => self.change_view(window, cx),
+            Modal::Guided(_) => self.guided_view(cx),
             Modal::Consent(_) => self.consent_view(window, cx),
             Modal::Lua(_) => self.lua_consent_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
@@ -663,8 +667,8 @@ impl Main {
             .id("scrim")
             .absolute()
             .inset_0()
-            // The title bar stays free during the question of an agent, so that one click ends the access.
-            .when(matches!(self.modal, Some(Modal::Change(_))), |this| this.top(px(TITLE)))
+            // The title bar stays free while an agent asks or searches, so that one click ends the access.
+            .when(matches!(self.modal, Some(Modal::Change(_) | Modal::Guided(_))), |this| this.top(px(TITLE)))
             .occlude()
             .when(!hangs, |this| this.bg(scrim()))
             .flex()

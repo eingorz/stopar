@@ -99,6 +99,8 @@ impl Main {
         let agents = self.agents.info.on;
         add(!agents, "Let AI agents connect", "Agents", "", |t, w, cx| t.open_agents(w, cx));
         add(agents, "What AI agents do", "Agents", "", |t, w, cx| t.open_agents(w, cx));
+        let free = self.agents.info.free;
+        add(free, "Ask before each change of an agent", "Agents", "", |t, w, cx| t.let_agent_change(false, w, cx));
         add(agents, "Turn off access for AI agents", "Agents", "", |t, w, cx| t.allow_agents(false, w, cx));
         add(true, "Add address", "Table", "Ctrl T", |t, w, cx| t.add_entry(w, cx));
         add(true, "Add group", "Table", "Ctrl G", |t, w, cx| t.add_group(w, cx));

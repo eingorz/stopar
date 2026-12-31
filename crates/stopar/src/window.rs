@@ -386,7 +386,7 @@ impl Main {
                 let accepted = this.update_in(cx, |this, window, cx| {
                     this.accept(got, window, cx);
                     match window.is_window_active() {
-                        _ if this.busy() => REFRESH_BUSY,
+                        _ if this.busy() || this.agents.info.guided.is_some() => REFRESH_BUSY,
                         true => REFRESH,
                         false => REFRESH_INACTIVE,
                     }
@@ -892,6 +892,7 @@ impl Main {
             self.close_menu(window, cx);
         } else if matches!(self.modal, Some(Modal::Change(_))) {
             self.answer_change(false, window, cx);
+        } else if self.stop_choosing_key(cx) {
         } else if self.modal.is_some() {
             self.close_modal(window, cx);
         } else if self.editing.take().is_some() {
@@ -1120,6 +1121,7 @@ impl Render for Main {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.lua_key(&event.keystroke, window);
                 this.scroll_change(&event.keystroke.key, cx);
+                this.agent_key(&event.keystroke, cx);
                 if event.keystroke.key == "enter" && this.focus.is_focused(window) {
                     this.confirm(&Confirm, window, cx);
                 }

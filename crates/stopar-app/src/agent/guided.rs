@@ -214,6 +214,14 @@ impl Guided {
 }
 
 impl super::Agents {
+    /// Whether the keys work can turn out only once they are taken from the X server.
+    pub fn set_keys(&mut self, keys: PlayerKeys) {
+        if let Some(guided) = &mut self.guided {
+            guided.keys = keys.clone();
+        }
+        self.keys = keys;
+    }
+
     pub fn end_guided(&mut self, end: End) {
         if let Some(guided) = self.guided.take() {
             self.guided_ended += 1;

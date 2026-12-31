@@ -227,6 +227,58 @@ pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
     runs(&p.rig)
 }
 
+/// The player leads the search with two keys, and lets the agent change the value by itself.
+pub fn searches_with_the_player(kind: Kind) -> Outcome {
+    let p = Player::start(kind, &[])?;
+    ask(&p.worker, Command::LetAgentChange { on: true })?;
+    let queue = p.worker.sender();
+    let (actions, action) = (p.addr("actions"), p.addr("action"));
+    let memory = stopar_target::Memory::open(p.rig.pid)?;
+    let player = thread::spawn(move || {
+        let tell = |command| {
+            let (to, reply) = channel();
+            queue.send(Origin::User, command, move |r| drop(to.send(r)));
+            reply.recv().ok()
+        };
+        let mut began = false;
+        for round in 0..2000 {
+            sleep(Duration::from_millis(10));
+            let Some(Ok(Reply::Agents(info))) = tell(Command::AgentInfo) else { return };
+            match info.guided {
+                None if began => return,
+                Some(guided) if !guided.reading && guided.results.is_some() => {
+                    began = true;
+                    // Every third time nothing happens.
+                    let shoots = round % 3 != 2;
+                    if shoots {
+                        let done = memory.read_u32(actions).unwrap_or(0);
+                        let _ = memory.write(action, &1u32.to_le_bytes());
+                        while memory.read_u32(actions).is_ok_and(|now| now == done) {
+                            sleep(Duration::from_millis(1));
+                        }
+                    }
+                    let key = if shoots { stopar_app::PlayerKey::Changed } else { stopar_app::PlayerKey::Same };
+                    tell(Command::PressAgentKey(key));
+                    sleep(Duration::from_millis(1100));
+                }
+                _ => {}
+            }
+        }
+    });
+    let args = json!({"instruction": "Take a hit, then press Home", "change": "decreased", "until_results": 10});
+    let found = p.agent.get("search_with_player", args)?;
+    player.join().map_err(|_| "the player has panicked")?;
+    let address = format!("{:X}", p.addr("health_int"));
+    let is_there = found["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r["address"] == address.as_str()));
+    ensure!(is_there, "{address}: {found}");
+    ensure!(found["rounds"].as_array().is_some_and(|r| !r.is_empty() && r.len() < 15), "{found}");
+    p.agent.get("set_value", json!({"address": address, "type": "4 bytes", "value": 250}))?;
+    ensure!(p.rig.mem.read_u32(p.addr("health_int"))? == 250, "the value is another one");
+    ask(&p.worker, Command::Undo)?;
+    ensure!(p.rig.mem.read_u32(p.addr("health_int"))? < 100, "it was not taken back");
+    runs(&p.rig)
+}
+
 pub fn changes_code(kind: Kind) -> Outcome {
     let p = Player::start(kind, &["--hot"])?;
     let before = code(&p.rig)?;

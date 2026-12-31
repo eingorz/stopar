@@ -656,7 +656,7 @@ impl User {
     }
 
     /// Waits until the search with the player reads no memory, which is when they hear the sound.
-    fn sound(&self) -> GuidedInfo {
+    fn sound(&self) -> Box<GuidedInfo> {
         let mut last = None;
         until("the end of a round", || {
             last = self.info().guided;

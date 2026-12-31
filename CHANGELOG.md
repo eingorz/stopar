@@ -4,6 +4,9 @@
 
 - MCP server `stopar-mcp`: AI agents can scan, read and search the game you have opened. The access is off until you turn
   it on in the window, and Stopar asks you before each change of the game
+- Search without leaving the game: you press `Home` when the value has changed and `End` when nothing has happened, and
+  Stopar does a round after each
+- You can let the agent change and freeze values by itself until you turn the access off
 - Skill for agents in `skills/stopar`
 
 ## 0.1.0

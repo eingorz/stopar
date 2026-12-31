@@ -1624,7 +1624,7 @@ impl Session {
             Command::AllowAgents { on } => done(self.allow_agents(on)),
             Command::LetAgentChange { on } => done(self.agents.let_change(on)),
             Command::AgentKeys(keys) => {
-                self.agents.keys = keys;
+                self.agents.set_keys(keys);
                 Ok(Reply::Done)
             }
             Command::PressAgentKey(key) => {

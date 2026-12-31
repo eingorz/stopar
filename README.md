@@ -74,9 +74,15 @@ claude mcp add stopar -- stopar-mcp
 
 Other clients take `{"mcpServers": {"stopar": {"command": "stopar-mcp"}}}`. If `stopar-mcp` is not on your `PATH`, give its
 whole path. Then open a game in Stopar, turn on "Agents" in the title bar, and write "find my ammo" to the agent. It sees
-only this game, and Stopar asks you before each change. The [skill](skills/stopar/SKILL.md) tells agents how to go about it.
+only this game.
+
+You do not have to leave the game for it: fire a shot, press `Home`, and Stopar compares the memory right away and plays a
+sound; `End` means that nothing has happened. Stopar asks you before each change, unless you let the agent change values by
+itself. The [skill](skills/stopar/SKILL.md) tells agents how to go about it.
 
 ![The question of Stopar: an agent wants to change the health from 61 to 500, and Refuse is the default](docs/screens/13-agent-2-question.png)
+
+![The overview of a search with the player: 7 addresses are left, Home means that the value went down, End that nothing happened](docs/screens/14-player-1-search.png)
 
 ## Good to know
 

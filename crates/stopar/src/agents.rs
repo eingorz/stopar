@@ -3,6 +3,8 @@
 
 use crate::{
     dialogs::{Modal, text_input},
+    guided::Player,
+    keys::Combination,
     lua::{FirstLook, READ_FIRST},
     memory::count,
     picker::dialog_foot,
@@ -13,10 +15,10 @@ use crate::{
 };
 use gpui_kit::{component::input::InputState, prelude::*, *};
 use std::time::{Duration, Instant};
-use stopar_app::{AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command};
+use stopar_app::{AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Origin, PlayerKey};
 
 /// Lines about what agents did in the dialog.
-const LINES: usize = 12;
+const LINES: usize = 6;
 /// Characters of a value in one line of the question.
 const WRAP: usize = 56;
 /// Heights of a line, to say how many are out of sight.
@@ -30,6 +32,7 @@ pub struct AgentPane {
     shown: FirstLook,
     /// A question whose end has been in sight. Only then can the user agree.
     read: u32,
+    pub player: Player,
     /// Already answered, until the session has taken it over.
     answered: u32,
 }
@@ -38,6 +41,10 @@ pub struct AgentPane {
 pub struct AccessForm {
     pub focus: FocusHandle,
     pub first: FocusHandle,
+    /// The agent may change values by itself, chosen before the access is turned on.
+    free: bool,
+    /// The next key that is pressed becomes this one.
+    choosing: Option<PlayerKey>,
     error: Option<SharedString>,
 }
 
@@ -239,13 +246,20 @@ fn heading(question: &AgentQuestion) -> String {
 impl Main {
     pub fn open_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.is_none() {
-            let form = AccessForm { focus: cx.focus_handle(), first: cx.focus_handle(), error: None };
+            if self.agents.info.guided.is_some() {
+                self.agents.player.hidden = false;
+                return;
+            }
+            let (focus, first) = (cx.focus_handle(), cx.focus_handle());
+            let form = AccessForm { focus, first, free: false, choosing: None, error: None };
             self.open_modal(Modal::Agents(form), window, cx);
         }
     }
 
     pub fn allow_agents(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.attempt(Command::AllowAgents { on }, window, cx, move |this, reply, _, cx| match reply {
+        let free = on && matches!(&self.modal, Some(Modal::Agents(form)) if form.free);
+        self.attempt(Command::AllowAgents { on }, window, cx, move |this, reply, window, cx| match reply {
+            Ok(_) if free => this.let_agent_change(true, window, cx),
             Ok(_) if on => {}
             Ok(_) => this.say("Agents have no access any more. What they were doing has stopped.", cx),
             Err(e) => {
@@ -308,6 +322,76 @@ impl Main {
         cx.notify();
     }
 
+    /// Only until the access ends, the agent goes, or another game is opened. It is never saved.
+    pub fn let_agent_change(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(Command::LetAgentChange { on }, window, cx, move |this, _, _, cx| {
+            if !on {
+                this.say("Stopar asks again before each change of an agent.", cx);
+            }
+        });
+    }
+
+    /// For the status bar, as long as an agent may change values by itself.
+    pub fn agents_free(&self, cx: &mut Context<Self>) -> Option<Div> {
+        self.agents.info.free.then(|| {
+            row()
+                .flex_shrink_0()
+                .gap(px(4.))
+                .text_color(rgb(CHANGED))
+                .child("The agent changes values by itself")
+                .child(
+                    Button::new("ask-again", "Ask me again")
+                        .ghost()
+                        .small()
+                        .tab(self.tab())
+                        .build(cx.listener(|this, _, window, cx| this.let_agent_change(false, window, cx)))
+                        .h(px(20.)),
+                )
+        })
+    }
+
+    /// A key in the window: a new one for the player, or one that the X server cannot tell about.
+    pub fn agent_key(&mut self, pressed: &Keystroke, cx: &mut Context<Self>) {
+        if let Some(Modal::Agents(form)) = &mut self.modal
+            && let Some(key) = form.choosing
+        {
+            let Some(chosen) = Combination::pressed(pressed) else { return };
+            let numbers = chosen.numbers();
+            let other = if key == PlayerKey::Changed { 1 } else { 0 };
+            form.error = match () {
+                () if chosen.is_writing() => {
+                    Some("Keys of writing cannot be used, because Stopar would see what you type.".into())
+                }
+                () if self.settings.agent_keys[other] == numbers => Some("The other one uses this key already.".into()),
+                () => None,
+            };
+            if form.error.is_none() {
+                form.choosing = None;
+                self.settings.agent_keys[1 - other] = numbers;
+                self.settings_changed(cx);
+            }
+            cx.notify();
+        } else if self.agents.info.guided.is_some() && self.agents.player.problem.is_some() {
+            let key = [PlayerKey::Changed, PlayerKey::Same]
+                .into_iter()
+                .find(|key| self.player_key(*key).is_some_and(|c| c.is(pressed)));
+            if let Some(key) = key {
+                self.worker.send(Origin::User, Command::PressAgentKey(key), |_| {});
+            }
+        }
+    }
+
+    /// Escape while a key is being chosen.
+    pub fn stop_choosing_key(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(Modal::Guided(_)) = &self.modal {
+            // It is only hidden and goes on.
+            self.agents.player.hidden = true;
+        }
+        let Some(Modal::Agents(form)) = &mut self.modal else { return false };
+        cx.notify();
+        form.choosing.take().is_some()
+    }
+
     pub fn answer_change(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
         // The button may have been drawn before the window became active.
         if allow && !self.can_agree(window, cx).0 {
@@ -323,7 +407,8 @@ impl Main {
     /// Takes over what the session says about agents. Returns whether something is different.
     pub fn accept_agents(&mut self, info: AgentInfo, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let same = self.agents.info == info;
-        self.agents.info = info;
+        let before = std::mem::replace(&mut self.agents.info, info);
+        self.accept_guided(before.guided.as_deref(), before.guided_ended, window, cx);
         let question = self.agents.info.question.clone().filter(|q| q.id != self.agents.answered);
         if let Some(Modal::Change(form)) = &mut self.modal {
             match question {
@@ -341,7 +426,7 @@ impl Main {
             return true;
         }
         // It waits until the user has finished what they are doing, but not for this dialog about agents.
-        let is_busy = self.modal.as_ref().is_some_and(|m| !matches!(m, Modal::Agents(_)))
+        let is_busy = self.modal.as_ref().is_some_and(|m| !matches!(m, Modal::Agents(_) | Modal::Guided(_)))
             || self.menu.is_some()
             || self.editing.is_some();
         if let Some(question) = question.filter(|_| !is_busy) {
@@ -423,11 +508,12 @@ impl Main {
         )
     }
 
-    pub fn agents_view(&mut self, cx: &mut Context<Self>) -> Div {
+    pub fn agents_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let Some(Modal::Agents(form)) = &self.modal else { return div() };
         let info = &self.agents.info;
         let small = |text: &'static str| div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text);
         let (first, error) = (form.first.clone(), form.error.clone());
+        let (wants_free, choosing) = (form.free, form.choosing);
         let body = if info.on {
             let clients = info.clients.iter().map(|c| {
                 row()
@@ -458,6 +544,14 @@ impl Main {
                         div().text_color(rgb(TEXT_3)).child("Nobody yet. An agent connects when it needs Stopar."),
                     )
                 }))
+                .when(!info.changes.is_empty(), |this| {
+                    let skip = info.changes.len().saturating_sub(6);
+                    let changes = info.changes[skip..]
+                        .iter()
+                        .map(|text| div().text_size(px(12.)).child(line(text.clone()).text_color(rgb(CHANGED))));
+                    let title = small("What they changed in the game, Ctrl Z takes back the last");
+                    this.child(column().gap(px(3.)).child(title).children(changes))
+                })
                 .when(!info.lines.is_empty(), |this| {
                     this.child(column().gap(px(3.)).child(small("What they did last")).children(lines))
                 })
@@ -468,10 +562,7 @@ impl Main {
                     "An AI agent on this computer can look at the game you have opened here, scan its memory, and add \
                      to the table. It sees no other program.",
                 )
-                .child(div().text_color(rgb(TEXT_2)).child(
-                    "Before each change of the game, Stopar asks you. The access ends when you turn it off or close \
-                     Stopar.",
-                ))
+                .child(div().text_color(rgb(TEXT_2)).child("The access ends when you turn it off or close Stopar."))
                 .child(
                     column()
                         .gap(px(4.))
@@ -479,21 +570,104 @@ impl Main {
                         .child(mono("claude mcp add stopar -- stopar-mcp")),
                 )
         };
+        let on = info.on;
+        let free = if on { info.free } else { wants_free };
+        let option = |id: &'static str, label: &'static str, more: &'static str, value: bool| {
+            row()
+                .id(id)
+                .role(Role::RadioButton)
+                .aria_label(label)
+                .items_start()
+                .gap(px(8.))
+                .rounded(px(3.))
+                .tab_index(0)
+                .focus_visible(focused)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .mt(px(2.))
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(if value == free { ACCENT } else { BOX_LINE }))
+                        .when(value == free, |this| this.child(div().size(px(6.)).rounded(px(3.)).bg(rgb(ACCENT)))),
+                )
+                .child(
+                    column().min_w_0().child(label).child(div().text_size(px(12.)).text_color(rgb(TEXT_3)).child(more)),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if on {
+                        this.let_agent_change(value, window, cx);
+                    } else if let Some(Modal::Agents(form)) = &mut this.modal {
+                        form.free = value;
+                    }
+                    cx.notify();
+                }))
+        };
+        let permission = column()
+            .gap(px(6.))
+            .child(small("May the agent change values by itself?"))
+            .child(option("ask-each-time", "Ask me each time", "Before each change, Stopar shows it and waits.", false))
+            .child(option(
+                "let-it-change",
+                "Let it change and freeze values",
+                "Until you turn the access off. Scripts, bytes, code, the speed and values you have set still ask.",
+                true,
+            ));
+        let key_button = |id: &'static str, key: PlayerKey| {
+            let text = match choosing {
+                Some(which) if which == key => "Press a key…".to_owned(),
+                _ => self.player_key(key).map_or("Choose a key".into(), Combination::text),
+            };
+            Button::new(id, text).small().build(cx.listener(move |this, _, _, cx| {
+                if let Some(Modal::Agents(form)) = &mut this.modal {
+                    (form.choosing, form.error) = (Some(key), None);
+                }
+                cx.notify();
+            }))
+        };
+        let label = |text: &'static str| div().w(px(150.)).flex_shrink_0().child(text);
+        let has_sound = crate::sound::is_available();
+        let keys = column()
+            .gap(px(6.))
+            .child(small("Your keys when an agent searches while you play"))
+            .child(row().child(label("The value has changed")).child(key_button("key-changed", PlayerKey::Changed)))
+            .child(row().child(label("Nothing happened")).child(key_button("key-same", PlayerKey::Same)))
+            .child(checkbox(
+                "agent-sound",
+                if has_sound { "Sound after each round" } else { "Sound after each round (no program to play it)" },
+                self.settings.agent_sound && has_sound,
+                has_sound,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.agent_sound = !this.settings.agent_sound;
+                    this.settings_changed(cx);
+                    cx.notify();
+                }),
+            ));
         let foot = dialog_foot().child(space()).child(
             Button::new("close-agents", "Close")
                 .keys("Esc")
                 .build(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
         );
-        let on = info.on;
         let button = Button::new("allow-agents", if on { "Turn off" } else { "Turn on" }).primary().focus(&first);
         column()
             .w(px(440.))
             .child(Self::head("Access for AI agents", Some(if on { "on" } else { "off" }.into())))
             .child(
                 column()
+                    .id("agents-access")
+                    // In a low window it scrolls, so that the buttons stay in sight.
+                    .max_h(window.viewport_size().height - px(150.))
+                    .overflow_y_scroll()
                     .p(px(14.))
                     .gap(px(10.))
                     .child(body)
+                    .child(permission)
+                    .child(keys)
                     .children(error.map(|e| div().text_color(rgb(ERROR)).child(e))),
             )
             .child(foot.child(button.build(cx.listener(move |this, _, window, cx| this.allow_agents(!on, window, cx)))))

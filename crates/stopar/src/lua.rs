@@ -366,7 +366,7 @@ impl Main {
         if self.lua.grabber.is_none() {
             let worker = self.worker.sender();
             let press = move |id| worker.send(Origin::User, Command::PressHotkey { id }, |_| {});
-            self.lua.grabber = Grabber::start(Box::new(press));
+            self.lua.grabber = Grabber::start(false, Box::new(press));
         }
         self.lua.reach = Some(match &self.lua.grabber {
             Some(_) if native => Reach::Everywhere,

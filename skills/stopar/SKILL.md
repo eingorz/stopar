@@ -6,27 +6,44 @@ description: Find, change or freeze a value in a running single-player game (hea
 # Finding values with Stopar
 
 You scan, the person plays. They see the same scan and address table as you. Only they can choose the game, turn on
-access for agents, and agree to a change.
+access for agents, and decide about changes.
 
-Begin with `status`. If it reports no access or no game, tell the person what it says and wait.
+Begin with `status`. If it reports no access or no game, tell the person what it says and wait. It also says which keys the
+person has, whether they work in this game, and whether you may change values by yourself.
 
-## Find a number
+## Search while they play
 
-1. Ask for the number the game shows now. `first_scan`, type `4 bytes`, compare `exact`.
-2. Ask them to change it in the game, for example to shoot, and to tell you the new number. `next_scan`, `exact`.
-3. Repeat until fewer than ten results are left. Three to five rounds are usual.
+The person should not have to leave the game. Tell them the whole plan first, in one message, then start one call:
 
-If Stopar says that something would delete results of the person, ask them to press "New scan" themselves.
+> I look for your ammunition. Go to a safe place in the game. When you hear a sound, fire one shot and press **Home**. If
+> you press **End**, it means that nothing has happened; do that once or twice in between, after waiting a bit. Wait for
+> the sound each time. It takes about five rounds, and a different sound says that I have it.
 
-One step at a time: ask, wait for the answer, scan. Never guess a number they have not told you.
+Use the names of the keys from `status`, not these. When they are ready, call `search_with_player`:
+
+- `instruction`: one short sentence for the window, for example "Fire one shot, then press Home".
+- `change`: `decreased` for ammunition, health or money that is spent, `increased` for what grows. `changed` only when the
+  direction is not known; it takes more rounds.
+- `value`: the number the game shows now, if they have told you. It saves rounds. Without it, all values are read first,
+  which takes a second or so and some hundred megabytes on the disk in a large game.
+- Leave the type out. `4 bytes` finds whole numbers and most floats as well.
+
+It returns when at most `until_results` are left, when the time is over, when the last rounds did not help, or when they
+stop it. Then say what you have and what comes next.
+
+If `status` says that the keys do not work in this game, tell them so. They can click the same two buttons in the window of
+Stopar, or tell you numbers.
+
+**Numbers in the chat** are faster when the person writes them by themselves: `first_scan` with `exact`, then `next_scan`
+after each new number. One step at a time: ask, wait for the answer, scan. Never guess a number they have not told you.
 
 | Situation | What to do |
 |---|---|
 | No results | Type `float`, then `all`. Then `aligned: false`. |
-| A bar without a number | `first_scan` with `unknown`, then `decreased` after damage, `increased` after healing, `unchanged` while nothing happens |
-| Results change on their own | `find_fluctuating` while the person does nothing |
+| Results change on their own | More rounds with "nothing has happened", or `find_fluctuating` while the person does nothing |
 | Only "before" and "after" are clear, such as a door | `take_snapshot` twice before and twice after, then `compare_snapshots` |
-| The count stops falling | Do something else in the game that changes the value, or scan for `unchanged` while it stays the same |
+
+If Stopar says that something would delete results of the person, ask them to press "New scan" themselves.
 
 ## The real one or a copy
 
@@ -41,21 +58,33 @@ Add the right one with `add_address` and a clear description.
 
 ## Change it
 
-`set_value`, `freeze`, `toggle_script`, `write_bytes`, `set_speed` ask the person in the window of Stopar and wait. Say
-in the chat what you want to change and why **before** you call them, because the person is in the game and has to
-switch windows.
+`status` says which rule applies. You cannot change it and there is no tool to ask for it; the person sets it under "Agents"
+in Stopar. If the questions get in their way, you may tell them once that this choice exists.
 
-- Refused: do not repeat it. Ask what they would like instead.
-- No answer: ask in the chat whether they are ready, then try once more.
-- A value that changes all the time, such as a timer, is no problem: the person agrees to the new value, whatever is
-  there at that moment. Stopar asks again only when the address, the type, a script or bytes to replace have changed.
-- Do not cancel a question. After one that nobody has answered, Stopar waits before it asks again.
+- **Stopar asks each time:** say in the chat what you want to change and why **before** you call the tool, because the
+  person has to switch to the window.
+  - Refused: do not repeat it. Ask what they would like instead.
+  - No answer: ask in the chat whether they are ready, then try once more.
+  - Do not cancel a question. After one that nobody has answered, Stopar waits before it asks again.
+- **You may change values by yourself:** this covers `set_value` and `freeze` in data of the game. Still say what you have
+  changed. Values the person has set or frozen, scripts, bytes, code and the speed ask as always, and so does everything
+  after 20 changes in a minute.
 
-Change numbers a little at first. Zero, negative and huge ones can crash a game.
+A value that changes all the time, such as a timer, is no problem: the person agrees to the new value, whatever is there at
+that moment. Change numbers a little at first. Zero, negative and huge ones can crash a game.
+
+## Make it last
+
+Once the value is found and confirmed, offer these and say what they are for:
+
+| | Lasts | Good for |
+|---|---|---|
+| Freeze (`freeze`) | Until Stopar closes or the game ends | Trying it now, in one step |
+| Script | Each time it is turned on, also after a restart | "It should never go down". It changes the code, so nothing is written again and again |
+| Pointers | The address is found again after each restart | Changing the number itself in every session |
 
 ## Keep it with a script
 
-A frozen value is written again and again, and the address is gone after a restart. Code stays.
 
 1. `find_access` with `writes` on the value, and ask the person to change it in the game. In the window it is `F6`.
 2. `create_script` at that instruction gives a script that does the same as before. Read it.
