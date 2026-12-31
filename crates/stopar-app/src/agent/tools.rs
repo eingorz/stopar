@@ -725,9 +725,17 @@ impl Tools<'_> {
             }),
             Tool::ListTable(page) => self.with(move |session| table(session, &page)),
             Tool::AddAddress(wish) => self.with(move |session| {
+                let mut address = wish.address.trim().to_owned();
+                // A number inside of a module would be wrong after a restart.
+                if u64::from_str_radix(address.trim_start_matches("0x"), 16).is_ok()
+                    && let Ok(addr) = resolve(session, &address)
+                    && let Some((name, offset)) = session.target()?.places.module(addr)
+                {
+                    address = format!("\"{name}\"+{offset:X}");
+                }
                 let fields = Fields {
                     description: plain(&wish.description, 200),
-                    address: wish.address.trim().to_owned(),
+                    address,
                     // In a table, the last one is applied first.
                     offsets: wish.offsets.into_iter().rev().collect(),
                     kind: kind(wish.value_type, length(wish.length)),

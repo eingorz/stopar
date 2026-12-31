@@ -22,6 +22,7 @@ finds the code that writes them. It is a native Linux program in Rust, made for 
 - **Auto Assembler:** 64-bit and 32-bit scripts, with the original code back when they are turned off
 - **Speed control:** from 0.1× to 10×
 - **Lua from tables:** in a sandbox, only after you allow it
+- **AI agents:** they search while you play, and ask before they change anything
 - **`.CT` files:** opens tables of Cheat Engine and keeps the parts it cannot use
 
 ## Install
@@ -63,6 +64,20 @@ cd stopar && cargo build --release
 
 *Half-Life MMod after a restart: 28 of 22,067 pointer paths still lead to the ammunition.*
 
+## AI agents
+
+An agent such as Claude Code can search the memory of the game while you play. Add Stopar to it once:
+
+```sh
+claude mcp add stopar -- stopar-mcp
+```
+
+Other clients take `{"mcpServers": {"stopar": {"command": "stopar-mcp"}}}`. If `stopar-mcp` is not on your `PATH`, give its
+whole path. Then open a game in Stopar, turn on "Agents" in the title bar, and write "find my ammo" to the agent. It sees
+only this game, and Stopar asks you before each change. The [skill](skills/stopar/SKILL.md) tells agents how to go about it.
+
+![The question of Stopar: an agent wants to change the health from 61 to 500, and Refuse is the default](docs/screens/13-agent-2-question.png)
+
 ## Good to know
 
 - Games in Proton need no password. Native games and plain Wine need the [helper](packaging/README.md), which asks for one.
@@ -72,7 +87,7 @@ cd stopar && cargo build --release
 
 ## Roadmap
 
-Next is an MCP server for AI agents, then the [rest of the way to 1.0.0](SPEC.md#roadmap).
+See the [way to 1.0.0](SPEC.md#roadmap). Next is a script that remembers an address by itself.
 
 ## Architecture
 
@@ -80,6 +95,7 @@ Next is an MCP server for AI agents, then the [rest of the way to 1.0.0](SPEC.md
 flowchart TD
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
+    mcp["AI agent, through stopar-mcp"] -- "unix socket, only when you turn it on" --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
     app --> table[".CT tables"]
     app --> asm["Disassembler, Auto Assembler"]
@@ -89,7 +105,7 @@ flowchart TD
     target -. "opens memory if access is denied" .-> helper
 ```
 
-The helper makes every change to the code of the game. The window, Lua and later MCP use the same commands.
+The helper makes every change to the code of the game. The window, Lua and agents use the same commands.
 
 ## Licence
 

@@ -7,10 +7,11 @@ version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 name="stopar-$version-x86_64-linux"
 dir="target/dist/$name"
 rm -rf "$dir" "$dir.tar.gz" target/dist/SHA256SUMS
-install -Dm755 -s target/release/{stopar,stopar-lua,stopar-helper} -t "$dir"
+install -Dm755 -s target/release/{stopar,stopar-mcp,stopar-lua,stopar-helper} -t "$dir"
 install -Dm644 packaging/io.github.eingorz.stopar.policy -t "$dir"
 install -Dm644 packaging/README-archive.md "$dir/README.md"
 install -Dm644 CHANGELOG.md -t "$dir"
+install -Dm644 skills/stopar/SKILL.md -t "$dir/skills/stopar"
 install -Dm644 LICENSE assets/fonts/Inter-LICENSE.txt assets/fonts/JetBrainsMono-OFL.txt design/LICENSE-LUCIDE.txt \
   -t "$dir/licenses"
 python3 packaging/licenses.py "$dir/licenses/THIRD-PARTY-LICENSES.txt"

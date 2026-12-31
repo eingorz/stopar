@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- MCP server `stopar-mcp`: AI agents can scan, read and search the game you have opened. The access is off until you turn
+  it on in the window, and Stopar asks you before each change of the game
+- Skill for agents in `skills/stopar`
+
 ## 0.1.0
 
 First release.

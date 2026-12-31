@@ -47,11 +47,12 @@ check() {
 package() {
   cd stopar
   local id=io.github.eingorz.stopar licenses="$pkgdir/usr/share/licenses/$pkgname"
-  install -Dm755 target/release/stopar -t "$pkgdir/usr/bin"
+  install -Dm755 target/release/stopar target/release/stopar-mcp -t "$pkgdir/usr/bin"
   # Both paths are fixed in the program. The helper must not be setuid, see packaging/README.md.
   install -Dm755 target/release/stopar-lua target/release/stopar-helper -t "$pkgdir/usr/lib/stopar"
   install -Dm644 "packaging/$id.policy" -t "$pkgdir/usr/share/polkit-1/actions"
   install -Dm644 "packaging/$id.desktop" -t "$pkgdir/usr/share/applications"
+  install -Dm644 skills/stopar/SKILL.md -t "$pkgdir/usr/share/stopar/skills/stopar"
   install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/$id.svg"
   install -Dm644 LICENSE assets/fonts/Inter-LICENSE.txt assets/fonts/JetBrainsMono-OFL.txt \
     design/LICENSE-LUCIDE.txt target/THIRD-PARTY-LICENSES.txt -t "$licenses"

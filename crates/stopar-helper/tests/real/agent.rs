@@ -184,6 +184,12 @@ pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
     let address = format!("{:X}", p.addr("health"));
     let entry = agent.get("add_address", json!({"address": address, "type": "float", "description": "Health"}))?;
     let entry = entry["entry"].clone();
+    // Written so that it lasts over a restart.
+    let table = match ask(&p.worker, Command::TableInfo)? {
+        Reply::Table(table) => table,
+        other => return Err(format!("{other:?}").into()),
+    };
+    ensure!(table.entries[0].address.contains("target"), "{}", table.entries[0].address);
     // Refused: nothing changes, neither now nor later.
     let shown = |c: &AgentChange| match c {
         AgentChange::Value { name, addr, old, new, code, .. } => {

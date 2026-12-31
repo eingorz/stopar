@@ -274,7 +274,7 @@ impl Main {
 
     /// For the status bar: the last thing an agent did.
     pub fn agents_doing(&self) -> Option<Div> {
-        let last = self.agents.info.lines.last().filter(|_| self.agents.info.on)?;
+        let last = self.agents.info.lines.last().filter(|_| !self.agents.info.clients.is_empty())?;
         Some(
             row()
                 .min_w_0()

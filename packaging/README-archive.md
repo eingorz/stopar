@@ -3,7 +3,10 @@
 Memory scanner and debugger for single-player Linux and Proton games. Documentation:
 https://github.com/eingorz/stopar
 
-Start `./stopar`. Keep the three programs in one folder.
+Start `./stopar`. Keep the programs in one folder.
+
+For AI agents, add `stopar-mcp` to your MCP client, for example `claude mcp add stopar -- "$PWD/stopar-mcp"`, and turn on
+"Agents" in the window. `skills/stopar` is a skill that tells agents how to work with it.
 
 You need x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04), a graphics card with Vulkan, and the
 libraries `libxcb`, `libxkbcommon` and `libxkbcommon-x11`.

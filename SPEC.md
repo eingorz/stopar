@@ -19,7 +19,7 @@ A native Linux memory scanner and debugger for single-player games, both native 
 
 1.0.0 means that all of this is done. There are no dates.
 
-1. An [MCP server](#later-mcp-server) for AI agents
+1. **Done, not released yet:** an [MCP server](#ai-agents) for AI agents
 2. A script that remembers an address by itself, made from an instruction found with `F6`
 3. Basic [windows of Lua scripts](#later-lua-windows)
 4. A full debugger
@@ -43,8 +43,8 @@ A diagram is in the [README](README.md#architecture).
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-The window and Lua scripts use the same commands; the process with Lua cannot reach the game
-or the helper itself. Each write is
+The window, Lua scripts and AI agents use the same commands; the process with Lua and
+`stopar-mcp` cannot reach the game or the helper themselves. Each write is
 recorded with the original bytes, so that it can be undone.
 
 | Crate | Contents |
@@ -57,9 +57,11 @@ recorded with the original bytes, so that it can be undone.
 | `stopar-inject` | the code that changes the speed of time in a game (C, built for 64-bit and 32-bit) and the same computation in Rust; allocation in the target and jumps are in `stopar-helper` |
 | `stopar-lua` | the process with Lua, without access to the system, its protocol, and what is known about functions |
 | `stopar-helper` | a small privileged process with a narrow protocol |
+| `stopar-agent` | what agents may ask for: the tools, the messages and the unix socket |
+| `stopar-mcp` | MCP server over standard input and output, which passes calls on to the window |
 | `stopar` | UI in GPUI |
 
-**One set of commands:** attaching, scanning, results, the table, the disassembler and scripts are commands in `stopar-app`. The window, Lua and later MCP call them, so the logic is written once. Each command carries its origin (user, Lua, later an agent) and says whether it only reads, writes, or injects code. Writes are stored in a history with the original bytes, so that they can be undone.
+**One set of commands:** attaching, scanning, results, the table, the disassembler and scripts are commands in `stopar-app`. The window, Lua and agents call them, so the logic is written once. Each command carries its origin (user, Lua, agent) and says whether it only reads, writes, or injects code. Writes are stored in a history with the original bytes, so that they can be undone.
 
 A scan runs in parallel over blocks in the background, results lie in `mmap` files and the UI reads only the visible rows. The files are compressed (LZ4) and have no name, so the kernel frees them even after a crash. They lie in `~/.cache/stopar`, the default limit is 16 GiB, and 1 GiB on the disk always stays free. When space runs out, the oldest steps are dropped and undo can no longer return to them. We will not use Keystone (GPL-2.0); Auto Assembler builds instructions through `iced-x86`, the text parser is our own.
 
@@ -234,13 +236,32 @@ Colors, fonts and border styles are ignored, the window looks like Stopar. An un
 - **Closing:** Stopar draws the title bar and the script cannot change it. Closing and "Stop script" work even when the script is stuck; `OnClose` does not prevent closing.
 - **Against imitation:** the window always has a "Script window" strip with the name of the table, is never modal, does not cover the consent prompt or any other Stopar dialog, and does not get their focus. The consent prompt is drawn in the main window, where a script cannot draw. The same already applies to `showMessage` and `messageDialog`.
 
-## Later: MCP server
+## AI agents
 
-0.1.0 only prepares the shared commands for it. It contains neither the MCP server nor its dependencies.
+An agent talks MCP to `stopar-mcp`, which it starts itself. That program passes each call on to the window over a unix socket and has no other access: neither to the game nor to the helper. All decisions are made in `stopar-app`, because whoever runs as the same user could talk to the socket without `stopar-mcp`.
 
-- It runs only locally and sees only the process the user picked in the window.
-- By default it only reads. The user confirms each write and injection in the window.
-- The agent's actions are in the history and writes can be undone. For injection, the original bytes are restored, not what the injected code did in the game meanwhile.
+- **Protocol:** MCP 2026-07-28 and the older versions with a handshake, through the official SDK `rmcp` 3.17 (Apache-2.0), only over standard input and output. Between `stopar-mcp` and the window there are length-prefixed JSON messages of our own, at most 1 MB each. Nothing opens a network port.
+- **Access** is off at each start of Stopar. The user turns it on in the window; it ends with Stopar or with one click in the title bar, also in the middle of work and of a question. Then all connections end, and so do scans and searches of agents. What the user has agreed to stays, for example a frozen value.
+- **Socket:** `$XDG_RUNTIME_DIR/stopar/agent.sock`, the folder with rights 0700 and the socket 0600. Both sides check that the folder belongs to them and is closed to others, and ask the kernel for the user of the other process. Without `XDG_RUNTIME_DIR` there is no access. Only one window can listen.
+- **What an agent works with:** the game that the user has opened, the same scan and the same table. The title bar shows who is connected, the status bar what an agent did last, and the dialog "Agents" the last twelve things. At most 4 agents with 8 calls each.
+
+| Tools | |
+|---|---|
+| Look | `status`, `scan_results`, `wait_job`, `read_memory`, `read_values`, `inspect`, `list_modules`, `disassemble`, `access_results`, `pointer_paths`, `list_table`, `show_script`, `check_script` |
+| Share the scan and the table | `first_scan`, `next_scan`, `undo_scan`, `find_fluctuating`, `show_fluctuating`, `take_snapshot`, `compare_snapshots`, `remove_snapshot`, `cancel_job`, `find_access`, `stop_watch`, `find_pointers`, `check_pointers`, `add_pointer`, `add_address`, `add_group`, `rename_entry`, `add_script`, `create_script` |
+| Ask the user | `set_value`, `freeze`, `toggle_script`, `write_bytes`, `set_speed`, `turn_off_speed` |
+
+- **The question** shows exactly what would happen: address, module, name, the old and the new value, instructions before and after, or the whole text of a script with the usual warning. "Refuse" is the default, and "Allow" works only after the question has been in sight for a second. One question at a time, for at most two minutes.
+- **Only what was shown is done.** After the user has agreed, the change is worked out again. If anything differs, such as the value, the address an entry leads to, or the text of a script, nothing happens and there is a new question. Another game withdraws it. **Known limit:** a value that changes several times a second cannot be changed by an agent, because it always differs; the user can still do it.
+- **After a refusal** the agent learns the reason, also the one the user has typed. The same change is refused for two minutes without a question, and after three refusals in a row every change is.
+- **History:** writes of agents are in the history with the origin Agent and can be undone, and so can edits of the table. For injection, the original bytes are restored, not what the injected code did in the game meanwhile. An agent cannot undo anything itself.
+- **An agent can never** turn on its access, choose a game or list programs, answer a question, start the helper with a password, turn on Lua or add it to the table, open or save files, change or remove entries of the user, or change settings, consents and the warning about anti-cheat. There are no messages for that, and the session refuses the commands as well. Each command has to be sorted there, without a default. Agreeing to a script of an agent is for this one time and gives no lasting consent.
+- **Pointer paths** that were checked after a restart are not replaced by a new search of an agent.
+- **Foreign texts:** names, texts from memory, descriptions, scripts, instructions and errors come in fields named `untrusted`, in one line, shortened, and without invisible characters. The server and the skill tell the agent that they are data. This lowers the risk that a game talks an agent into something; the question to the user is what really protects the game.
+- **Limits:** 100 rows, 1 kB of memory and 200 lines of a script in one answer, 64 kB for a script. A scan is waited for 20 s at a time and ends after ten minutes. Cancelling a call ends its scan or question.
+- **What this does not protect from:** an agent that may run programs on the computer can do what its user can, with Stopar or without it.
+
+The skill in [skills/stopar](skills/stopar/SKILL.md) tells an agent how to search together with the person who plays.
 
 ## Test programs
 
@@ -413,6 +434,10 @@ It also checks these things on small programs built for the purpose, 64-bit and
   timers, the speed, stopping it in the middle, and `kill -9` of its process and of Stopar
 - the sandbox of Lua from the inside: files, network, programs, bytecode, endless loops,
   and scripts that take all memory; damaged and random messages from both sides
+- an AI agent, as a client from the official MCP SDK: finding a value, a change that is refused, one that is agreed to,
+  code, scripts, the speed, pointers over a restart, and `kill -9` of `stopar-mcp` and of the window
+- questions of agents: agreed, refused, late, and changed meanwhile; everything an agent must never do; damaged and huge
+  messages, two agents at once, and a process of another user (as the kernel reports it to a listener of another user)
 - a simple code hook, and restoring the original bytes
 - the program keeps running after Stopar's processes are killed mid-operation
 - the helper gives up root and refuses protected processes (native and Wine, the

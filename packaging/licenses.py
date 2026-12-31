@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = "x86_64-unknown-linux-gnu"
-PROGRAMS = {"stopar", "stopar-lua", "stopar-helper"}
+PROGRAMS = {"stopar", "stopar-mcp", "stopar-lua", "stopar-helper"}
 # In the order in which they are chosen when a crate offers more of them. MPL-2.0 covers only the files of the crate
 # itself, whose source is at the link in the list.
 ALLOWED = [
