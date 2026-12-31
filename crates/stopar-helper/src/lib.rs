@@ -214,6 +214,10 @@ impl Client {
 
     fn call(&mut self, request: &Request) -> Result<(Response, Option<OwnedFd>)> {
         if let Err(e) = protocol::send(&self.socket, request, &[]) {
+            if e.kind() == io::ErrorKind::InvalidInput {
+                // Nothing was sent, so the helper goes on and so does all that it holds.
+                return Err(Error::Failed { kind: FailKind::Invalid, message: "the request is too large".into() });
+            }
             // A message about a crash may be waiting in the queue.
             return Err(self.receive(Some(Duration::ZERO)).err().unwrap_or(e.into()));
         }

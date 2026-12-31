@@ -54,7 +54,7 @@ impl Worker {
                         Message::Script(origin, command, answer) => {
                             let mut job = None;
                             let result = guarded(&mut || {
-                                if command.effect() == Effect::Inject && origin != Origin::User {
+                                if session.effect(&command) == Effect::Inject && origin != Origin::User {
                                     return Err(Error::UserOnly);
                                 }
                                 job = session.script_job(&command)?;

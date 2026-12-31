@@ -18,6 +18,8 @@ pub(crate) struct Allowed {
     marks: HashSet<String>,
     /// Those that are in the file.
     kept: HashSet<String>,
+    /// Written by the user, or allowed for good. The others count only until Stopar ends.
+    lasting: HashSet<String>,
     file: Option<PathBuf>,
 }
 
@@ -31,17 +33,39 @@ impl Allowed {
         let text = small.and_then(|f| fs::read_to_string(f).ok()).unwrap_or_default();
         let valid = |line: &&str| line.len() == 64 && line.bytes().all(|b| b.is_ascii_hexdigit());
         let marks: HashSet<String> = text.lines().filter(valid).map(str::to_owned).collect();
-        Self { kept: marks.clone(), marks, file }
+        Self { kept: marks.clone(), lasting: marks.clone(), marks, file }
     }
 
     pub fn has(&self, text: &str) -> bool {
         self.marks.contains(&mark(text))
     }
 
+    /// A script the user wrote. It gets into the file only once it is used, see [`used`](Self::used).
+    pub fn own(&mut self, text: &str) {
+        let mark = mark(text);
+        self.lasting.insert(mark.clone());
+        self.marks.insert(mark);
+    }
+
+    /// Whether the permission is not only for this run of Stopar.
+    pub fn lasts(&self, text: &str) -> bool {
+        self.lasting.contains(&mark(text))
+    }
+
+    /// The script was turned on. One that was allowed only for this run will ask again in the next one.
+    pub fn used(&mut self, text: &str) {
+        if self.lasts(text) {
+            self.add(text, true);
+        }
+    }
+
     /// `remember` also keeps the permission for the next run of Stopar.
     pub fn add(&mut self, text: &str, remember: bool) {
         let mark = mark(text);
         self.marks.insert(mark.clone());
+        if remember {
+            self.lasting.insert(mark.clone());
+        }
         if let Some(file) = self.file.as_ref().filter(|_| remember)
             && self.kept.insert(mark.clone())
         {
@@ -66,7 +90,12 @@ mod tests {
         allowed.add("int3", false);
         allowed.add("int3", true);
         assert!(allowed.has("nop") && allowed.has("ret") && !allowed.has("nop "));
+        // Turning them on changes nothing about that, only what the user wrote is kept.
+        allowed.own("hlt");
+        assert!(allowed.has("hlt") && !Allowed::load(Some(file.clone())).has("hlt"));
+        ["ret", "hlt"].iter().for_each(|text| allowed.used(text));
         let again = Allowed::load(Some(file.clone()));
+        assert!(again.has("hlt"));
         assert!(again.has("nop") && again.has("int3") && !again.has("ret"));
         fs::write(&file, "damaged\n\u{0}").unwrap();
         assert!(!Allowed::load(Some(file)).has("nop"));

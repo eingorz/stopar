@@ -1,14 +1,14 @@
 //! Keeps chosen values as they are. A thread of this process writes them again and again, so nothing
 //! has to be undone in the game: when Stopar ends or crashes, the game simply goes on.
 
-use crate::places::Places;
+use crate::{holds_code, places::Places};
 use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
     time::Duration,
 };
 use stopar_table::{AddressError, Key, ValueKind, resolve};
-use stopar_target::Memory;
+use stopar_target::{Memory, maps};
 
 /// How to get to an address: the entry and its parents, the outermost one first.
 pub(crate) type Path = Vec<(String, Vec<String>)>;
@@ -26,6 +26,10 @@ struct Frozen {
     path: Path,
     kind: ValueKind,
     bytes: Vec<u8>,
+    /// Never into memory that can run, not even if it is also for values.
+    strict: bool,
+    /// Where it was found that a value can be written.
+    checked: Option<u64>,
 }
 
 #[derive(Default)]
@@ -56,8 +60,16 @@ fn merge(kind: ValueKind, value: &[u8], now: &[u8]) -> Vec<u8> {
 }
 
 impl Shared {
-    fn hold(&self, f: &Frozen) {
+    fn hold(&self, f: &mut Frozen) {
         let Ok(addr) = follow(&f.path, &self.places) else { return };
+        // A pointer may lead elsewhere each time, also into code, which must not be overwritten.
+        if f.checked != Some(addr) {
+            let maps = maps::read(self.memory.pid());
+            if maps.map_or(true, |maps| holds_code(&maps, addr, f.bytes.len(), f.strict)) {
+                return;
+            }
+            f.checked = Some(addr);
+        }
         let mut now = vec![0; f.bytes.len()];
         if self.memory.read(addr, &mut now).is_ok() {
             let wanted = merge(f.kind, &f.bytes, &now);
@@ -75,7 +87,7 @@ impl Shared {
                 state = self.wake.wait(state).unwrap();
                 continue;
             }
-            state.frozen.iter().for_each(|f| self.hold(f));
+            state.frozen.iter_mut().for_each(|f| self.hold(f));
             let interval = state.interval;
             state = self.wake.wait_timeout(state, interval).unwrap().0;
         }
@@ -92,11 +104,12 @@ impl Freezer {
         self.shared.state.lock().unwrap()
     }
 
-    pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>) {
+    /// `strict` keeps it away from all memory that can run.
+    pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>, strict: bool) {
         {
             let mut state = self.state();
             state.frozen.retain(|f| f.key != key);
-            state.frozen.push(Frozen { key, path, kind, bytes });
+            state.frozen.push(Frozen { key, path, kind, bytes, strict, checked: None });
         }
         self.shared.wake.notify_all();
         if self.thread.is_none() {

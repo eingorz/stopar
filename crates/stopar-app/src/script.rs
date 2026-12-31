@@ -24,7 +24,7 @@ use std::{
 use stopar_asm::{Alloc, Area, Chunk, Game, Known, Linked, Pattern, Problem, Resolved, Script};
 use stopar_helper::{
     Client,
-    protocol::{Change, FailKind, MAX_ALLOC, MAX_CHANGE},
+    protocol::{Change, FailKind, MAX_ALLOC, MAX_CHANGE, MAX_CHANGES, MAX_PATCH},
 };
 use stopar_table::{Key, Lookup};
 use stopar_target::{Bits, Mapping, Memory, maps};
@@ -382,6 +382,22 @@ impl Scripts {
             } else {
                 replace(chunk, view, &mut changes, &mut replaced)?;
             }
+        }
+        let most = |line, text: String| Err(Failed::Problems(vec![Problem { line, text }]));
+        let sizes = linked.chunks.iter().filter(|c| !fresh.iter().any(|b| b.contains(&c.addr)));
+        let mut total = 0;
+        for chunk in sizes {
+            total += chunk.bytes.len();
+            if total > MAX_PATCH {
+                return most(
+                    chunk.line,
+                    format!("a script can replace at most {MAX_PATCH} bytes outside of its memory"),
+                );
+            }
+        }
+        if changes.len() > MAX_CHANGES {
+            let line = linked.chunks.last().map_or(1, |c| c.line);
+            return most(line, format!("a script can change at most {MAX_CHANGES} places outside of its memory"));
         }
         let patch = if changes.is_empty() { None } else { Some(when_free(|| client.patch_all(changes.clone()))?) };
         for name in known.keys().filter(|name| self.shared.contains_key(*name)) {

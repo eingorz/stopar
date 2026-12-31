@@ -16,7 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_app::{
-    Command, Error, Fields, Key, Live, Origin, Reply, ScriptInfo, Session, ValueKind, Worker, core::Kind as Number,
+    Command, Effect, Error, Fields, Key, Live, Origin, Reply, ScriptInfo, Session, ValueKind, Worker,
+    core::Kind as Number,
 };
 use stopar_target::{maps, process};
 
@@ -169,8 +170,28 @@ pub fn from_an_instruction(kind: Kind) -> Outcome {
     u.run(Command::SetScript { key: no_damage, text: "nonsense".into() })?;
     ensure!(u.script(no_damage)?.changed, "the change is not reported");
     u.off(no_damage)?;
-    // An entry that disappears takes its changes along, also when it does with undo.
+    // An entry that disappears takes its changes along, also when it does with undo. So only the user may do it.
     u.on(count)?;
+    let text = u.script(count)?.text;
+    let pid = u.rig.pid;
+    for command in [Command::RemoveEntry { key: count }, Command::DisableScript { key: count }, Command::Attach { pid }]
+    {
+        ensure!(u.session.effect(&command) == Effect::Inject, "{command:?} is said to do less");
+        let refused = u.session.execute(Origin::Lua, command.clone());
+        ensure!(matches!(refused, Err(Error::UserOnly)), "{command:?}: {refused:?}");
+    }
+    let late = u.create(site, "Late", without_damage)?;
+    u.on(late)?;
+    // Back to before it was there.
+    for command in [Command::UndoLast, Command::UndoLast] {
+        let lua = u.session.execute(Origin::Lua, command.clone());
+        if matches!(lua, Err(Error::UserOnly)) {
+            break;
+        }
+    }
+    ensure!(!site_is_original(&u.rig) && u.value(late)?.live == Live::Enabled, "Lua has turned it off with undo");
+    u.run(Command::RemoveEntry { key: late })?;
+    ensure!(u.script(count)?.text == text && u.script(count)?.on, "the other script is off");
     u.run(Command::RemoveEntry { key: count })?;
     ensure!(site_is_original(&u.rig), "the removed script is still on");
     let again = u.create(site, "Again", without_damage)?;
@@ -231,6 +252,16 @@ pub fn all_or_nothing(kind: Kind) -> Outcome {
     ensure!(matches!(by_hand, Error::AlreadyPatched { .. }), "{by_hand}");
     let bytes = u.rig.mem.read_vec(site + 6, 8)?;
     ensure!(bytes == [0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0], "a part of a script that was refused is there");
+    // More than the helper takes at once is refused before it gets there, and nothing else is turned off.
+    let arena = u.rig.addr("arena");
+    let large = u.add_script("Large", &format!("[ENABLE]\n0{arena:X}:\nresb 2001\n[DISABLE]\n"))?;
+    let many: String = (0..600).map(|i| format!("0{:X}:\ndb 1\n", arena + i * 4)).collect();
+    let many = u.add_script("Many", &format!("[ENABLE]\n{many}[DISABLE]\n"))?;
+    for (key, expected) in [(large, "at most 8192 bytes"), (many, "at most 512 places")] {
+        let e = u.refused(Command::EnableScript { key })?;
+        ensure!(matches!(&e, Error::Script(p) if p[0].text.contains(expected)), "{e}");
+        u.hp_stays()?;
+    }
     // The script says what the value is to be afterwards.
     u.off(key)?;
     ensure!(u.rig.mem.read_u32(scratch)? == 6, "[DISABLE] was not carried out");

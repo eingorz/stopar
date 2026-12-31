@@ -801,6 +801,12 @@ impl Target {
     }
 }
 
+/// Whether some of the bytes can run. `all` counts also memory that can be written.
+pub(crate) fn holds_code(maps: &[Mapping], addr: u64, len: usize, all: bool) -> bool {
+    let end = addr.saturating_add(len as u64);
+    maps.iter().any(|m| m.start < end && addr < m.end && m.exec && (all || !m.write))
+}
+
 pub(crate) fn read(memory: &Memory, maps: &[Mapping], addr: u64, len: usize) -> Option<Vec<u8>> {
     // The kernel reads memory without any rights as zeros, but it holds no value.
     let mut at = addr;
@@ -929,10 +935,10 @@ impl Session {
     }
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
-        if matches!(command.effect(), Effect::Elevate | Effect::File | Effect::Inject) && origin != Origin::User {
+        self.settle();
+        if origin != Origin::User && matches!(self.effect(&command), Effect::Elevate | Effect::File | Effect::Inject) {
             return Err(Error::UserOnly);
         }
-        self.settle();
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -958,7 +964,7 @@ impl Session {
             }
             Command::ReadMemory { addr, len } => Ok(Reply::Bytes(self.memory()?.read_vec(addr, len)?)),
             Command::WriteMemory { addr, bytes } => {
-                if self.is_code(addr, bytes.len(), true)? {
+                if self.has_code(addr, bytes.len(), true) {
                     return self.write_code(origin, addr, bytes);
                 }
                 self.write(origin, addr, bytes)
@@ -1109,13 +1115,13 @@ impl Session {
             Command::Freeze { key, on: true } => {
                 let (kind, _) = self.table.kind_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let addr = self.entry_address(key)?;
-                if self.is_code(addr, kind.size(), false)? {
+                if self.is_code(origin, addr, kind.size())? {
                     return Err(Error::FrozenCode);
                 }
                 let bytes = self.read_value(addr, kind)?;
                 let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                target.freezer.freeze(key, path, kind, bytes);
+                target.freezer.freeze(key, path, kind, bytes, origin != Origin::User);
                 Ok(Reply::Done)
             }
             Command::FirstScan { value_type, compare, float_match, step, selection } => {
@@ -1177,12 +1183,16 @@ impl Session {
             Command::SetScript { key, text } => {
                 let old = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
                 // A script from somebody else stays one, whatever the user changes in it.
-                let own = old.trim().is_empty() || self.allowed.has(&old);
+                let allowed = old.trim().is_empty() || self.allowed.has(&old);
+                let lasts = old.trim().is_empty() || self.allowed.lasts(&old);
                 let now = self.tick();
                 self.table.edit_script(now, self.written.last().copied(), key, &text)?;
                 self.scripts.failed.remove(&key);
-                if own {
+                if lasts {
                     self.trust(origin, key);
+                } else if allowed && origin == Origin::User {
+                    // Allowed only for this run, and so is what the user makes of it.
+                    self.allowed.add(&text, false);
                 }
                 Ok(Reply::Done)
             }
@@ -1287,6 +1297,38 @@ impl Session {
         }
     }
 
+    /// What the command would do now. Some of them also change code of the game, depending on what is there and on
+    /// what is on; [`Command::effect`] knows only the command.
+    pub fn effect(&self, command: &Command) -> Effect {
+        let scripts = |which: &dyn Fn(Key) -> bool| self.scripts.enabled.iter().any(|e| which(e.key));
+        let last_is_code = || self.history.last().is_some_and(|h| h.patch.is_some());
+        let injects = match command {
+            Command::RemoveEntry { key } => {
+                let inside = self.with_children(*key);
+                scripts(&|key| inside.contains(&key))
+            }
+            Command::UndoLast if self.table.last_edit() > self.written.last().copied() => {
+                let left = self.table.keys_after_undo();
+                scripts(&|key| !left.contains(&key))
+            }
+            Command::Undo | Command::UndoAnyway | Command::UndoLast => last_is_code(),
+            // Everything that was changed in the game before goes back.
+            Command::Attach { .. } => {
+                scripts(&|_| true)
+                    || self.history.iter().any(|h| h.patch.is_some())
+                    || self.speed.as_ref().is_some_and(Speed::is_on)
+            }
+            Command::WriteMemory { addr, bytes } => self.has_code(*addr, bytes.len(), true),
+            Command::WriteValue { addr, kind, .. } => self.has_code(*addr, kind.size(), false),
+            Command::SetEntryValue { key, .. } => {
+                let place = self.table.kind_of(*key).zip(self.entry_address(*key).ok());
+                place.is_some_and(|((kind, _), addr)| self.has_code(addr, kind.size(), false))
+            }
+            _ => false,
+        };
+        if injects { Effect::Inject } else { command.effect() }
+    }
+
     pub fn history(&self) -> &[HistoryEntry] {
         &self.history
     }
@@ -1366,17 +1408,24 @@ impl Session {
         self.written.push(now);
     }
 
-    /// Whether the bytes are code. A value may also lie in memory that is both code and data, which some
-    /// games use for everything.
-    fn is_code(&mut self, addr: u64, len: usize, all: bool) -> Result<bool, Error> {
-        let maps = self.target.as_mut().ok_or(Error::NotAttached)?.maps();
-        let end = addr.saturating_add(len as u64);
-        let code = |m: &Mapping| m.exec && (all || !m.write);
-        Ok(maps.iter().any(|m| m.start < end && addr < m.end && code(m)))
+    /// Whether the bytes are code. For the user, a value may also lie in memory that is both code and data,
+    /// which some games use for everything, and where scripts keep values for the table. Nobody else may write to
+    /// anything that can run.
+    fn is_code(&self, origin: Origin, addr: u64, len: usize) -> Result<bool, Error> {
+        self.target()?;
+        Ok(self.has_code(addr, len, origin != Origin::User))
+    }
+
+    /// `all` includes memory that is both code and data. The map is a new one, because an old one would not know
+    /// memory that a script or the game has just made.
+    fn has_code(&self, addr: u64, len: usize, all: bool) -> bool {
+        let Some(target) = &self.target else { return false };
+        // Without the map, the careful answer.
+        maps::read(target.memory.pid()).map_or(true, |maps| holds_code(&maps, addr, len, all))
     }
 
     fn write_value(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
-        if self.is_code(addr, bytes.len(), false)? {
+        if self.is_code(origin, addr, bytes.len())? {
             return self.write_code(origin, addr, bytes);
         }
         self.write(origin, addr, bytes)
@@ -1454,7 +1503,7 @@ impl Session {
         if origin == Origin::User
             && let Some(text) = self.table.table.script(key)
         {
-            self.allowed.add(&text, false);
+            self.allowed.own(&text);
         }
     }
 
@@ -1503,7 +1552,7 @@ impl Session {
             Ok(_) => {
                 self.scripts.failed.remove(&key);
                 if enable {
-                    self.allowed.add(&source, true);
+                    self.allowed.used(&source);
                 }
             }
             Err(e) => drop(self.scripts.failed.insert(key, e.to_string())),
@@ -1779,6 +1828,102 @@ mod tests {
         }
         let Ok(Reply::Script(info)) = session.execute(Origin::User, Command::Script { key }) else { panic!() };
         assert!(!info.allowed);
+    }
+
+    /// Memory of this process that can be written and run, as scripts and some games have it.
+    fn runnable_memory() -> u64 {
+        // SAFETY: a new mapping that nothing else uses.
+        let start = unsafe {
+            let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+            libc::mmap(std::ptr::null_mut(), 4096, all, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(start, libc::MAP_FAILED);
+        start as u64
+    }
+
+    #[test]
+    fn scripts_must_not_write_where_code_can_run() {
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let (code, value) = (runnable_memory(), Box::new(7u32));
+        let kind = ValueKind::Number(Kind::Bytes4);
+        let own = &raw const *value as u64;
+        let fields =
+            |addr: u64| Fields { description: "x".into(), address: format!("{addr:X}"), offsets: vec![], kind };
+        let mut add =
+            |addr| match session.execute(Origin::User, Command::AddEntry { parent: None, fields: fields(addr) }) {
+                Ok(Reply::Added(keys)) => keys[0],
+                other => panic!("{other:?}"),
+            };
+        let (in_code, in_data) = (add(code), add(own));
+        for command in [
+            Command::WriteMemory { addr: code, bytes: vec![1] },
+            Command::WriteValue { addr: code, kind, text: "1".into() },
+            Command::SetEntryValue { key: in_code, text: "1".into() },
+        ] {
+            let refused = session.execute(Origin::Lua, command.clone());
+            assert!(matches!(refused, Err(Error::UserOnly)), "{command:?}: {refused:?}");
+        }
+        let refused = session.execute(Origin::Lua, Command::Freeze { key: in_code, on: true });
+        assert!(matches!(refused, Err(Error::FrozenCode)));
+        // A value elsewhere is theirs, and the user may also change one that a script keeps for the table.
+        session.execute(Origin::Lua, Command::SetEntryValue { key: in_data, text: "8".into() }).unwrap();
+        session.execute(Origin::User, Command::SetEntryValue { key: in_code, text: "9".into() }).unwrap();
+        // SAFETY: both are valid and nobody writes there any more.
+        unsafe { assert_eq!(((own as *const u32).read_volatile(), (code as *const u32).read_volatile()), (8, 9)) };
+    }
+
+    #[test]
+    fn a_frozen_pointer_that_leads_to_code_writes_nothing() {
+        let config = Config { allowed_scripts: None, freeze_interval: Duration::from_millis(5), ..Config::default() };
+        let mut session = Session::new(config);
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let (code, value) = (runnable_memory(), Box::new(std::sync::atomic::AtomicU32::new(7)));
+        let value_at = &raw const *value as u64;
+        let pointer = Box::new(std::sync::atomic::AtomicU64::new(value_at));
+        let address = format!("{:X}", &raw const *pointer as u64);
+        let kind = ValueKind::Number(Kind::Bytes4);
+        let fields = Fields { description: "x".into(), address, offsets: vec!["0".into()], kind };
+        let added = session.execute(Origin::User, Command::AddEntry { parent: None, fields });
+        let Ok(Reply::Added(keys)) = added else { panic!("{added:?}") };
+        session.execute(Origin::Lua, Command::Freeze { key: keys[0], on: true }).unwrap();
+        let order = std::sync::atomic::Ordering::SeqCst;
+        let frozen = |held: &dyn Fn() -> bool| {
+            (0..400).any(|_| {
+                held() || {
+                    std::thread::sleep(Duration::from_millis(5));
+                    false
+                }
+            })
+        };
+        value.store(1, order);
+        assert!(frozen(&|| value.load(order) == 7), "it is not frozen");
+        pointer.store(code, order);
+        std::thread::sleep(Duration::from_millis(100));
+        // SAFETY: valid memory of this test.
+        assert_eq!(unsafe { (code as *const u32).read_volatile() }, 0, "code was overwritten");
+        pointer.store(value_at, order);
+        value.store(1, order);
+        assert!(frozen(&|| value.load(order) == 7), "it has stopped for good");
+    }
+
+    #[test]
+    fn a_script_allowed_once_asks_again() {
+        let file = stopar_testprogs::run::dir().join("once/scripts");
+        let config = || Config { allowed_scripts: Some(file.clone()), ..Config::default() };
+        let mut session = Session::new(config());
+        let add = |text: &str| Command::AddScript { parent: None, description: "x".into(), text: text.into() };
+        let Ok(Reply::Added(keys)) = session.execute(Origin::Lua, add("[ENABLE]\n")) else { panic!("not added") };
+        let key = keys[0];
+        let allow = Command::AllowScript { key, text: "[ENABLE]\n".into(), remember: false };
+        session.execute(Origin::User, allow).unwrap();
+        // What the user changes in it is also allowed only for now.
+        session.execute(Origin::User, Command::SetScript { key, text: "[ENABLE]\nnop\n".into() }).unwrap();
+        for text in ["[ENABLE]\n", "[ENABLE]\nnop\n"] {
+            assert!(session.allowed.has(text) && !session.allowed.lasts(text));
+        }
+        session.execute(Origin::User, add("[ENABLE]\nret\n")).unwrap();
+        assert!(session.allowed.lasts("[ENABLE]\nret\n"));
     }
 
     #[test]
