@@ -13,6 +13,10 @@ def icon(name, cls=""):
     return (f'<svg class="i {cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
             f'stroke-linecap="round" stroke-linejoin="round">{inner}</svg>')
 
+def mark():
+    svg = (HERE / "logo/mark-dark.svg").read_text().strip()
+    return svg.replace("<svg ", '<svg class="mark" ', 1).replace("<title>Stopar</title>", "")
+
 def kbd(k): return f"<kbd>{k}</kbd>"
 def cb(on=False, bad=False):
     return f'<span class="cb{" on" if on else ""}{" bad" if bad else ""}">{icon("check") if on else ""}</span>'
@@ -34,7 +38,7 @@ def title(active="Scan", proc=True):
     else:
         chip = f'<div class="proc t2">No process{icon("chevron-down", "t3")}</div>'
         speed = ""
-    return (f'<header class="title"><span class="brand">Stopar</span>{chip}<nav class="tabs">{tabs}</nav>'
+    return (f'<header class="title"><span class="brand">{mark()}Stopar</span>{chip}<nav class="tabs">{tabs}</nav>'
             f'<span class="sp"></span>{speed}<div class="cmd">{icon("search")}<span class="sp">Go to address or command</span>{kbd("Ctrl K")}</div>'
             f'<div class="win"><span>{icon("minus")}</span><span>{icon("square")}</span><span>{icon("x")}</span></div></header>')
 

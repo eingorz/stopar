@@ -25,7 +25,8 @@ svg.i { width: 14px; height: 14px; flex: none; stroke-width: 1.75; }
 
 /* title bar */
 .title { height: 40px; flex: none; display: flex; align-items: center; padding: 0 8px 0 12px; gap: 12px; }
-.brand { font-weight: 600; }
+.brand { font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.mark { width: 16px; height: 16px; flex: none; }
 .proc { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--panel); white-space: nowrap; }
 .dot { width: 6px; height: 6px; border-radius: 3px; background: var(--ok); flex: none; }
 .tabs { display: flex; gap: 2px; }

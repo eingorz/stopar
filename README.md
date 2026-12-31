@@ -1,0 +1,100 @@
+<h1><img src="docs/banner.png" alt="Stopar: open-source memory scanner and debugger for single-player Linux and Proton games" width="100%"></h1>
+
+> [!IMPORTANT]
+> **Nothing here works yet.** Stopar is at the start of development and there is
+> nothing to install. The images on this page are UI designs with sample data,
+> not screenshots of a running program.
+
+Stopar will be a native memory scanner and debugger for single-player games on
+Linux: find a value such as health, change or freeze it, and find the code that
+writes it. It is written in Rust.
+
+- **Open source.** All of it, under the MIT licence.
+- **Made to open `.CT` tables.** The goal is to load Cheat Engine tables, run what
+  is supported, name what is not, and save the file without losing data.
+- **Proton from the start.** Finding the real game process, Windows modules and
+  32-bit games under Wine is part of the core design.
+
+## Planned interface
+
+![Design of the main window: a value scan, its results, the address table and details of one address](design/png/01-main-1440x900.png)
+
+*Design, sample data. Scan on the left, results in the middle, the address table
+below. Entries that Stopar cannot run say why.*
+
+![Design of the memory view: disassembly, instructions that write an address, registers, a script and a hex view](design/png/02-memory-1440x900.png)
+
+*Design, sample data. The code that writes a value, next to the script that
+changes it.*
+
+![Design of the pointer scan: steps on the left, pointer paths sorted by stability on the right](design/png/03-pointer-scan-1440x900.png)
+
+*Design, sample data. Pointer paths, sorted by how many game restarts they
+survived.*
+
+More screens are in [design/png](design/png).
+
+## Status and roadmap
+
+So far there is a specification, the UI design and a
+[rendering test](spikes/gpui) that checked whether GPUI can draw a large table.
+Version 1 is planned in this order:
+
+1. Test programs, access to game memory, and checks of watchpoints and code
+   injection under Wine
+2. Value scan, filter for values that change on their own, snapshot comparison
+3. Main window, address table, freezing values, `.CT` files
+4. Pointer scan
+5. Disassembler, hex view, "find what writes" and "find what accesses"
+6. Auto Assembler scripts, code injection, speedhack
+7. Lua scripts from tables, in a sandbox
+8. Basic windows created by those scripts
+9. A full run on a real Proton game
+
+An MCP server for AI agents is planned after version 1. It would run locally,
+read only by default, and ask before every write.
+
+The full plan is in [SPEC.md](SPEC.md), for now in Czech only.
+
+## Planned architecture
+
+```mermaid
+flowchart TD
+    ui["Window (GPUI)"] --> app
+    lua["Lua scripts, separate process"] --> app
+    app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
+    app --> table[".CT tables"]
+    app --> asm["Disassembler, Auto Assembler"]
+    app --> inject["Code injection, speedhack"]
+    app --> target["Processes and memory"]
+    inject --> target
+    target -. "only when access is denied" .-> helper["Privileged helper"]
+```
+
+The window and the scripts are to use the same commands. Each write is to be
+recorded with the original bytes, so that it can be undone.
+
+## Safety and limits
+
+These are design rules for version 1:
+
+- **Single-player only.** No anti-cheat bypass, ever, and no Windows kernel
+  driver. Stopar will refuse to open a process with a known anti-cheat.
+- **The window never runs as root.** If the system denies access to a game, a
+  small helper asks for a password. System-wide protection stays as it is.
+- **Table scripts are untrusted.** Lua will run only after consent, without access
+  to files or the network. Code that a script injects into the game is outside
+  that sandbox and can do anything your account can, so only open tables from
+  people you trust.
+- **Some games are out of reach.** The speedhack will not affect games that read
+  the CPU's time counter directly or take their time from a server.
+
+## Licence
+
+Stopar is MIT licensed, see [LICENSE](LICENSE). The bundled fonts are under the
+SIL Open Font License 1.1: [Inter](assets/fonts/Inter-LICENSE.txt) and
+[JetBrains Mono](assets/fonts/JetBrainsMono-OFL.txt). Icons in the designs are
+from [Lucide](design/LICENSE-LUCIDE.txt).
+
+Stopar is an independent project. It is not affiliated with or endorsed by Cheat
+Engine, Valve or the makers of any game named here.

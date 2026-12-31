@@ -1,0 +1,25 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Stopar: banner</title>
+<!-- Jeden zdroj pro docs/banner.png (1920×800) i docs/social-preview.png (1280×640).
+     Šířka je vždy 96rem. UI je živý výřez schváleného mockupu. -->
+<link rel="stylesheet" href="../style.css">
+<style>
+html { font-size: calc(100vw / 96); }
+body { position: relative; overflow: hidden; }
+.text { position: absolute; left: 4rem; top: 4.8rem; }
+.name { display: flex; align-items: center; gap: 1.8rem; font: 600 6.8rem/6.4rem Inter; }
+.name img { margin-left: -.4rem; width: 6.4rem; height: 6.4rem; }
+p { margin-top: 2.8rem; font: 400 2.9rem/3.8rem Inter; white-space: nowrap; }
+.note { position: absolute; left: 4rem; bottom: 3.4rem; font: 400 1.9rem/2.7rem Inter; color: var(--text-2); }
+.ui { position: absolute; left: 46.4rem; top: 4.8rem; right: 0; bottom: 0; overflow: hidden; border: 1px solid var(--line-strong); border-width: .1rem 0 0 .1rem; border-radius: .8rem 0 0 0; }
+iframe { border: 0; width: 1440px; height: 900px; transform-origin: 0 0; transform: scale(var(--k)); }
+.edge { position: absolute; inset: 0; border: .1rem solid var(--line-strong); border-radius: 1rem; }
+:root { --k: 2.36; }
+@media (max-width: 1300px) { :root { --k: 1.54; } .edge { display: none; } }
+</style>
+<body>
+<div class="text"><div class="name"><img src="../logo/mark-dark.svg" alt="">Stopar</div>
+<p>Open-source memory<br>scanner and debugger<br>for single-player Linux<br>and Proton games</p></div>
+<div class="note">In early development.<br>UI design with sample data.</div>
+<div class="ui"><iframe src="../screens/01-main.html"></iframe></div>
+<div class="edge"></div>
+</body></html>

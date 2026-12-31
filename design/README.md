@@ -1,6 +1,6 @@
 # Návrh UI
 
-`screens/*.html` jsou statické mockupy, `png/` jejich snímky v 1440×900 a 1100×700. `./shots.sh` vše přegeneruje (Python, Firefox; ikony Lucide bere z cargo cache po sestavení spiku). Data jsou smyšlená. UI je anglicky.
+`screens/*.html` jsou statické mockupy, `png/` jejich snímky v 1440×900 a 1100×700. `./shots.sh` vše přegeneruje včetně banneru (Python, Firefox, ImageMagick; ikony Lucide bere z cargo cache po sestavení spiku). Data jsou smyšlená. UI je anglicky.
 
 | Obrazovka | Co ukazuje |
 |---|---|
@@ -16,4 +16,6 @@ Vše je v jednom okně s panely, které si pamatuje rozložení. Barvy mají pev
 
 Prvky odpovídají GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. Vlastní kreslení potřebuje disassembler se šipkami skoků a hex view. Písma Inter a JetBrains Mono (OFL) jsou v `assets/fonts`.
 
-`logo/` obsahuje čtyři varianty loga (A až D), přehled je v `logo/overview.png`. Přegeneruje je `logo/build.py` (potřebuje fontTools).
+`logo/` obsahuje znak Stoparu a logotyp ve světlé, tmavé a jednobarevné variantě. `logo/build.py` je přegeneruje i s ikonou aplikace `assets/icon.svg` (potřebuje fontTools).
+
+`banner/banner.html` je zdroj pro `docs/banner.png` a `docs/social-preview.png`. Ukázka UI v něm je živý výřez mockupu 01-main, takže se mění s ním.
