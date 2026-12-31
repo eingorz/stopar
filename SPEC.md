@@ -4,7 +4,9 @@ Nativní linuxový memory scanner a debugger pro singleplayer hry, nativní i p�
 
 **Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack, malá podmnožina Lua pro skripty v tabulkách včetně základních oken. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
 **Později:** MCP server pro AI agenty (hned po v1), Mono funkce, pokročilá Lua okna a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
-**Nikdy:** DBVM, windowsový kernel driver, obcházení anti-cheatu. Proces se známým anti-cheatem Stopar neotevře.
+**Nikdy:** DBVM, windowsový kernel driver, obcházení, vypínání anti-cheatu ani skrývání se před ním.
+
+**Anti-cheat:** rozhoduje uživatel. U procesu se známým anti-cheatem Stopar před připojením jednou varuje, že hrozí ban účtu nebo pád hry a že je určený pro singleplayer. Uživatel může pokračovat a volbu si pro danou hru zapamatovat. Když přístup odmítne systém nebo anti-cheat, Stopar ukáže srozumitelnou chybu a skončí.
 
 **Priority z průzkumu stížností:** nástroj se musí spustit, najít hodnotu pod Protonem a nikdy nezmrazit hru. Nativní Cheat Engine pro Linux už existuje (uzavřený trial), Stopar se proto liší otevřeným kódem, podporou `.CT` a Protonem v základu.
 
@@ -49,22 +51,27 @@ S `ptrace_scope=1` smí proces otevřít cizí paměť k zápisu jen svým potom
 
 | Možnost | Hodnocení |
 |---|---|
-| Přímý přístup | Podle zdrojáků kernelu projde u procesu v user namespace, který založil stejný uživatel. To má být případ Protonu ve Steam Runtime. **Neověřeno.** |
+| Přímý přístup | Projde u procesu v user namespace, který založil stejný uživatel. **Ověřeno u Protonu ve Steam Runtime**, 64 i 32bit, i pro ptrace. Běžný cizí proces a obyčejné Wine kernel odmítne. |
 | **Polkit helper** | **Doporučeno.** Heslo jednou za relaci, práva drží jen malý proces, systém se nemění. |
 | `cap_sys_ptrace` na binárce | Bez hesla, ale kdokoli pod stejným uživatelem může program zneužít ke čtení cizích procesů. |
-| Spuštění hry přes `stopar run` | Bez roota, hra je potomek. Dobrá alternativa přes Steam launch options, nejde připojit k běžící hře. |
+| Spuštění hry přes `stopar run` | Bez roota, hra je potomek helperu. **Ověřeno** nativně i ve Wine. Nejde připojit k běžící hře a po konci helperu přístup zaniká. Když se hra spustí ve vlastním user namespace, zaniknout nemusí; přístup zvenku je ověřený, některé distribuce ale tyto namespace omezují. |
 | `ptrace_scope=0` | Oslabí celý systém. Stopar to nikdy neudělá ani nenabídne. |
 
-Postup: nejdřív zkusit přímý přístup, při `EPERM` nabídnout helper. Helper ověří, že cíl patří volajícímu uživateli, otevře `/proc/pid/mem` a předá file descriptor přes unix socket. Ptrace operace dělá sám. UI nikdy neběží jako root.
+Postup: nejdřív zkusit přímý přístup, při odmítnutí nabídnout helper. Helper ověří, že cíl patří volajícímu uživateli a není chráněný (setuid, capabilities, zákaz dumpu), otevře `/proc/pid/mem` a předá file descriptor přes unix socket. Ptrace operace dělá vždy on; kde stačí přímý přístup, běží bez roota. Protokol má čtyři požadavky: otevřít, alokovat, přepsat nejvýš 32 bajtů, vrátit. UI nikdy neběží jako root.
+
+Cesta s heslem přes `pkexec` je napsaná, ale **neověřená**: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1` (dva dotazy na heslo).
 
 ## Breakpointy a injection
 
-- **Find what writes/accesses:** hardware watchpoint přes `perf_event_open`, který hru nezastavuje. Kernel u něj vyžaduje jen právo ke čtení, Yama ho tedy neomezuje. Ukazuje adresu za instrukcí, předchozí se dohledá disassemblerem. Nejvýš 4 najednou, po 8 bajtech. Záloha jsou debug registry přes ptrace.
+- **Find what writes/accesses:** hardware watchpoint přes `perf_event_open`, který hru nezastavuje. Kernel u něj vyžaduje jen právo ke čtení, Yama ho tedy neomezuje: **ověřeno**, funguje i na proces, jehož paměť otevřít nesmíme. Ukazuje adresu za instrukcí, předchozí se dohledá disassemblerem. Nejvýš 4 najednou, po 8 bajtech. Zápisy, které za program provede kernel, nevidí. Měřeno s `perf_event_paranoid=2`; přísnější hodnota bude nejspíš potřebovat helper. Záloha přes debug registry a ptrace zatím není napsaná.
 - **Wine:** `wineserver` používá ptrace také a proces může mít jen jeden tracer. Proto se připojujeme krátce a hned odpojujeme.
-- **Bezpečné odpojení:** tracer je helper, ne UI. Před každým zásahem si zapíše původní bajty a stav registrů. Při chybě, timeoutu nebo pádu UI vrátí bajty, vymaže debug registry, odpojí se a hru pustí dál. `perf` watchpointy zruší kernel sám. Pro pád samotného helperu drží záznam i hlídací proces. `PTRACE_O_EXITKILL` nepoužíváme. Test: `kill -9` UI i helperu během breakpointu, program musí běžet dál.
-- **32bit:** nové Wine (WoW64) spouští 32bit hru v 64bit procesu. Bitovost bereme z PE hlavičky a selektoru `CS`, ne z ELF.
-- **Injection:** zastavit vlákna, spustit `mmap` v cíli, zapsat kód, přepsat instrukce a vlákna pustit. Kód alokujeme do ±2 GB od hooku, u 32bit pod 4 GB. Na nových verzích Wine nemusí být u modulu volno. Pak zkusíme nevyužité místo v modulu, potom absolutní skok (14 bajtů, přesune víc instrukcí). Když nevyjde nic, skript se nezapne a řekne proč. Pokud vlákno stojí uvnitř přepisovaných bajtů, posuneme ho.
-- **Riziko:** Wine může zachytávat syscally přes syscall user dispatch. Na dobu injection ho vypneme přes `PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG`.
+- **Bezpečné odpojení:** tracer je helper, ne UI. Před každým zásahem si zapíše původní bajty a stav registrů. Při chybě, timeoutu nebo pádu UI vrátí bajty, vymaže debug registry, odpojí se a hru pustí dál. `perf` watchpointy zruší kernel sám. Pro pád samotného helperu drží záznam i hlídací proces. `PTRACE_O_EXITKILL` nepoužíváme. **Ověřeno** `kill -9` UI, helperu v šesti místech zásahu i procesu s watchpointem: program běží dál a kód je beze změny.
+- **Osiřelé vlákno:** po smrti traceru kernel vlákna hned pustí, takže registry nejde vrátit včas. Syscall v cíli proto běží z kódu `syscall; jmp $`: vlákno v něm počká, než ho hlídací proces vrátí. Kód leží v nevyužitém konci stránky.
+- **Pád helperu i hlídacího procesu najednou:** hotový hook zůstane zapsaný a program běží dál (ověřeno). Kdyby oba spadly uprostřed syscallu, jedno vlákno zůstane stát; to neověřujeme ani neřešíme.
+- **32bit:** nové Wine (WoW64) spouští 32bit hru v 64bit procesu. Bitovost bereme z PE hlavičky a selektoru `CS`, ne z ELF. **Ověřeno** ve Wine i v Protonu.
+- **Injection:** zastavit vlákna, spustit `mmap` v cíli, zapsat kód, přepsat instrukce a vlákna pustit. Kód alokujeme do ±2 GB od hooku, u 32bit pod 4 GB. U 64bit programu bylo volno hned před modulem, ve Wine i v Protonu. Když není, zbývá absolutní skok (14 bajtů, přesune víc instrukcí; ověřeno). Když nevyjde nic, skript se nezapne a řekne proč. Pokud vlákno stojí uvnitř přepisovaných bajtů, posuneme ho.
+- **32bit pod Wine 11.23: `mmap` pod 4 GB nejde.** Wine si celé 4 GB rezervuje a cizí mapování uvnitř by časem přepsalo. Používáme proto zbytek 64kB bloku za trvale načteným modulem, kde Wine nealokuje. Je to jen pár stránek na celý program. Pro větší skripty musí krok 6 alokovat přes samotné Wine (`NtAllocateVirtualMemory` ve vlákně cíle). Zkoušený Proton volné místo má.
+- **Syscall user dispatch** mají Wine i Proton zapnutý. Na dobu injection ho vypínáme přes `PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG` a pak vracíme. Je to pojistka: v testu prošla injection ve Wine i bez toho.
 
 ## Speedhack
 
@@ -133,16 +140,34 @@ V1 pro něj připraví jen společné příkazy. Neobsahuje MCP server ani jeho 
 
 ## Testovací programy
 
-Malý program se známými hodnotami: HP jako int a float, pointer chain, kolísající hodnota, funkce s damage a měření času. Varianty: Linux 64bit, Windows 64bit a 32bit. Obě PE varianty tu sestaví `winegcc` bez instalace dalších balíčků (sestavení ověřeno, běh ne). Wine testy mají vlastní dočasný `WINEPREFIX`. Tabulky `.CT` potřebujeme také uložené přímo z Cheat Enginu.
+Malý program se známými hodnotami: HP jako int a float, pointer chain, kolísající hodnota, funkce s damage a měření času. Varianty: Linux 64bit a 32bit, Windows 64bit a 32bit. Obě PE varianty sestaví `winegcc` bez dalších balíčků, se sekcemi zarovnanými na 512 B jako u her a bez konzole. Wine testy mají vlastní dočasný `WINEPREFIX`. Proton testy pouštějí kopii nainstalovaného Protonu ve Steam Runtime s dočasným prefixem, bez klienta Steam. Co na daném počítači nejde spustit, je ve výpisu `ignored` s důvodem. Tabulky `.CT` potřebujeme také uložené přímo z Cheat Enginu.
+
+## Výsledky kroku 1
+
+Změřeno na kernelu 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 a Proton Experimental 11.0-100 se Steam Linux Runtime 4. Každá buňka platí pro 64 i 32bit; spustí je `cargo test`.
+
+| Ověření | Nativně | Wine | Proton |
+|---|---|---|---|
+| Přístup k vlastnímu potomkovi | ano | ano | ano |
+| Přístup z cizího procesu téhož uživatele | **ne** | **ne** | **ano** |
+| Totéž, když program běží ve vlastním user namespace | ano | ano | je tak vždy |
+| Čtení, zápis, moduly ELF a PE, bitovost | ano | ano | ano |
+| Nalezení hry za launcherem | – | ano | ano |
+| `perf` watchpoint, i z procesu bez přístupu k paměti | ano | ano | ano |
+| Alokace, hook, vrácení bajtů, program běží dál | ano | ano, u 32bit jen pár stránek | ano |
+| `kill -9` helperu, UI a watchpointu | běží dál | běží dál | běží dál |
+| Helper s heslem přes `pkexec` | neověřeno | neověřeno | není potřeba |
+
+**Neověřeno:** skutečná hra, Proton spuštěný klientem Steam, jiné verze Protonu a runtime, Steam ve Flatpaku, CPU Intel, jiné distribuce a souběh s aplikací, kterou právě ladí `wineserver`.
 
 ## Pořadí kroků
 
-1. Testovací programy, základ `stopar-app`, `stopar-target`, přímý přístup a helper. **Nejdřív ověřit práva, `perf` watchpoint a injection pod Wine, 64 i 32bit.**
+1. **Hotovo:** testovací programy, základ `stopar-app`, `stopar-target`, přímý přístup a helper. Zbývá ověřit cestu s heslem.
 2. Sken, filtr kolísání, skupiny snapshotů.
 3. UI: výběr procesu, sken, výsledky, tabulka, freeze; `.CT`.
 4. Pointer scan, hledání base address, porovnání po restartu.
 5. Disassembler, hex view, find what writes/accesses.
-6. Auto Assembler, injection, speedhack.
+6. Auto Assembler, injection, speedhack. Nejdřív alokace přes Wine pro 32bit programy.
 7. Lua: proces se sandboxem, souhlas, funkce ze seznamu; testy úniku a zastavení nekonečné smyčky.
 8. Základní Lua okna: čtení `<Forms>`, prvky a události, testy zavření a napodobení dialogu.
 9. Průchod na Forgive Me Father 2, screenshoty, README.
@@ -151,8 +176,9 @@ Malý program se známými hodnotami: HP jako int a float, pointer chain, kolís
 
 | Riziko | Co s ním |
 |---|---|
-| Práva u Protonu nefungují podle očekávání | ověřit v kroku 1, jinak helper pro všechny |
-| Injection rozbije Wine proces | testy na 64 i 32bit, vrácení původních bajtů |
+| Práva u Protonu nefungují podle očekávání | ověřeno, přímý přístup projde; u obyčejného Wine je potřeba helper nebo `stopar run` |
+| Injection rozbije Wine proces | ověřeno na testovacích programech 64 i 32bit; na skutečné hře v kroku 9 |
+| 32bit program pod Wine nemá místo pro větší kód | alokace přes Wine v kroku 6, jinak jasná chyba |
 | Dialekt Auto Assembleru je široký | v1 podporuje vypsanou podmnožinu, jinak jasná chyba |
 | Lua nepokryje všechny tabulky | jasná chyba, měření na větším a pestřejším vzorku před krokem 7 |
 | Okna vypadají jinak než v Cheat Enginu | rozměry a rozložení dodržet, styl ne; porovnat na oknech ze vzorku |

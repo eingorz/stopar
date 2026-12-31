@@ -1,9 +1,10 @@
 <h1><img src="docs/banner.png" alt="Stopar: open-source memory scanner and debugger for single-player Linux and Proton games" width="100%"></h1>
 
 > [!IMPORTANT]
-> **Nothing here works yet.** Stopar is at the start of development and there is
-> nothing to install. The images on this page are UI designs with sample data,
-> not screenshots of a running program.
+> **There is no usable program yet.** Stopar is at the start of development: the
+> process access layer exists and is tested, but there is no scanner, no window
+> and nothing to install. The images on this page are UI designs with sample
+> data, not screenshots of a running program.
 
 Stopar will be a native memory scanner and debugger for single-player games on
 Linux: find a value such as health, change or freeze it, and find the code that
@@ -36,12 +37,30 @@ More screens are in [design/png](design/png).
 
 ## Status and roadmap
 
-So far there is a specification, the UI design and a
-[rendering test](spikes/gpui) that checked whether GPUI can draw a large table.
+Step 1 is done, except for the password-protected helper, which is written but
+not yet tested. The specification, the UI design and a
+[rendering test](spikes/gpui) for GPUI came before it.
+
+`cargo test` checks step 1 on small programs built for the purpose, 64-bit and
+32-bit, running natively, under Wine and under Proton:
+
+- reading and writing memory, and listing ELF and Windows modules
+- finding the game process behind a launcher (Wine and Proton)
+- a hardware watchpoint that reports the writing instruction without stopping
+  the program
+- a simple code hook, and restoring the original bytes
+- the program keeps running after Stopar's processes are killed mid-operation
+
+With the default `ptrace_scope=1`, a Proton program could be opened directly. A
+plain Wine or native program could not, unless Stopar started it. 32-bit programs
+under Wine 11 have room for only a few pages of injected code so far. No real game
+has been tested yet. Tests that cannot run on a machine are listed as ignored,
+with the reason.
+
 Version 1 is planned in this order:
 
-1. Test programs, access to game memory, and checks of watchpoints and code
-   injection under Wine
+1. ~~Test programs, access to game memory, and checks of watchpoints and code
+   injection under Wine~~
 2. Value scan, filter for values that change on their own, snapshot comparison
 3. Main window, address table, freezing values, `.CT` files
 4. Pointer scan
@@ -78,8 +97,11 @@ recorded with the original bytes, so that it can be undone.
 
 These are design rules for version 1:
 
-- **Single-player only.** No anti-cheat bypass, ever, and no Windows kernel
-  driver. Stopar will refuse to open a process with a known anti-cheat.
+- **Made for single-player.** Stopar will not bypass, disable or hide from
+  anti-cheat, and there is no Windows kernel driver. If a process has a known
+  anti-cheat, Stopar will warn once that the account may be banned or the game may
+  crash, and leave the choice to you. If access is refused, it will say so and
+  stop.
 - **The window never runs as root.** If the system denies access to a game, a
   small helper asks for a password. System-wide protection stays as it is.
 - **Table scripts are untrusted.** Lua will run only after consent, without access
