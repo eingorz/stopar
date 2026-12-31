@@ -652,7 +652,7 @@ fn translate(
             *reach = (*reach).max(wanted.unwrap_or(Reach::Short));
             let (bytes, needed) = encode::branch(*mnemonic, to, at, bits, *reach, *prefix)?;
             if *wanted == Some(Reach::Short) && needed != Reach::Short {
-                return Err(format!("{to:X} is too far for a short jump"));
+                return Err(format!("{:X} is too far for a short jump", to.to));
             }
             *reach = needed;
             Ok(bytes)
@@ -688,7 +688,7 @@ fn operand(argument: &Argument, before: Option<u64>, after: Option<u64>, scope: 
 
 /// The same instruction at another address: it jumps to the same place and works with the same memory.
 fn relocate(original: &Instruction, at: u64, bits: Bits, reach: &mut Reach) -> Result<Vec<u8>, String> {
-    if let Some(to) = crate::near_target(original) {
+    if let Some(to) = encode::target(original) {
         let (bytes, needed) = encode::branch(original.mnemonic(), to, at, bits, *reach, None)?;
         *reach = needed;
         return Ok(bytes);

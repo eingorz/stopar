@@ -134,24 +134,52 @@ pub fn register(name: &str) -> Option<Register> {
 fn is_branch(mnemonic: Mnemonic) -> bool {
     let near = |code: &Code| {
         let kinds = code.op_code().op_kinds();
-        use OpCodeOperandKind::{br32_1, br32_4, br64_1, br64_4};
-        matches!(kinds.first(), Some(br32_1 | br32_4 | br64_1 | br64_4))
+        use OpCodeOperandKind::{br32_1, br32_4, br64_1, br64_4, xbegin_4};
+        matches!(kinds.first(), Some(br32_1 | br32_4 | br64_1 | br64_4 | xbegin_4))
     };
     CODES.get(&mnemonic).is_some_and(|codes| codes.iter().any(near))
 }
 
-/// Whether the operand is a place to jump to.
-pub fn jumps_to(mnemonic: Mnemonic, operands: &[Operand]) -> Option<u64> {
+/// Where a jump leads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Target {
+    pub to: u64,
+    /// Size in bits of the register in which `loop` counts, if it is not the usual one.
+    pub counter: Option<u32>,
+}
+
+fn is_loop(mnemonic: Mnemonic) -> bool {
+    matches!(mnemonic, Mnemonic::Loop | Mnemonic::Loope | Mnemonic::Loopne)
+}
+
+/// The place to jump to, if the operands are one.
+pub fn jumps_to(mnemonic: Mnemonic, operands: &[Operand]) -> Option<Target> {
     match operands {
-        [Operand::Value { value, .. }] if is_branch(mnemonic) => Some(*value),
+        [Operand::Value { value, .. }] if is_branch(mnemonic) => Some(Target { to: *value, counter: None }),
+        [Operand::Value { value, .. }, Operand::Register(r)] if is_loop(mnemonic) => {
+            let counter = match r {
+                Register::CX => 16,
+                Register::ECX => 32,
+                Register::RCX => 64,
+                _ => return None,
+            };
+            Some(Target { to: *value, counter: Some(counter) })
+        }
         _ => None,
     }
 }
 
-/// Bytes of a jump or call to `to` with at least the given reach, and the reach that was needed.
+/// The place to which a decoded instruction jumps.
+pub fn target(instruction: &Instruction) -> Option<Target> {
+    let to = crate::near_target(instruction)?;
+    let counter = is_loop(instruction.mnemonic()).then(|| instruction.op_code().address_size());
+    Some(Target { to, counter })
+}
+
+/// Bytes of a jump or call with at least the given reach, and the reach that was needed.
 pub fn branch(
     mnemonic: Mnemonic,
-    to: u64,
+    Target { to, counter }: Target,
     at: u64,
     bits: Bits,
     reach: Reach,
@@ -161,19 +189,28 @@ pub fn branch(
     if !long && to > u64::from(u32::MAX) {
         return Err(format!("{to:X} is not an address in a 32-bit program"));
     }
-    let find = |kinds: [OpCodeOperandKind; 2]| {
+    let counter = counter.unwrap_or(bits.number());
+    let find = |kinds: &[OpCodeOperandKind]| {
         let codes = CODES.get(&mnemonic).into_iter().flatten().copied();
         codes.filter(|c| c.op_code().is_available_in_mode(bits.number())).find(|c| {
-            // `loop` also has forms that count in another register.
-            let other = format!("{c:?}").ends_with(if long { "_64_ECX" } else { "_32_CX" });
-            !other && c.op_code().op_kinds().first().is_some_and(|k| kinds.contains(k))
+            let counts = !is_loop(mnemonic) || c.op_code().address_size() == counter;
+            counts && c.op_code().op_kinds().first().is_some_and(|k| kinds.contains(k))
         })
     };
-    use OpCodeOperandKind::{br32_1, br32_4, br64_1, br64_4};
-    let short = find(if long { [br64_1, br64_1] } else { [br32_1, br32_1] });
-    let near = find(if long { [br64_4, br64_4] } else { [br32_4, br32_4] });
+    use OpCodeOperandKind::{br32_1, br32_4, br64_1, br64_4, xbegin_4};
+    let short = find(if long { &[br64_1] } else { &[br32_1] });
+    let near = find(if long { &[br64_4, xbegin_4] } else { &[br32_4, xbegin_4] });
+    if short.is_none() && near.is_none() {
+        available(mnemonic, bits)?;
+        return Err(wrong_operands(mnemonic));
+    }
     let make = |code: Code| {
-        let mut instruction = Instruction::with_branch(code, to).ok()?;
+        let instruction = if mnemonic == Mnemonic::Xbegin {
+            Instruction::with_xbegin(bits.number(), to)
+        } else {
+            Instruction::with_branch(code, to)
+        };
+        let mut instruction = instruction.ok()?;
         set_prefix(&mut instruction, prefix);
         encode(&instruction, at, bits)
     };
@@ -235,12 +272,8 @@ pub fn instruction(
     bits: Bits,
     prefix: Option<Prefix>,
 ) -> Result<Vec<u8>, String> {
-    let codes = CODES.get(&mnemonic).ok_or("unknown instruction")?;
-    let codes: Vec<Code> = codes.iter().copied().filter(|c| c.op_code().is_available_in_mode(bits.number())).collect();
-    let name = format!("{mnemonic:?}").to_ascii_lowercase();
-    if codes.is_empty() {
-        return Err(format!("there is no {name} in {}-bit code", bits.number()));
-    }
+    let codes = available(mnemonic, bits)?;
+    let name = name_of(mnemonic);
     let mut orders = vec![operands.to_vec()];
     orders.extend(other_operands(mnemonic, &name, operands));
     for direct in [false, true] {
@@ -259,8 +292,26 @@ pub fn instruction(
     Err(if fits {
         format!("the instruction {name} cannot reach that address from here")
     } else {
-        format!("the instruction {name} cannot have these operands")
+        wrong_operands(mnemonic)
     })
+}
+
+fn name_of(mnemonic: Mnemonic) -> String {
+    format!("{mnemonic:?}").to_ascii_lowercase()
+}
+
+/// Forms of the instruction that exist in such code, at least one.
+fn available(mnemonic: Mnemonic, bits: Bits) -> Result<Vec<Code>, String> {
+    let codes = CODES.get(&mnemonic).ok_or("unknown instruction")?;
+    let codes: Vec<Code> = codes.iter().copied().filter(|c| c.op_code().is_available_in_mode(bits.number())).collect();
+    if codes.is_empty() {
+        return Err(format!("there is no {} in {}-bit code", name_of(mnemonic), bits.number()));
+    }
+    Ok(codes)
+}
+
+fn wrong_operands(mnemonic: Mnemonic) -> String {
+    format!("the instruction {} cannot have these operands", name_of(mnemonic))
 }
 
 /// The same operands as `iced-x86` lists them.

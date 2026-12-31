@@ -1,7 +1,7 @@
 //! Auto Assembler scripts: what they are translated to, and what is refused.
 
 use std::collections::HashMap;
-use stopar_asm::{Area, Bits, Game, Known, Linked, Pattern, Problem, Script, disassemble};
+use stopar_asm::{Area, Bits, Game, Known, Linked, Pattern, Problem, Script, assemble, disassemble};
 
 /// A game with a bit of memory.
 struct Fake {
@@ -221,6 +221,72 @@ fn known_instructions() {
         ("mov rax,[7FF000001000]", "48 A1 00 10 00 00 F0 7F 00 00"),
     ] {
         assert_eq!(line(text, Bits::B64).map(|b| hex(&b)).as_deref(), Ok(expected), "{text}");
+    }
+}
+
+/// Everything besides ordinary jumps that has a distance in it, there and back between text and bytes.
+#[test]
+fn distances_in_all_instructions() {
+    use Bits::{B32, B64};
+    let there = 0x1010;
+    for (bits, text, bytes) in [
+        (B32, "xbegin 1010", &[0xc7, 0xf8, 0x0a, 0, 0, 0][..]),
+        (B64, "xbegin 1010", &[0xc7, 0xf8, 0x0a, 0, 0, 0]),
+        (B32, "jecxz 1010", &[0xe3, 0x0e]),
+        (B32, "jcxz 1010", &[0x67, 0xe3, 0x0d]),
+        (B64, "jrcxz 1010", &[0xe3, 0x0e]),
+        (B64, "jecxz 1010", &[0x67, 0xe3, 0x0d]),
+        (B32, "loop 1010", &[0xe2, 0x0e]),
+        (B32, "loope 1010", &[0xe1, 0x0e]),
+        (B32, "loopne 1010", &[0xe0, 0x0e]),
+        (B32, "loop 1010, cx", &[0x67, 0xe2, 0x0d]),
+        (B32, "loope 1010, cx", &[0x67, 0xe1, 0x0d]),
+        (B32, "loopne 1010, cx", &[0x67, 0xe0, 0x0d]),
+        (B64, "loop 1010", &[0xe2, 0x0e]),
+        (B64, "loope 1010", &[0xe1, 0x0e]),
+        (B64, "loopne 1010", &[0xe0, 0x0e]),
+        (B64, "loop 1010, ecx", &[0x67, 0xe2, 0x0d]),
+        (B64, "loope 1010, ecx", &[0x67, 0xe1, 0x0d]),
+        (B64, "loopne 1010, ecx", &[0x67, 0xe0, 0x0d]),
+    ] {
+        let game = if bits == B64 { game64() } else { game32() };
+        assert_eq!(assemble(text, 0x1000, &game).as_deref(), Ok(bytes), "{text} {bits:?}");
+        let lines = disassemble(bytes, 0x1000, bits, 2);
+        assert_eq!((lines.len(), lines[0].target), (1, Some(there)), "{text} {bits:?}");
+        assert_eq!(lines[0].text(|a| format!("{a:X}")), text, "{bits:?}");
+    }
+    // The usual counter may be written too, and `xbegin` also reaches back.
+    for (bits, text, expected) in [
+        (B32, "loop @f,ecx\n@@:", "E2 00"),
+        (B64, "loop @f,rcx\n@@:", "E2 00"),
+        (B32, "@@:\nxbegin @b", "C7 F8 FA FF FF FF"),
+        (B64, "@@:\nxbegin @b", "C7 F8 FA FF FF FF"),
+    ] {
+        assert_eq!(line(text, bits).map(|b| hex(&b)).as_deref(), Ok(expected), "{text} {bits:?}");
+    }
+    for (bits, text, expected) in [
+        (B32, "loop @f,eax\n@@:", "the instruction loop cannot have these operands"),
+        (B64, "loop @f,cx\n@@:", "the instruction loop cannot have these operands"),
+        (B32, "loop @f,rcx\n@@:", "the instruction loop cannot have these operands"),
+        (B32, "jrcxz @f\n@@:", "there is no jrcxz in 32-bit code"),
+        (B64, "jcxz @f\n@@:", "there is no jcxz in 64-bit code"),
+        (B64, "xbegin 7FF000001000", "7FF000001000 is too far for this jump"),
+        (B64, "loop 7FF000001000", "7FF000001000 is too far for this jump"),
+    ] {
+        assert_eq!(line(text, bits), Err(expected.into()), "{text} {bits:?}");
+    }
+}
+
+/// `loop` keeps the register in which it counts.
+#[test]
+fn moved_loops_and_transactions_do_the_same() {
+    for mut game in [game64(), game32()] {
+        // loop +10, counting in half of the register; xbegin +10
+        game.memory[0].1[..9].copy_from_slice(&[0x67, 0xe2, 0x10, 0xc7, 0xf8, 0x10, 0, 0, 0]);
+        let source = "game.exe+1020:\nreassemble(game.exe+1000)\nreassemble(game.exe+1003)";
+        let linked = enable(source, &game).unwrap();
+        // 20 bytes further, so the distances are 20 less.
+        assert_eq!(hex(&linked.chunks[0].bytes), "67 E2 F0 C7 F8 F0 FF FF FF", "{:?}", game.bits);
     }
 }
 

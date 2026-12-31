@@ -35,7 +35,7 @@ jobs:
       - name: cargo test
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee test.log
+          cargo test --locked --no-fail-fast 2>&1 | tee test.log
       - name: List skipped tests
         if: always()
         run: |
