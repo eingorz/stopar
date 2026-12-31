@@ -1,4 +1,14 @@
-# Installing the helper
+# Packaging
+
+- `PKGBUILD` builds an Arch package from the current source: `makepkg -si` in this folder.
+- `archive.sh` packs the programs into an archive with a checksum. The workflow `release.yml` does it for a tag and
+  puts the result into a draft of a release.
+- `licenses.py` collects the licences of all crates in the programs. It fails when one has only a licence that is not
+  permissive, such as the GPL.
+
+## Installing the helper by hand
+
+The package does this for you.
 
 Stopar needs this only for games that the system does not let it access directly: native games and
 plain Wine. Proton games work without it.

@@ -1,19 +1,19 @@
-# Stopar: v1 specification
+# Stopar: specification of 0.1.0
 
 A native Linux memory scanner and debugger for single-player games, both native and through Wine/Proton. Rust, MIT licence. The look is in [design/](design/README.md).
 
-**Scope of v1:** scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a subset of Lua for scripts in tables. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
-**Later:** an MCP server for AI agents (right after v1), [windows of Lua scripts](#after-v1-lua-windows), Mono functions and the rest of the Lua API, a full debugger, Structure Dissect, Mono/IL2CPP, trainers, ceserver, tables for git diff.
+**Scope of 0.1.0:** scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a subset of Lua for scripts in tables. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
+**Later, up to 1.0.0:** an [MCP server](#later-mcp-server) for AI agents (first), a script that remembers an address by itself, made from an instruction found with `F6`, basic [windows of Lua scripts](#later-lua-windows), a full debugger, Structure Dissect with a filter for differences, Mono and IL2CPP, the rest of the Lua API, trainers, ceserver, tables that work well with git diff. 1.0.0 means that all of this is done.
 **Never:** DBVM, a Windows kernel driver, bypassing or disabling anti-cheat, or hiding from it.
 
 **Anti-cheat:** the user decides. For a process with a known anti-cheat, Stopar warns once before attaching that the account may be banned or the game may crash, and that Stopar is meant for single-player. The user can continue and have the choice remembered for that game. If the system or the anti-cheat denies access, Stopar shows a clear error and stops.
 
 **Priorities from a survey of complaints:** the tool must start, find a value under Proton and never freeze the game. A native Cheat Engine for Linux already exists (a closed trial), so Stopar differs by open source code, support for `.CT` and Proton as a basic feature.
 
-**Done when:**
-1. `cargo test` passes the whole path from a scan to injection and speedhack on a test program, natively and through Wine.
-2. A `.CT` table from Cheat Engine opens, works and saves without losing data.
-3. The same path can be clicked through in the UI on Forgive Me Father 2 through Proton, documented by screenshots.
+**Goals of this version, and what came of them:**
+1. `cargo test` passes the whole path from a scan to injection and speedhack on a test program, natively and through Wine. **Done.**
+2. A `.CT` table from Cheat Engine opens, works and saves without losing data. **Partly:** 160 public tables open and save byte for byte, but none of them was used on a real game.
+3. The same path can be clicked through in the UI on a real game through Proton. **Done on two games**, each with a part of it, see the [results of step 9](#results-of-step-9). There is one screenshot of a real game.
 
 ## UI: GPUI
 
@@ -98,7 +98,7 @@ Our own parser and translation in `stopar-asm`, 64-bit and 32-bit. What is suppo
 | Addresses | `game.exe+10`, `"my game.exe"+10`, `$process`, `[pointer]+8`, symbols; `+`, `-`, `*` |
 | Instructions | all that `iced-x86` knows except AVX-512; a missing size means 4 bytes, for `push`, `pop`, `call` and `jmp` a pointer; `short`, `near` and `far` |
 
-- **Lua:** `{$lua}`, `luacall` and commands added by `registerAutoAssemblerCommand`, see [Lua](#lua-in-v1).
+- **Lua:** `{$lua}`, `luacall` and commands added by `registerAutoAssemblerCommand`, see [Lua](#lua).
 - **Not supported:** `{$c}`, `createthread`, `include`, `loadlibrary`, `fullaccess`, structures, sections as addresses (`game.exe.text`), functions of modules by name.
 - **`createthread` was refused on purpose:** two of the 79 tables with scripts use it. A crash of the new thread would end the game, its code could not be taken back, and memory it runs in could never be freed.
 - **Jumps** are as short as they can be. In 64-bit code, one that does not reach becomes 14 bytes. Memory without `near` goes next to the first code the script changes, so 5 bytes are enough.
@@ -134,7 +134,7 @@ XML with the root `CheatTable`: nested `CheatEntry`, `AssemblerScript`, `LuaScri
 
 We keep the original file as bytes and remember the ranges that belong to entries. Saving replaces only changed values, so unknown elements, order, indentation and line ends stay. Test: opening and saving without edits gives a file identical byte for byte. **Unsupported parts:** a summary appears after loading, for example "10 of 11 entries work, 1 calls `createMenuItem`". Each affected entry has its own reason and cannot be turned on. Nothing is skipped silently and nothing is lost by saving.
 
-## Lua in v1
+## Lua
 
 The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is based on functions called by 100 public tables with Lua. How they behave follows from the public documentation of Cheat Engine (`celua.txt`):
 
@@ -191,9 +191,9 @@ Nothing was run. A script counts if it calls no global function that is neither 
 - **What the sandbox does not limit:** code added to the game. It runs with the user's rights, including access to files and the network. The question says this directly; tables should be opened only from people the user trusts.
 - **Checked by reading only:** an independent reading of step 7 found no way out of the sandbox and none to code without permission, but 18 mistakes in permissions and limits. A second reading, of the fixes and of step 8, found 8 more, 3 of them in what the question promises and in names. All are fixed, except for one limit of [cancelled threads](#speedhack). Nobody independent has checked the last fixes yet, and the sandbox was never attacked by somebody else.
 
-## After v1: Lua windows
+## Later: Lua windows
 
-Windows of scripts were planned for version 1 and moved behind it. On the larger sample, Lua runs completely in 133 of 442 tables (30 %) without them and would in 151 (34 %) with them, so they are a lot of work for 18 tables. The design below stays valid. The numbers in it are from the first sample.
+Windows of scripts were planned for 0.1.0 and moved behind it. On the larger sample, Lua runs completely in 133 of 442 tables (30 %) without them and would in 151 (34 %) with them, so they are a lot of work for 18 tables. The design below stays valid. The numbers in it are from the first sample.
 
 Of 100 tables, 48 have a window stored in the `<Forms>` element and only 7 create it by code. So both will be possible. The content of `<Forms>` is a binary Lazarus form (`TPF0`) in raw deflate, written as hex or Ascii85; all 50 windows from the sample could be read.
 
@@ -210,9 +210,9 @@ Colors, fonts and border styles are ignored, the window looks like Stopar. An un
 - **Closing:** Stopar draws the title bar and the script cannot change it. Closing and "Stop script" work even when the script is stuck; `OnClose` does not prevent closing.
 - **Against imitation:** the window always has a "Script window" strip with the name of the table, is never modal, does not cover the consent prompt or any other Stopar dialog, and does not get their focus. The consent prompt is drawn in the main window, where a script cannot draw. The same already applies to `showMessage` and `messageDialog`.
 
-## After v1: MCP server
+## Later: MCP server
 
-V1 only prepares the shared commands for it. It contains neither the MCP server nor its dependencies.
+0.1.0 only prepares the shared commands for it. It contains neither the MCP server nor its dependencies.
 
 - It runs only locally and sees only the process the user picked in the window.
 - By default it only reads. The user confirms each write and injection in the window.
@@ -243,7 +243,7 @@ Measured on kernel 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 and Proton Exper
 
 ## Results of step 2
 
-The scan commands are in `stopar-app`. `cargo test` compares the scan with a slow reference implementation on random data and checks it on test programs natively, in Wine and in Proton, 64-bit and 32-bit. Measured times are in the [README](README.md#scan-speed).
+The scan commands are in `stopar-app`. `cargo test` compares the scan with a slow reference implementation on random data and checks it on test programs natively, in Wine and in Proton, 64-bit and 32-bit. Measured times are [below](#scan-speed).
 
 - **The game runs on:** the scan does not use ptrace, it only reads `/proc/pid/mem` on half of the CPU threads with a lower priority. So the data does not come from a single moment.
 - **Memory that disappeared:** `/proc/pid/mem` also reads mappings without any rights, as zeros. Wine turns freed memory into them, so only what `/proc/pid/maps` lists as readable at the start of the scan is read. The summary says how many bytes were read, how many were not, and how many results were dropped because of that.
@@ -256,7 +256,7 @@ The scan commands are in `stopar-app`. `cargo test` compares the scan with a slo
 - **Snapshot groups:** numeric types only; the relation is a different, higher or lower value after the action.
 - **An empty scan:** the result carries a suggestion of what to try next (all types, no alignment, memory that is not writable as well).
 
-**Not verified:** a real game, memory larger than about 1 GB, another CPU and a slow disk. CI on GitHub has only 64-bit native tests and has not run yet.
+**Not verified:** a real game, memory larger than about 1 GB, another CPU and a slow disk. CI on GitHub has only 64-bit native tests.
 
 ## Results of step 3
 
@@ -271,7 +271,7 @@ The window (`stopar`), the `.CT` reader (`stopar-table`) and the table, freezing
 - **Undo** covers writes and edits of the table in one order. If the game has changed the value since, Stopar asks first.
 - **Filter of results** collects at most 100,000 rows.
 - **Without a system file dialog** the path is typed into the window.
-- **CI** installs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` on the runner, which the window links. It has not run on GitHub yet.
+- **CI** installs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` on the runner, which the window links.
 
 **Not verified:** single functions on Wayland, a real game, the system file dialog, dropping a file, AMD and Intel graphics, the password path from the window.
 
@@ -281,11 +281,11 @@ Pointer scan, the check of paths after a restart, the search for a base address 
 
 - **Map:** all aligned pointers in writable memory that lead near writable memory go to a temporary file. Then a search goes backwards from the address and notes which places reach it and in how many steps, and paths are followed forwards from the modules only through those places. Shorter paths come first.
 - **What a path is:** at most 10 offsets, no address twice, and no other base on the way, because the rest would be a shorter path of its own. So a path over a pointer into an array of the same module is not listed. Pointers that are not aligned to their size, and paths that start on a stack, are not found.
-- **Modules:** the program itself by default; all modules or one can be chosen. A module that shares its name with another one is left out, because a table could not refer to it.
-- **Search for the base address:** `Ctrl B` on an address tries 3 offsets up to 400, 4 up to 800 and 5 up to 1000, then all modules, then negative offsets, and ends at 50 paths. An address that lies in a module already is refused with that explanation. The last offset can come from an instruction, see step 5.
-- **Limits:** 5 million paths, 2 GiB of RAM but at most a quarter of what is free, and the disk limit of the scan. When one is reached, the shorter paths are kept and the window says up to which length they are complete.
+- **Modules:** the program itself by default; all modules of the game, those of the system too, or a single one can be chosen. Of the system are the files of Wine and Proton, everything in the Windows folder, Direct3D, Vulkan and OpenGL also when they lie next to the game, all `.so` files in Wine, and in native games those from system folders and the Steam Runtime. A module that shares its name with another one is left out, because a table could not refer to it.
+- **Search for the base address:** `Ctrl B` on an address tries 3 offsets up to 400, 4 up to 800 and 5 up to 1000, then all modules of the game, then negative offsets, and ends at 50 paths. An address that lies in a module already is refused with that explanation. The last offset can come from an instruction, see step 5.
+- **Limits:** 5 million paths, 2 GiB of RAM but at most a quarter of what is free, and the disk limit of the scan. When one is reached, the shorter paths are kept and the window says up to which length they are complete. When there were too many paths, the guide says which settings were too wide and offers to change one of them: no negative offsets, only modules of the game, only the program itself, or only as many offsets as fit completely. It also offers to look for the instruction that writes the value, which gives the last offset.
 - **After a restart:** paths are stored as a module, its offset and offsets, in `~/.local/share/stopar/pointers`, one file for each program. A program is recognized by its file and folder, because Wine may give it another drive. Paths that fail are set aside and can be shown; order is by restarts survived, then by length. If no path leads to the chosen address, nothing is removed. The last check can be undone until Stopar ends.
-- **Finding the value again:** Stopar follows all paths in the new process and counts where they end. The result of the scan with the most paths is suggested; the user confirms it.
+- **Finding the value again:** Stopar follows all paths in the new process and counts where they end. The result of the scan with the most paths is suggested; the user confirms it. The suggested row is selected until the user selects another one, and the main button names the address it will use.
 - **Load of the window:** with a changing value the window took 17 % of a core and 304 MB. Of samples in which it worked, 94 % were in handing the finished picture to the X server without a graphics card (Xvfb), not in drawing. It now reads and draws 5 times a second, twice when another window is active, and skips OpenGL drivers where Vulkan is available: 9 %, 4 % and 242 MB, the same way of measuring. If the window cannot be opened without OpenGL, Stopar starts again with it. The rest of the memory is mostly the graphics driver.
 
 **Not verified:** a real game, the start with OpenGL after a failure of Vulkan, graphics cards other than NVIDIA, and the load on a real desktop.
@@ -297,7 +297,7 @@ The disassembler, the memory view, "find what writes" and "find what accesses", 
 - **Disassembler:** 920,000 instructions of the test programs and of the C library, 64-bit and 32-bit, have the same borders as in `objdump`. Going up, code is read from many starts and the borders most of them agree on win; 3 of 132,000 were wrong. The bitness follows the module, because a 32-bit program under Wine also has 64-bit ones.
 - **Threads:** every thread has an event for each processor, which new threads inherit, so they are watched from their first instruction. In the test, threads that lived for a moment were counted exactly.
 - **Which instruction:** it has to end at the reported address, touch memory, and lead to the watched address with the registers of the hit. Repeated copies (`rep movs`) and calls through memory are recognized. In the C library, 163 of 93,000 accesses were not certain, 3 of those were wrong, and all the certain ones were right. The window marks the uncertain ones. After a `ret` or an indirect `jmp` the instruction is not known, and the window says that too.
-- **Too many hits:** the game bears about 10,000 a second, about 1 % of its time. Above that the watchpoint is on only for a part of the time and the counts are marked as not complete. Measured numbers are in the [README](README.md#cost-of-watching-a-value).
+- **Too many hits:** the game bears about 10,000 a second, about 1 % of its time. Above that the watchpoint is on only for a part of the time and the counts are marked as not complete. Measured numbers are [below](#cost-of-watching-a-value).
 - **Limits:** the first 8 bytes of a value are watched. One that is not aligned takes more of the 4 watchpoints. Each error says what to do: all are taken, a strict setting, no support (tried on Stopar itself first), limits of open files and locked memory, the end of the game.
 - **Changes of code** by hand always go through the helper, at most 32 bytes at once, only by the user. They go back with undo, with the end of Stopar and with its crash. For games that need no password, Stopar starts the helper that lies next to it. A value in code cannot be frozen.
 - **Last offset:** the distance of the value from the base register of the instruction. The pointer scan then takes only paths that end with it. It is not offered for values on the stack, for addresses from two registers, or when the instruction has overwritten the register.
@@ -349,7 +349,7 @@ Lua from tables works natively, in Wine and in Proton, 64-bit and 32-bit; `cargo
 
 **Not verified:** Lua on a real game, scripts of others in a running program, keys on Wayland, 32-bit programs in the window, systems without Landlock (only simulated), an independent review.
 
-**First real game:** the speedhack of step 6 was used on Forgive Me Father 2, see [step 9](#step-9-so-far).
+**First real game:** the speedhack of step 6 was used on Forgive Me Father 2, see [step 9](#results-of-step-9).
 
 ## Results of step 8
 
@@ -359,25 +359,116 @@ The menu, `isKeyPressed` and web pages work in all six environments of `cargo te
 
 **Not verified:** keys on Wayland, keyboards with other layouts, a real browser, a real game.
 
-## Step 9 so far
+## Results of step 9
 
-The owner of the project tried two games in Proton on one computer (GNOME, Wayland, NVIDIA).
+The owner of the project tried two games in Proton on one computer (CachyOS, GNOME, Wayland, NVIDIA). Nothing was measured there except for the numbers of the pointer scan.
 
-In Forgive Me Father 2 these worked:
+**Forgive Me Father 2** (64-bit): finding the ammunition, changing and freezing it, "find what writes", the speedhack.
 
-- finding the ammunition, changing and freezing it
-- "find what writes"
-- the speedhack
+**Half-Life MMod** (32-bit, proton-cachyos):
 
-In Half-Life MMod (32-bit, proton-cachyos), the first real 32-bit game and the first real game with code put in by a script, these worked:
-
-- finding the ammunition
-- "find what writes"
+- finding the ammunition and "find what writes"
 - a script made from that instruction in `hl.dll` with "Create script", turned on and off; the game went on
+- a script that remembers the address of the player at a shot, and an entry of the table with the address `[name]+504` on top of it
+- saving the `.CT` table, restarting the game and Stopar, and opening it again: the values were right
+- a pointer scan with 5 offsets up to 1000, from the main module and without negative offsets: 22,067 paths from 8.1 million pointers, 28 left after the first restart and the same number after the second. The best one is in the saved table and shows the right ammunition after a restart.
 
-These are two games, one person and one computer, and nothing was measured.
+**What did not lead to a path there:** a search with all modules, negative offsets, offsets up to 1000 and 5 of them stopped at the limit of 5 million paths. The automatic search did not find a path that lasts either.
 
-**Not confirmed on a real game yet:** a pointer scan with a restart, saving a `.CT` table and opening it again, Lua, and tables made by Cheat Engine. There are no screenshots of a real game either. Where the lists above say that a real game was not verified, only the points above have been confirmed since.
+**For a later version:** the automatic search does try 5 offsets up to 1000 from the main module before it goes to other modules, but only when the shorter searches give fewer than 50 paths. In this game about one path in 800 survived a restart, so 50 may be far too few to stop at. A higher number would also bring searches that end at the limit, so it needs measuring on more games first.
+
+The test of the helper with a password passed through the real `pkexec`, native 64-bit and Wine 32-bit.
+
+**Not tried:** Lua and tables made by Cheat Engine on a real game, the installed helper with its policy, a native game, another computer. Where the lists above say that a real game was not verified, only the points here have been confirmed since.
+
+## Tests and measurements
+
+`cargo test` compares scans with a slow reference implementation on random data, and
+pointer scans on 400 random graphs with cycles and negative offsets.
+It also checks these things on small programs built for the purpose, 64-bit and
+32-bit, running natively, under Wine and under Proton:
+
+- the scans, filters and snapshots above
+- the whole way: find a value, add it to the table, freeze it, save the table and
+  open it again after a restart
+- pointer paths over three restarts with another layout of memory each time, also
+  after a restart of Stopar, and from a saved table after one more
+- frozen values are released when Stopar is killed
+- reading and writing memory, and listing ELF and Windows modules
+- finding the game process behind a launcher (Wine and Proton)
+- finding what writes and accesses a value: the right instructions and exact counts
+  for several threads, also short-lived ones, block copies and calls; the watchpoints
+  are gone after `kill -9` of Stopar
+- the disassembler, also against `objdump` on the test programs and the C library, and
+  on random bytes
+- changing code and taking it back
+- the assembler: 181,000 instructions translated back from their text, and damaged scripts
+- scripts turned on and off under a running thread, two at once, with mistakes, and with
+  `kill -9` of Stopar and its helper at random moments
+- the speed of the game by every clock at 0.25×, 0.5×, 2×, 5× and back at 1×; time that
+  never goes back while many threads read it and change the speed; and `kill -9` of Stopar
+  and its helper, after which the program goes on at its real pace
+- Lua on the test programs: all types of values, patterns, names, scripts turned on and off,
+  timers, the speed, stopping it in the middle, and `kill -9` of its process and of Stopar
+- the sandbox of Lua from the inside: files, network, programs, bytecode, endless loops,
+  and scripts that take all memory; damaged and random messages from both sides
+- a simple code hook, and restoring the original bytes
+- the program keeps running after Stopar's processes are killed mid-operation
+- the helper gives up root and refuses protected processes (native and Wine, the
+  refusals native only; root is simulated in a user namespace)
+
+### Scan speed
+
+| Scan of 1 GB | Results | Time, s | Peak RAM, MB | Results on disk, MB |
+|---|---|---|---|---|
+| 4 Bytes, first scan: exact 100 | 164 thousand | 0.033 (0.032–0.033) | 16 | 1 |
+| 4 Bytes, next scan: exact 100 | 164 thousand | 0.012 (0.011–0.012) | 18 | 1 |
+| All types, first scan: exact 100 | 1.8 million | 0.075 (0.075–0.077) | 16 | 11 |
+| All types, next scan: exact 100 | 1.8 million | 0.065 (0.065–0.066) | 27 | 11 |
+| 4 Bytes, first scan: unknown value | 271 million | 0.128 (0.127–0.320) | 16 | 470 |
+| 4 Bytes, next scan: unchanged | 271 million | 0.185 (0.185–0.513) | 17 | 470 |
+| Snapshot | – | 0.450 (0.334–0.582) | 17 | 470 |
+
+Median of 7 runs with the lowest and highest time; RAM is the highest of all runs.
+Measured with 8 threads on an AMD Ryzen 7 9800X3D with 32 GB of RAM, Linux 7.4 and
+btrfs on an NVMe drive. The scanned program is a native test program with 1.08 GB
+of writable memory: 40 % zeros, 25 % small integers, 20 % floats and 15 % random
+bytes. Temporary files are compressed, and their size depends on the content. The
+times end when the data is handed to the system, not when it reaches the drive.
+Real games will differ. To repeat it:
+`cargo run --release -p stopar-app --example scan_bench`.
+
+### Pointer scan speed
+
+| Search in 1.2 GB with 24 million pointers | Paths | Time, s | Peak RAM, MB | Peak disk, MB |
+|---|---|---|---|---|
+| Automatic | 65 thousand | 0.62 (0.61–0.63) | 829 | 167 |
+| Up to 4 offsets, each up to 400 | 2 | 0.14 (0.14–0.14) | 11 | 166 |
+| Up to 5 offsets, each up to 1000 | 65 thousand | 0.52 (0.52–0.54) | 829 | 167 |
+| Up to 5 offsets, each up to 4000 | 5 million, the limit | 1.25 (1.23–1.28) | 1067 | 210 |
+| Check of 5 million paths after a restart | 5 million | 0.62 (0.61–0.63) | 102 | 87 |
+
+Median of 5 runs with the lowest and highest time, on the same computer. Offsets are
+hexadecimal. The test program has 8 million objects of 96 bytes with three pointers
+each and 64 static pointers; the pointers of a real game are arranged differently.
+RAM is limited to 2 GiB and to a quarter of what is free; with less of it, long paths
+are left out and the window says so. To repeat it:
+`cargo run --release -p stopar-app --example pointer_bench`.
+
+### Cost of watching a value
+
+| Writes a second | Speed of the program while watched | Part of the time watched |
+|---|---|---|
+| 1044 million | 98.8 % (98.2–98.8) | 1.5 % |
+| 1 million | 98.8 % (98.8–99.0) | 2.6 % |
+| 10 thousand | 99.0 % (98.9–99.0) | all |
+| 1 thousand | 99.9 % (99.8–99.9) | all |
+
+Median of 7 runs with the lowest and highest, on the same computer, for one native
+thread that computes at full speed. Each access costs the game about a microsecond.
+Above about 10,000 a second, Stopar watches only a part of the time and says that the
+counts are not complete. To repeat it:
+`cargo run --release -p stopar-app --example watch_bench`.
 
 ## Order of steps
 
@@ -388,19 +479,19 @@ These are two games, one person and one computer, and nothing was measured.
 5. **Done:** disassembler, hex view, find what writes/accesses, and search for the base address through it.
 6. **Done:** allocation through Wine for 32-bit programs, Auto Assembler, injection, speedhack.
 7. **Done:** Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
-8. **Done:** the menu of scripts, `isKeyPressed` and web pages; fixes from the reading of step 7. Windows of scripts come [after v1](#after-v1-lua-windows).
-9. A run through on real games, mainly Forgive Me Father 2, screenshots, README. [Begun](#step-9-so-far).
+8. **Done:** the menu of scripts, `isKeyPressed` and web pages; fixes from the reading of step 7. Windows of scripts come [later](#later-lua-windows).
+9. **Done, in this scope:** a run through on two real games in Proton, by one person on one computer; screenshots, README. [Results](#results-of-step-9).
 
 ## Main risks
 
 | Risk | What to do about it |
 |---|---|
 | Rights with Proton do not work as expected | verified, direct access works, also for two real games; plain Wine needs the helper or `stopar run` |
-| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit, with the speedhack on one real game, and with one script on another, a 32-bit one |
+| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit, with the speedhack on one real game, and with scripts on another, a 32-bit one |
 | A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
-| The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
+| The Auto Assembler dialect is broad | 0.1.0 supports the listed subset, otherwise a clear error |
 | Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 30 % |
-| Windows (after v1) look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
+| Windows (later) look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
 | A script imitates a Stopar dialog | our own title bar, marking and no modal windows |
 | A foreign script gets around the sandbox through the game | a warning in the prompt, the default choice is without Lua |
 | GPUI changes its API | exact versions, UI separated from the core |

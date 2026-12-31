@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Regenerates the mockups, their PNGs, the banner and the social preview (headless Firefox, own temporary profiles).
+# With the argument `banner` only the last two; they show banner/window.png, a screenshot.
 set -euo pipefail
 cd "$(dirname "$0")"
-python3 build.py
 mkdir -p png ../docs ../.cache
 profile() { realpath "$(mktemp -d ../.cache/ff.XXXX)"; }
 snap() { # profile, width,height, output, page
@@ -19,5 +19,12 @@ banner() {
   # Transparent corners, so that the banner fits both a light and a dark background.
   magick ../.cache/banner.png \( -size 1920x800 xc:black -fill white -draw 'roundrectangle 0,0 1919,799 20,20' \) \
     -alpha off -compose CopyOpacity -composite -strip ../docs/banner.png
+  magick ../docs/social-preview.png -strip ../docs/social-preview.png
+  rm -r "$p" ../.cache/banner.png
 }
-shoot 1440x900 & shoot 1100x700 & banner & wait
+if [ "${1:-}" = banner ]; then
+  banner
+else
+  python3 build.py
+  shoot 1440x900 & shoot 1100x700 & banner & wait
+fi

@@ -32,4 +32,4 @@ The elements match GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `
 
 `logo/` contains the Stopar mark and the logotype in light, dark and single-color variants. `logo/build.py` regenerates them together with the app icon `assets/icon.svg` (needs fontTools).
 
-`banner/banner.html` is the source of `docs/banner.png` and `docs/social-preview.png`. The UI preview in it is a live part of the 01-main mockup, so it changes with it.
+`banner/banner.html` is the source of `docs/banner.png` and `docs/social-preview.png`. `banner/window.png` in it is the top left corner of a real window, drawn at 2.36 times the normal size (`GPUI_X11_SCALE_FACTOR=2.36`) with the test program in Proton. After a new screenshot, `./shots.sh banner` makes both pictures.

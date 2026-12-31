@@ -1,6 +1,6 @@
 <!doctype html><html lang="en"><meta charset="utf-8"><title>Stopar: banner</title>
 <!-- One source for docs/banner.png (1920×800) and docs/social-preview.png (1280×640).
-     The width is always 96rem. The UI is a live part of the approved mockup. -->
+     The width is always 96rem. The picture is a real window, see design/README.md. -->
 <link rel="stylesheet" href="../style.css">
 <style>
 html { font-size: calc(100vw / 96); }
@@ -11,7 +11,7 @@ body { position: relative; overflow: hidden; }
 p { margin-top: 2.8rem; font: 400 2.9rem/3.8rem Inter; white-space: nowrap; }
 .note { position: absolute; left: 4rem; bottom: 3.4rem; font: 400 1.9rem/2.7rem Inter; color: var(--text-2); }
 .ui { position: absolute; left: 46.4rem; top: 4.8rem; right: 0; bottom: 0; overflow: hidden; border: 1px solid var(--line-strong); border-width: .1rem 0 0 .1rem; border-radius: .8rem 0 0 0; }
-iframe { border: 0; width: 1440px; height: 900px; transform-origin: 0 0; transform: scale(var(--k)); }
+.ui img { display: block; width: calc(1060px * var(--k) / 2.36); }
 .edge { position: absolute; inset: 0; border: .1rem solid var(--line-strong); border-radius: 1rem; }
 :root { --k: 2.36; }
 @media (max-width: 1300px) { :root { --k: 1.54; } .edge { display: none; } }
@@ -19,7 +19,7 @@ iframe { border: 0; width: 1440px; height: 900px; transform-origin: 0 0; transfo
 <body>
 <div class="text"><div class="name"><img src="../logo/mark-dark.svg" alt="">Stopar</div>
 <p>Open-source memory<br>scanner and debugger<br>for single-player Linux<br>and Proton games</p></div>
-<div class="note">In early development.<br>UI design with sample data.</div>
-<div class="ui"><iframe src="../screens/01-main.html"></iframe></div>
+<div class="note">The real window,<br>with a test program in Proton.</div>
+<div class="ui"><img src="window.png" alt=""></div>
 <div class="edge"></div>
 </body></html>
