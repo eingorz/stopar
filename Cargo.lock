@@ -233,8 +233,11 @@ name = "stopar-app"
 version = "0.0.0"
 dependencies = [
  "libc",
+ "serde",
+ "serde_json",
  "stopar-core",
  "stopar-helper",
+ "stopar-table",
  "stopar-target",
  "stopar-testprogs",
 ]
@@ -260,6 +263,16 @@ dependencies = [
  "serde_json",
  "stopar-app",
  "stopar-target",
+ "stopar-testprogs",
+]
+
+[[package]]
+name = "stopar-table"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "libtest-mimic",
+ "stopar-core",
  "stopar-testprogs",
 ]
 

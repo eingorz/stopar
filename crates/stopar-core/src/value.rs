@@ -50,6 +50,28 @@ impl Kind {
             Kind::Double => Value::Double(f64::from_le_bytes(head(bytes))),
         }
     }
+
+    /// Bytes of a typed number. An integer may be written as signed or unsigned.
+    pub fn encode(self, text: &str) -> Result<Vec<u8>, InputError> {
+        let number = Number::parse(text)?;
+        if self.is_float() {
+            // Parsing the text again would round only once, but hexadecimal numbers have no such text.
+            return match self {
+                Kind::Float if (number.float as f32).is_infinite() => Err(InputError::OutOfRange(self)),
+                Kind::Float => {
+                    let value = text.trim().parse().unwrap_or(number.float as f32);
+                    Ok(value.to_le_bytes().to_vec())
+                }
+                _ => Ok(number.float.to_le_bytes().to_vec()),
+            };
+        }
+        let value = number.int.ok_or(InputError::NotWhole(self))?;
+        let bits = 8 * self.size() as u32;
+        if value < -(1i128 << (bits - 1)) || value >= 1i128 << bits {
+            return Err(InputError::OutOfRange(self));
+        }
+        Ok(value.to_le_bytes()[..self.size()].to_vec())
+    }
 }
 
 impl fmt::Display for Kind {
@@ -138,6 +160,8 @@ pub enum InputError {
     BadBytes(String),
     OnlyWildcards,
     TooLong,
+    /// Does not fit into the length of an existing value.
+    TooLongFor(usize),
     /// The alignment is not a power of two up to 4096.
     BadStep(usize),
     /// Compares with an earlier value, but there is none yet.
@@ -158,6 +182,7 @@ impl fmt::Display for InputError {
             InputError::BadBytes(text) => write!(f, "\"{text}\" is not a byte, use two hex digits or ??"),
             InputError::OnlyWildcards => write!(f, "the pattern matches everything, enter at least one byte"),
             InputError::TooLong => write!(f, "the pattern is longer than {MAX_PATTERN} bytes"),
+            InputError::TooLongFor(len) => write!(f, "the value is too long, there is room for {len}"),
             InputError::BadStep(step) => write!(f, "alignment {step} is not a power of two up to 4096"),
             InputError::NeedsPrevious => write!(f, "this comparison needs an earlier scan"),
             InputError::OnlyFirst => write!(f, "unknown initial value can only start a new scan"),

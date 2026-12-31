@@ -1,0 +1,23 @@
+[package]
+name = "stopar-table"
+description = "Cheat Engine tables: reading, edits that keep everything else byte for byte, address expressions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+stopar-core.workspace = true
+
+[dev-dependencies]
+stopar-testprogs.workspace = true
+libtest-mimic.workspace = true
+
+[[test]]
+name = "samples"
+harness = false
