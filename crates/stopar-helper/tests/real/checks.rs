@@ -662,6 +662,7 @@ pub fn role(args: &[String]) {
             }
         }
         "speed" => speed::change_forever(&args[1..]),
+        "lua" => crate::lua::role(&args[1..]),
         "watch-all" => watch::role(&args[1..]),
         "script" => script::toggle_forever(&args[1..]),
         "scan" => scan::scan_forever(),

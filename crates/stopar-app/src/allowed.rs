@@ -24,7 +24,16 @@ pub(crate) struct Allowed {
 }
 
 fn mark(text: &str) -> String {
-    Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    hex(Sha256::digest(text.as_bytes()).as_slice())
+}
+
+/// For Lua of a table with exactly this content. It never equals the mark of a script.
+pub(crate) fn mark_of_table(source: &[u8]) -> String {
+    hex(Sha256::new().chain_update(b"Lua of a table\0").chain_update(source).finalize().as_slice())
+}
+
+fn hex(digest: &[u8]) -> String {
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Allowed {
@@ -59,9 +68,17 @@ impl Allowed {
         }
     }
 
+    /// Whether Lua of a table was allowed for good.
+    pub fn has_mark(&self, mark: &str) -> bool {
+        self.lasting.contains(mark)
+    }
+
     /// `remember` also keeps the permission for the next run of Stopar.
     pub fn add(&mut self, text: &str, remember: bool) {
-        let mark = mark(text);
+        self.add_mark(mark(text), remember);
+    }
+
+    pub fn add_mark(&mut self, mark: String, remember: bool) {
         self.marks.insert(mark.clone());
         if remember {
             self.lasting.insert(mark.clone());

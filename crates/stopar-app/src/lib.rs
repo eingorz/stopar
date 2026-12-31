@@ -6,6 +6,7 @@
 
 mod allowed;
 mod freeze;
+mod lua;
 mod memory;
 mod places;
 mod pointers;
@@ -19,6 +20,7 @@ mod template;
 mod watch;
 mod worker;
 
+pub use lua::{LineKind, LuaInfo, LuaKeys, LuaLine, LuaMessage, LuaQuestion, LuaState, LuaText};
 pub use memory::{BytesView, CodeLine, CodeView, Operand};
 pub use places::Place;
 pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, PathsInfo, Suggestion};
@@ -28,17 +30,23 @@ pub use settings::Settings;
 pub use speed::{Heard, SPEEDS, SpeedInfo, SpeedState};
 pub use stopar_asm::{Bits as CodeBits, Flow, Paint, Problem as ScriptProblem, Uses as ScriptUses, paint};
 pub use stopar_core as core;
+pub use stopar_lua::{
+    names::{Ability, Missing},
+    source::{Token as LuaToken, Uses as LuaUses, is_known as is_lua_function, tokens as lua_tokens},
+};
 pub use stopar_table::{self as cheat_table, Entry, EntryKind, Fields, Key, Style, ValueKind};
 pub use stopar_target::watch::Access as Watching;
 pub use stopar_target::{Access, Bits, Details, Runtime, process::Role};
-pub use table::{EntryValue, Live, TableInfo, unsupported};
+pub use table::{EntryValue, Live, TableInfo};
 pub use watch::{LastOffset, WatchInfo, WatchRow, WatchState};
-pub use worker::Worker;
+pub(crate) use worker::Answer;
+pub use worker::{Remote, Worker};
 
 use allowed::Allowed;
 use freeze::Freezer;
+use lua::{Lua, host::Request, search::Search};
 use memory::{Mapped, Notes, Seen};
-use places::Places;
+use places::{Owner, Places, Symbol};
 use pointers::{Game, Pointers};
 use scan::Scan;
 use script::{Failed, Job, Prepared, Scripts, View, when_free};
@@ -50,7 +58,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use stopar_asm::{Problem, Script};
+use stopar_asm::{Expanded, Piece, Problem, Script};
 use stopar_core::{Compare, FloatMatch, InputError, Kind, Relation, ValueType};
 use stopar_helper::{Client, protocol::FailKind};
 use stopar_table::AddressError;
@@ -67,6 +75,11 @@ const MAPS_FOR: Duration = Duration::from_millis(250);
 const LABELS_FOR: Duration = Duration::from_secs(1);
 /// Most entries of the table whose addresses are looked up as names.
 const MAX_NAMES: usize = 2000;
+/// Most writes of Lua that are remembered, each address once.
+const MAX_LUA_WRITES: usize = 10_000;
+/// Most names that scripts can give to addresses, and most scripts of `autoAssemble` that can be on.
+const MAX_SYMBOLS: usize = 20_000;
+const MAX_TEXTS: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -392,6 +405,60 @@ pub enum Command {
         program: String,
         file: String,
     },
+    /// Address of an expression such as `game.exe+10` or a name, without its value.
+    Resolve {
+        text: String,
+    },
+    /// The address as a name of a script, as a module with an offset, or as a number.
+    NameOf {
+        addr: u64,
+    },
+    /// Bytes of a value, only where the game may read them. Without `whole`, as many as there are.
+    ReadValue {
+        addr: u64,
+        len: usize,
+        whole: bool,
+    },
+    /// Gives a name to an address, for other scripts and for entries of the table.
+    NameAddress {
+        name: String,
+        addr: u64,
+    },
+    ForgetName {
+        name: String,
+    },
+    /// Turns on a script that is not in the table. Only Lua does that, under a number of its own.
+    RunText {
+        id: u32,
+        text: String,
+    },
+    /// Runs `[DISABLE]` of the text and puts back what the script with the number has changed.
+    EndText {
+        id: u32,
+        text: String,
+    },
+    /// Lua of the open table and what it could do, for the question before it runs.
+    LuaQuestion,
+    /// The user allows Lua of the table, if its content is still what the question was about, and starts it.
+    /// `remember` keeps that also for the next run of Stopar.
+    RunLua {
+        mark: String,
+        remember: bool,
+    },
+    /// Ends Lua at once, with its timers, keys and frozen values, and turns off what it has turned on.
+    StopLua,
+    /// Output of Lua, and what it waits for.
+    LuaInfo,
+    ClearLuaOutput,
+    /// The answer to [`LuaMessage`]: one of its buttons, or `None` when it was closed.
+    AnswerLua {
+        id: u32,
+        button: Option<u8>,
+    },
+    /// The user has pressed keys that Lua waits for.
+    PressHotkey {
+        id: u32,
+    },
     JobStatus,
     /// Waits for the running job, at most for `time`.
     WaitJob {
@@ -419,7 +486,13 @@ impl Command {
             | Command::DisableScript { .. }
             | Command::AllowScript { .. }
             | Command::SetSpeed { .. }
-            | Command::StopSpeed => Effect::Inject,
+            | Command::StopSpeed
+            | Command::RunText { .. }
+            | Command::EndText { .. }
+            | Command::RunLua { .. }
+            | Command::StopLua
+            | Command::AnswerLua { .. }
+            | Command::PressHotkey { .. } => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
             _ => Effect::Read,
@@ -462,6 +535,9 @@ pub enum Reply {
     Disabled(Vec<String>),
     Undone(Undone),
     Speed(SpeedInfo),
+    Name(String),
+    Question(Box<LuaQuestion>),
+    Lua(LuaInfo),
     Done,
 }
 
@@ -568,6 +644,18 @@ pub enum Error {
     SpeedTaken(String),
     /// A function that the speed control has replaced was to be changed.
     SpeedInTheWay,
+    /// Why Lua cannot do something.
+    Lua(String),
+    /// The user has not allowed Lua of this table yet.
+    LuaNotAllowed,
+    /// Lua does not run, or was stopped in the middle.
+    LuaStopped,
+    /// Another script computes for too long.
+    LuaBusy,
+    /// A script does not want the entry to be turned on or off.
+    LuaRefused,
+    /// Something that was not in the question before Lua has started.
+    LuaNotShown(&'static str),
     /// A value in code cannot be kept by writing it again and again.
     FrozenCode,
     /// The program that changes code is missing.
@@ -697,6 +785,12 @@ impl fmt::Display for Error {
             Error::SpeedInTheWay => {
                 write!(f, "the speed control uses this code of the game, turn the speed off first")
             }
+            Error::Lua(why) => write!(f, "{why}"),
+            Error::LuaNotAllowed => write!(f, "this needs Lua from the table, which has not been allowed yet"),
+            Error::LuaStopped => write!(f, "Lua does not run"),
+            Error::LuaBusy => write!(f, "another Lua script is still computing, wait for it or stop Lua"),
+            Error::LuaRefused => write!(f, "a Lua script of the table does not allow it now"),
+            Error::LuaNotShown(what) => write!(f, "{what}, so Stopar does not allow it"),
             Error::FrozenCode => {
                 write!(f, "this address is in the code of the game, so it can be changed but not frozen")
             }
@@ -757,6 +851,7 @@ pub struct Session {
     scripts: Scripts,
     allowed: Allowed,
     threads: usize,
+    lua: Lua,
 }
 
 struct Target {
@@ -807,6 +902,18 @@ pub(crate) fn holds_code(maps: &[Mapping], addr: u64, len: usize, all: bool) -> 
     maps.iter().any(|m| m.start < end && addr < m.end && m.exec && (all || !m.write))
 }
 
+/// How many bytes from the address on can be read without a gap.
+fn readable(maps: &[Mapping], addr: u64) -> usize {
+    let mut at = addr;
+    for m in &maps[maps.partition_point(|m| m.end <= addr)..] {
+        if !m.contains(at) || !m.read {
+            break;
+        }
+        at = m.end;
+    }
+    (at - addr) as usize
+}
+
 pub(crate) fn read(memory: &Memory, maps: &[Mapping], addr: u64, len: usize) -> Option<Vec<u8>> {
     // The kernel reads memory without any rights as zeros, but it holds no value.
     let mut at = addr;
@@ -854,6 +961,7 @@ impl Session {
             scripts: Scripts::default(),
             allowed: Allowed::load(config.allowed_scripts.clone()),
             threads: config.threads,
+            lua: Lua::new(config.lua.clone()),
             pointers: Pointers::new(config.paths.clone(), config.max_paths, config.path_memory),
             scan: Scan::new(config),
             speed: None,
@@ -936,9 +1044,14 @@ impl Session {
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
         self.settle();
-        if origin != Origin::User && matches!(self.effect(&command), Effect::Elevate | Effect::File | Effect::Inject) {
-            return Err(Error::UserOnly);
+        if origin != Origin::User {
+            match self.effect(&command) {
+                Effect::Elevate | Effect::File => return Err(Error::UserOnly),
+                Effect::Inject if !self.lua_may(&command) => return Err(Error::UserOnly),
+                _ => {}
+            }
         }
+        self.table.from_lua = origin == Origin::Lua;
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -1007,7 +1120,7 @@ impl Session {
             Command::Undo => self.undo(false).map(|_| Reply::Done),
             Command::UndoAnyway => self.undo(true).map(Reply::Undone),
             Command::UndoLast => {
-                if self.table.last_edit() > self.written.last().copied() {
+                if self.table.last_edit() > self.last_written() {
                     let left = self.table.keys_after_undo();
                     self.disable_all(|key| !left.contains(&key))?;
                     self.table.undo();
@@ -1033,17 +1146,21 @@ impl Session {
                 Ok(Reply::Evaluated(addr, bytes.map(|b| fields.kind.show(&b, Style::default()))))
             }
             Command::NewTable => {
+                self.stop_lua();
                 self.disable_all(|_| true)?;
                 self.release_all();
+                self.forget_lua();
                 self.table.reset();
                 Ok(Reply::Done)
             }
             Command::OpenTable { path } => {
                 // First, so that a file that cannot be read leaves everything as it was.
                 stopar_table::Table::parse(stopar_table::read(&path)?.0)?;
+                self.stop_lua();
                 self.disable_all(|_| true)?;
                 self.table.open(&path)?;
                 self.release_all();
+                self.forget_lua();
                 Ok(Reply::Table(self.table.info()))
             }
             Command::SaveTable { path, overwrite } => {
@@ -1162,11 +1279,11 @@ impl Session {
             }
             Command::Script { key } => {
                 let text = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
-                let on = self.scripts.enabled.iter().find(|e| e.key == key);
+                let on = self.scripts.enabled.iter().find(|e| e.key == Owner::Entry(key));
                 let info = ScriptInfo {
                     problems: self.script_problems(&text),
                     uses: Script::parse(&text).map(|s| s.uses()).unwrap_or_default(),
-                    allowed: self.allowed.has(&text),
+                    allowed: self.is_allowed(&text),
                     on: on.is_some(),
                     changed: on.is_some_and(|e| e.source != text),
                     places: on.iter().flat_map(|e| &e.replaced).filter(|r| r.code).map(|r| r.addr).collect(),
@@ -1185,14 +1302,18 @@ impl Session {
                 // A script from somebody else stays one, whatever the user changes in it.
                 let allowed = old.trim().is_empty() || self.allowed.has(&old);
                 let lasts = old.trim().is_empty() || self.allowed.lasts(&old);
-                let now = self.tick();
-                self.table.edit_script(now, self.written.last().copied(), key, &text)?;
+                let covered = self.lua.covered.contains(&old);
+                let (now, last) = (self.tick(), self.last_written());
+                self.table.edit_script(now, last, key, &text)?;
                 self.scripts.failed.remove(&key);
                 if lasts {
                     self.trust(origin, key);
                 } else if allowed && origin == Origin::User {
                     // Allowed only for this run, and so is what the user makes of it.
                     self.allowed.add(&text, false);
+                }
+                if covered && origin == Origin::User {
+                    self.cover(key);
                 }
                 Ok(Reply::Done)
             }
@@ -1213,7 +1334,10 @@ impl Session {
                 self.allowed.add(&text, remember);
                 Ok(Reply::Done)
             }
-            Command::EnableScript { .. } | Command::DisableScript { .. } => match self.script_job(&command)? {
+            Command::EnableScript { .. }
+            | Command::DisableScript { .. }
+            | Command::RunText { .. }
+            | Command::EndText { .. } => match self.script_job(origin, &command)? {
                 Some(job) => self.finish_script(job.prepare()),
                 None => Ok(Reply::Done),
             },
@@ -1221,7 +1345,11 @@ impl Session {
                 let view = self.view()?;
                 Ok(Reply::Bytes(stopar_asm::assemble(&text, addr, &view).map_err(Error::Script)?))
             }
-            Command::SetSpeed { speed } => done(self.set_speed(speed)),
+            Command::SetSpeed { speed } => {
+                self.set_speed(speed)?;
+                self.lua.speed = origin == Origin::Lua;
+                Ok(Reply::Done)
+            }
             Command::StopSpeed => {
                 if let Some(speed) = &mut self.speed {
                     speed.stop();
@@ -1280,6 +1408,71 @@ impl Session {
                 self.edit(|t| t.add(parent, &best)).map(|key| Reply::Added(vec![key]))
             }
             Command::FindProgram { program, file } => Ok(Reply::Descriptions(pointers::find_program(&program, &file))),
+            Command::Resolve { text } => {
+                let places = &self.target()?.places;
+                Ok(Reply::Evaluated(stopar_table::resolve(&text, &[], None, &**places)?, None))
+            }
+            Command::NameOf { addr } => {
+                let places = &self.target()?.places;
+                let in_module = || places.module(addr).map(|(name, offset)| format!("{name}+{offset:X}"));
+                let name = places.symbol_at(addr).or_else(in_module);
+                Ok(Reply::Name(name.unwrap_or_else(|| format!("{addr:X}"))))
+            }
+            Command::ReadValue { addr, len, whole } => {
+                let target = self.target.as_mut().ok_or(Error::NotAttached)?;
+                let maps = target.maps();
+                if let Some(bytes) = target.read(&maps, addr, len) {
+                    return Ok(Reply::Bytes(bytes));
+                }
+                // Perhaps it has just been allocated.
+                let maps = maps::read(target.memory.pid())?;
+                let len = if whole { len } else { len.min(readable(&maps, addr)) };
+                if len == 0 {
+                    return Err(Error::Unreadable { addr });
+                }
+                target.read(&maps, addr, len).map(Reply::Bytes).ok_or(Error::Unreadable { addr })
+            }
+            Command::NameAddress { name, addr } => {
+                let name = name.trim().to_owned();
+                if name.is_empty() {
+                    return Err(Error::Lua("a name cannot be empty".into()));
+                }
+                let places = &self.target()?.places;
+                if places.count_symbols() >= MAX_SYMBOLS {
+                    return Err(Error::Lua("there are too many names".into()));
+                }
+                places.keep_symbols(|s| !s.name.eq_ignore_ascii_case(&name));
+                places.add_symbol(Symbol { owner: Some(Owner::Lua(0)), name, addr });
+                Ok(Reply::Done)
+            }
+            Command::ForgetName { name } => {
+                if let Some(target) = &self.target {
+                    target.places.keep_symbols(|s| !s.name.eq_ignore_ascii_case(name.trim()));
+                }
+                Ok(Reply::Done)
+            }
+            Command::LuaQuestion => Ok(Reply::Question(Box::new(self.lua_question()))),
+            // The worker starts it, because Lua needs a session that others can reach.
+            Command::RunLua { .. } => Err(Error::Internal),
+            Command::StopLua => {
+                if self.stop_lua() {
+                    self.lua.board().say(LineKind::Note, "Lua was stopped.");
+                }
+                Ok(Reply::Done)
+            }
+            Command::LuaInfo => Ok(Reply::Lua(self.lua.info())),
+            Command::ClearLuaOutput => {
+                self.lua.board().clear_lines();
+                Ok(Reply::Done)
+            }
+            Command::AnswerLua { id, button } => {
+                self.lua.push(Request::Answered { id, button });
+                Ok(Reply::Done)
+            }
+            Command::PressHotkey { id } => {
+                self.lua.push(Request::Hotkey { id });
+                Ok(Reply::Done)
+            }
             Command::JobStatus => Ok(Reply::Job(self.scan.state())),
             Command::WaitJob { time } => {
                 let state = self.scan.wait(time);
@@ -1300,21 +1493,21 @@ impl Session {
     /// What the command would do now. Some of them also change code of the game, depending on what is there and on
     /// what is on; [`Command::effect`] knows only the command.
     pub fn effect(&self, command: &Command) -> Effect {
-        let scripts = |which: &dyn Fn(Key) -> bool| self.scripts.enabled.iter().any(|e| which(e.key));
-        let last_is_code = || self.history.last().is_some_and(|h| h.patch.is_some());
+        let scripts = |which: &dyn Fn(Key) -> bool| self.scripts.entries().any(which);
+        let last_is_code = || self.last_write().is_some_and(|at| self.history[at].patch.is_some());
         let injects = match command {
             Command::RemoveEntry { key } => {
                 let inside = self.with_children(*key);
                 scripts(&|key| inside.contains(&key))
             }
-            Command::UndoLast if self.table.last_edit() > self.written.last().copied() => {
+            Command::UndoLast if self.table.last_edit() > self.last_written() => {
                 let left = self.table.keys_after_undo();
                 scripts(&|key| !left.contains(&key))
             }
             Command::Undo | Command::UndoAnyway | Command::UndoLast => last_is_code(),
             // Everything that was changed in the game before goes back.
             Command::Attach { .. } => {
-                scripts(&|_| true)
+                !self.scripts.enabled.is_empty()
                     || self.history.iter().any(|h| h.patch.is_some())
                     || self.speed.as_ref().is_some_and(Speed::is_on)
             }
@@ -1375,6 +1568,10 @@ impl Session {
         if let Some(target) = &self.target {
             self.pointers.attached(&target.game(), &self.scan);
         }
+        self.lua.speed = false;
+        if self.lua.is_running() {
+            self.lua.push(Request::Opened(self.lua_opened()));
+        }
         Ok(Reply::Attached { bits })
     }
 
@@ -1402,7 +1599,32 @@ impl Session {
         Ok(Reply::Done)
     }
 
+    /// The last write that undo is about. While Lua runs, what it writes is not what the user wants back.
+    fn last_write(&self) -> Option<usize> {
+        self.history.iter().rposition(|h| h.origin == Origin::User || !self.lua.is_running())
+    }
+
+    fn last_written(&self) -> Option<u64> {
+        self.last_write().map(|at| self.written[at])
+    }
+
     fn remember(&mut self, entry: HistoryEntry) {
+        if entry.origin == Origin::Lua {
+            // A script may write the same value ten times a second. The first original bytes are what counts.
+            let same = |h: &&mut HistoryEntry| {
+                h.origin == Origin::Lua && h.addr == entry.addr && h.after.len() == entry.after.len()
+            };
+            if let Some(known) = self.history.iter_mut().rev().find(same) {
+                known.after = entry.after;
+                return;
+            }
+            if self.history.iter().filter(|h| h.origin == Origin::Lua).count() >= MAX_LUA_WRITES
+                && let Some(at) = self.history.iter().position(|h| h.origin == Origin::Lua)
+            {
+                self.history.remove(at);
+                self.written.remove(at);
+            }
+        }
         self.history.push(entry);
         let now = self.tick();
         self.written.push(now);
@@ -1490,6 +1712,21 @@ impl Session {
 
     /// What is wrong in the script itself, whatever the game.
     fn script_problems(&self, text: &str) -> Vec<Problem> {
+        if stopar_table::contains_lua(text) {
+            // What Lua adds is not known, so only the rest is checked, and only whether it can be read.
+            let mut out = Expanded::default();
+            for enable in [true, false] {
+                for piece in stopar_asm::pieces(text, enable) {
+                    if let Piece::Text { line, text } = piece {
+                        out.push(line, &text);
+                    }
+                }
+            }
+            let problems = Script::parse(&out.text).err().unwrap_or_default();
+            let mut problems = out.place(problems);
+            problems.dedup();
+            return problems;
+        }
         let bits = self.target.as_ref().map(|t| memory::asm_bits(t.bits));
         let check = |script: Script| match bits {
             Some(bits) => script.check(bits),
@@ -1508,12 +1745,25 @@ impl Session {
     }
 
     /// What turning a script on or off needs, for [`Job::prepare`] on any thread. `None` if it is done already.
-    pub(crate) fn script_job(&mut self, command: &Command) -> Result<Option<Job>, Error> {
+    pub(crate) fn script_job(&mut self, origin: Origin, command: &Command) -> Result<Option<Job>, Error> {
         self.settle();
+        let by_lua = origin == Origin::Lua;
+        if by_lua && !self.lua_may(command) {
+            return Err(Error::UserOnly);
+        }
         let (key, enable) = match command {
-            Command::EnableScript { key } => (*key, true),
-            Command::DisableScript { key } => (*key, false),
+            Command::EnableScript { key } => (Owner::Entry(*key), true),
+            Command::DisableScript { key } => (Owner::Entry(*key), false),
+            Command::RunText { id, .. } => (Owner::Lua(*id), true),
+            Command::EndText { id, .. } => (Owner::Lua(*id), false),
             _ => return Err(Error::Internal),
+        };
+        // Until the host runs it, its Lua is something that has failed.
+        let expanded = |source: &str| {
+            let is_lua = |p: &Piece| !matches!(p, Piece::Text { .. });
+            let first = stopar_asm::pieces(source, enable).into_iter().find(is_lua)?;
+            let (Piece::Text { line, .. } | Piece::Block { line, .. } | Piece::Call { line, .. }) = first;
+            Some(Err(vec![Problem { line, text: "Lua does not run".into() }]))
         };
         if self.scripts.is_on(key) == enable {
             return Ok(None);
@@ -1521,16 +1771,35 @@ impl Session {
         let view = self.view()?;
         if let Some(on) = self.scripts.enabled.iter().find(|e| e.key == key) {
             // What was turned on is what has to be turned off, even if the text has changed since.
-            let (name, source, known) = (on.name.clone(), on.source.clone(), on.known.clone());
+            let (name, mut source, known) = (on.name.clone(), on.source.clone(), on.known.clone());
+            // Lua gives the text for the end again, and it may be another one.
+            if let Command::EndText { text, .. } = command {
+                source = text.clone();
+            }
             // Patterns in this part may be in the memory of the script.
-            return Ok(Some(Job { key, name, source, enable, known, view: View { hidden: Vec::new(), ..view } }));
+            let view = View { hidden: Vec::new(), ..view };
+            return Ok(Some(Job { key, name, expanded: expanded(&source), source, enable, by_lua, known, view }));
         }
-        let source = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
-        if !self.allowed.has(&source) {
-            return Err(Error::NotAllowed);
-        }
-        let name = self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default();
-        Ok(Some(Job { key, name, source, enable, known: Default::default(), view }))
+        let (name, source) = match (key, command) {
+            (Owner::Entry(key), _) => {
+                let source = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
+                // The permission for Lua covers what it turns on.
+                if !by_lua && !self.is_allowed(&source) {
+                    let lua = stopar_table::contains_lua(&source);
+                    return Err(if lua { Error::LuaNotAllowed } else { Error::NotAllowed });
+                }
+                (self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default(), source)
+            }
+            (_, Command::RunText { text, .. }) => {
+                if self.scripts.enabled.iter().filter(|e| matches!(e.key, Owner::Lua(_))).count() >= MAX_TEXTS {
+                    return Err(Error::Lua("too many scripts from autoAssemble are on".into()));
+                }
+                ("autoAssemble".into(), text.clone())
+            }
+            _ => return Err(Error::Internal),
+        };
+        let expanded = expanded(&source);
+        Ok(Some(Job { key, name, source, expanded, enable, by_lua, known: Default::default(), view }))
     }
 
     /// The second half of turning a script on or off.
@@ -1538,7 +1807,10 @@ impl Session {
         let (key, enable) = (prepared.job.key, prepared.job.enable);
         // The game, the table or the script may be another one since the script was prepared.
         let same_game = self.target.as_ref().is_some_and(|t| Arc::ptr_eq(&t.memory, &prepared.job.view.memory));
-        let same_text = !enable || self.table.table.script(key).as_ref() == Some(&prepared.job.source);
+        let same_text = match key {
+            Owner::Entry(key) if enable => self.table.table.script(key).as_ref() == Some(&prepared.job.source),
+            _ => true,
+        };
         if !same_game || !same_text || self.scripts.is_on(key) == enable {
             return Err(Error::ScriptChanged);
         }
@@ -1548,14 +1820,16 @@ impl Session {
         if let (Some(target), Ok(maps)) = (&mut self.target, maps::read(pid)) {
             target.maps = (Instant::now(), Arc::new(maps));
         }
-        match &result {
-            Ok(_) => {
-                self.scripts.failed.remove(&key);
-                if enable {
-                    self.allowed.used(&source);
+        if let Owner::Entry(key) = key {
+            match &result {
+                Ok(_) => {
+                    self.scripts.failed.remove(&key);
+                    if enable {
+                        self.allowed.used(&source);
+                    }
                 }
+                Err(e) => drop(self.scripts.failed.insert(key, e.to_string())),
             }
-            Err(e) => drop(self.scripts.failed.insert(key, e.to_string())),
         }
         result
     }
@@ -1585,15 +1859,226 @@ impl Session {
 
     /// Turns off scripts, for example because their entries are to disappear.
     fn disable_all(&mut self, which: impl Fn(Key) -> bool) -> Result<(), Error> {
-        let keys: Vec<Key> = self.scripts.enabled.iter().map(|e| e.key).filter(|key| which(*key)).collect();
+        let keys: Vec<Key> = self.scripts.entries().filter(|key| which(*key)).collect();
         for key in keys {
-            if !self.target()?.memory.is_alive() {
-                self.scripts.enabled.retain(|e| e.key != key);
-            } else if let Some(job) = self.script_job(&Command::DisableScript { key })? {
-                self.finish_script(job.prepare())?;
-            }
+            self.disable_now(Owner::Entry(key))?;
         }
         Ok(())
+    }
+
+    /// Turns a script off here and now, without Lua. Returns what the user should know about it.
+    fn disable_now(&mut self, owner: Owner) -> Result<Vec<String>, Error> {
+        if !self.target()?.memory.is_alive() {
+            self.scripts.enabled.retain(|e| e.key != owner);
+            return Ok(Vec::new());
+        }
+        let command = match owner {
+            Owner::Entry(key) => Command::DisableScript { key },
+            // Its own text, which may have `[DISABLE]`.
+            Owner::Lua(id) => {
+                let text = self.scripts.enabled.iter().find(|e| e.key == owner).map(|e| e.source.clone());
+                Command::EndText { id, text: text.unwrap_or_default() }
+            }
+        };
+        let Some(job) = self.script_job(Origin::User, &command)? else { return Ok(Vec::new()) };
+        match self.finish_script(job.prepare())? {
+            Reply::Disabled(notes) => Ok(notes),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    // Lua
+
+    /// Whether the user was told that scripts can do this. It is asked only for what adds code to the game.
+    fn lua_may(&self, command: &Command) -> bool {
+        match command {
+            Command::SetSpeed { .. } => self.lua.may(Ability::Speed),
+            Command::EnableScript { .. }
+            | Command::DisableScript { .. }
+            | Command::RunText { .. }
+            | Command::EndText { .. }
+            | Command::RemoveEntry { .. } => self.lua.may(Ability::Code),
+            _ => false,
+        }
+    }
+
+    /// Whether a script may run without another question.
+    fn is_allowed(&self, text: &str) -> bool {
+        self.allowed.has(text) || self.lua.covered.contains(text)
+    }
+
+    fn has_scripts(&self) -> bool {
+        self.table.table.entries().iter().any(|e| matches!(e.kind, EntryKind::Script { .. }))
+    }
+
+    fn lua_question(&self) -> LuaQuestion {
+        let scripts = lua::scripts(&self.table.table);
+        let mark = allowed::mark_of_table(self.table.table.source());
+        LuaQuestion {
+            uses: lua::uses(&scripts, self.has_scripts()),
+            remembered: self.allowed.has_mark(&mark),
+            scripts,
+            mark,
+        }
+    }
+
+    fn lua_opened(&self) -> Option<stopar_lua::protocol::Opened> {
+        let target = self.target.as_ref()?;
+        let (pid, name) = (target.details.pid, target.places.program().map(|m| m.name));
+        let name = name.unwrap_or_else(|| target.details.file.clone());
+        Some(stopar_lua::protocol::Opened { pid, name, wide: target.bits == Bits::B64 })
+    }
+
+    /// The script of an entry has changed under a permission that covers it, by the hand of the user.
+    fn cover(&mut self, key: Key) {
+        let Some(text) = self.table.table.script(key) else { return };
+        self.lua.covered.insert(text.clone());
+        let mut scripts = lua::scripts(&self.table.table);
+        scripts.retain(|s| s.entry == Some(key));
+        let more = lua::uses(&scripts, self.has_scripts());
+        lua::extend(&mut self.lua.board().uses, more);
+    }
+
+    /// The user has answered the question. Nothing runs if the table is another one than what they saw.
+    pub(crate) fn run_lua(&mut self, mark: &str, remember: bool, answer: Answer) {
+        let question = self.lua_question();
+        if question.mark != mark {
+            return answer(Err(Error::ScriptChanged));
+        }
+        self.stop_lua();
+        self.allowed.add_mark(question.mark, remember);
+        self.lua.consented = true;
+        self.lua.covered = question.scripts.iter().map(|s| s.text.clone()).collect();
+        self.start_lua(question.uses, answer);
+    }
+
+    fn start_lua(&mut self, uses: LuaUses, answer: Answer) {
+        let table = self.table.table.lua().filter(|_| self.lua.consented);
+        self.lua.start(table, self.table.table.form_names(), self.lua_opened(), uses, answer);
+    }
+
+    /// Whether turning the entry on or off needs Lua, because it is in the script or because it waits for that.
+    pub(crate) fn needs_lua(&self, command: &Command) -> bool {
+        let (key, on) = match command {
+            Command::EnableScript { key } | Command::Freeze { key, on: true } => (*key, true),
+            Command::DisableScript { key } | Command::Freeze { key, on: false } => (*key, false),
+            _ => return false,
+        };
+        let is_script = !matches!(command, Command::Freeze { .. });
+        let board = self.lua.board();
+        if board.watched.get(&key).is_some_and(|(up, down)| if on { *up } else { *down })
+            || is_script && !board.commands.is_empty()
+        {
+            return true;
+        }
+        drop(board);
+        let enabled = self.scripts.enabled.iter().find(|e| e.key == Owner::Entry(key)).map(|e| e.source.clone());
+        let text = if is_script { enabled.or_else(|| self.table.table.script(key)) } else { None };
+        text.is_some_and(|text| stopar_asm::pieces(&text, on).iter().any(|p| !matches!(p, Piece::Text { .. })))
+    }
+
+    /// Passes the wish of the user on to Lua, which is started for it. Returns the answer if Lua has no part in it.
+    pub(crate) fn toggle_with_lua(&mut self, command: &Command, answer: Answer) -> Option<Answer> {
+        if !self.needs_lua(command) {
+            return Some(answer);
+        }
+        let (key, on) = match command {
+            Command::EnableScript { key } | Command::Freeze { key, on: true } => (*key, true),
+            Command::DisableScript { key } | Command::Freeze { key, on: false } => (*key, false),
+            _ => return Some(answer),
+        };
+        if on && let Some(text) = self.table.table.script(key) {
+            if !self.is_allowed(&text) {
+                let lua = stopar_table::contains_lua(&text);
+                answer(Err(if lua { Error::LuaNotAllowed } else { Error::NotAllowed }));
+                return None;
+            }
+            let mut scripts = lua::scripts(&self.table.table);
+            let consented = self.lua.consented;
+            scripts.retain(|s| consented || s.entry == Some(key));
+            let uses = lua::uses(&scripts, self.has_scripts());
+            if self.lua.is_running() {
+                lua::extend(&mut self.lua.board().uses, uses);
+            } else {
+                self.start_lua(uses, Box::new(|_| {}));
+            }
+        }
+        if !self.lua.is_running() {
+            return Some(answer);
+        }
+        self.lua.push(Request::Toggle { key, on, answer, since: Instant::now() });
+        None
+    }
+
+    pub(crate) fn entries(&self) -> Arc<Vec<Entry>> {
+        self.table.table.shared_entries()
+    }
+
+    pub(crate) fn is_lua(&self, run: u64) -> bool {
+        self.lua.is(run)
+    }
+
+    pub(crate) fn connect(&mut self, queue: std::sync::mpsc::Sender<worker::Message>) {
+        self.lua.link = Some(queue);
+    }
+
+    /// What is needed to look for a pattern, for any thread.
+    pub(crate) fn search(
+        &self,
+        pattern: String,
+        module: Option<String>,
+        protection: String,
+        align: Option<(u8, String)>,
+        most: usize,
+    ) -> Result<Search, Error> {
+        let view = View { hidden: Vec::new(), ..self.view()? };
+        Ok(Search { view, pattern, module, protection, align, most })
+    }
+
+    /// The process with Lua has ended by itself.
+    pub(crate) fn lua_ended(&mut self, run: u64, why: Option<String>) {
+        if !self.lua.is(run) {
+            return;
+        }
+        self.stop_lua();
+        if let Some(why) = why {
+            let kind = if why.ends_with("ended itself.") { LineKind::Note } else { LineKind::Error };
+            self.lua.board().say(kind, table::capitalized(&why));
+        }
+    }
+
+    /// Ends Lua and all that it holds in the game. Returns whether it ran.
+    fn stop_lua(&mut self) -> bool {
+        if !self.lua.end() {
+            return false;
+        }
+        if let Some(target) = &self.target {
+            target.freezer.release_strict();
+        }
+        // The last one first, because it may build on those before it.
+        let owned: Vec<(Owner, String)> =
+            self.scripts.enabled.iter().rev().filter(|e| e.by_lua).map(|e| (e.key, e.name.clone())).collect();
+        for (owner, name) in owned {
+            match self.disable_now(owner) {
+                Ok(notes) => notes.iter().for_each(|note| {
+                    self.lua.board().say(LineKind::Note, format!("“{name}” is off. {note}"));
+                }),
+                Err(e) => self.lua.board().say(LineKind::Error, format!("“{name}” is still on: {e}")),
+            }
+        }
+        if std::mem::take(&mut self.lua.speed)
+            && let Some(speed) = self.speed.as_mut().filter(|s| s.is_on())
+        {
+            speed.stop();
+        }
+        true
+    }
+
+    fn forget_lua(&mut self) {
+        self.lua.forget();
+        if let Some(target) = &self.target {
+            target.places.keep_symbols(|s| s.owner != Some(Owner::Lua(0)));
+        }
     }
 
     /// After its crash everything the helper changed is as before, so there is nothing to undo.
@@ -1604,7 +2089,9 @@ impl Session {
             self.written.retain(|_| keep.next().unwrap_or(true));
             self.history.retain(|h| h.patch.is_none());
             for script in std::mem::take(&mut self.scripts.enabled) {
-                self.scripts.failed.insert(script.key, "turned off, because the helper has ended".into());
+                if let Owner::Entry(key) = script.key {
+                    self.scripts.failed.insert(key, "turned off, because the helper has ended".into());
+                }
                 if let Some(target) = &self.target {
                     target.places.keep_symbols(|s| s.owner != Some(script.key));
                 }
@@ -1665,13 +2152,14 @@ impl Session {
     }
 
     fn undo(&mut self, anyway: bool) -> Result<Undone, Error> {
-        let entry = self.history.last().ok_or(Error::NothingToUndo)?;
+        let at = self.last_write().ok_or(Error::NothingToUndo)?;
+        let entry = &self.history[at];
         let addr = entry.addr;
         if let Some(patch) = entry.patch {
             let client = self.helper.as_mut().ok_or(Error::Internal)?;
             client.revert(patch).map_err(|e| self.helper_failed(e))?;
-            self.history.pop();
-            self.written.pop();
+            self.history.remove(at);
+            self.written.remove(at);
             return Ok(Undone::Write { addr });
         }
         let target = self.target()?;
@@ -1681,8 +2169,8 @@ impl Session {
             }
             Ok(target.memory.write(addr, &entry.before)?)
         })?;
-        self.history.pop();
-        self.written.pop();
+        self.history.remove(at);
+        self.written.remove(at);
         Ok(Undone::Write { addr })
     }
 
@@ -1749,7 +2237,7 @@ impl Session {
         let mut values =
             self.table.values(keys, &target.places, |addr, len| read(&target.memory, &maps, addr, len), &frozen);
         for value in &mut values {
-            if self.scripts.is_on(value.key) && target.memory.is_alive() {
+            if self.scripts.is_on(Owner::Entry(value.key)) && target.memory.is_alive() {
                 (value.live, value.frozen) = (Live::Enabled, true);
             } else if let Some(why) = self.scripts.failed.get(&value.key) {
                 value.live = Live::Problem(table::capitalized(why));

@@ -6,7 +6,7 @@ use crate::{
     window::{Main, Subject},
 };
 use gpui_kit::{prelude::*, *};
-use stopar_app::{Entry, EntryKind, Live, ValueKind, Watching, core::Kind, unsupported};
+use stopar_app::{Entry, EntryKind, Live, ValueKind, Watching, core::Kind};
 
 fn section() -> Div {
     column().flex_shrink_0().p(px(12.)).border_b_1().border_color(rgb(LINE))
@@ -48,7 +48,7 @@ impl Main {
                     .child(mono(value.clone()).flex_1().text_right())
             }))
         });
-        let reason = entry.as_ref().and_then(|e| unsupported(&e.kind));
+        let reason = entry.as_ref().and_then(|e| self.table.as_ref()?.unsupported(e));
         let problem = entry.as_ref().and_then(|e| match &self.values.get(&e.key)?.live {
             Live::Problem(text) => Some(text.clone()),
             _ => None,

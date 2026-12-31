@@ -395,7 +395,7 @@ fn a_hook_must_end_with_an_instruction() {
 fn problems_have_lines() {
     let game = game64();
     for (source, line, text) in [
-        ("[ENABLE]\n{$lua}\nx = 1\n{$asm}\nnop", 2, "Lua is not supported yet"),
+        ("[ENABLE]\n{$lua}\nx = 1\n{$asm}\nnop", 2, "Lua has to run first"),
         ("{$c}\nint x;", 1, "C code is not supported"),
         (
             "[ENABLE]\n\ncreatethread(x)",
@@ -403,7 +403,7 @@ fn problems_have_lines() {
             "the command createthread is not supported: a crash of the new thread would end the game",
         ),
         ("[ENABLE]\nAAShowText(hello)", 2, "the command aashowtext is not supported"),
-        ("luacall(x())", 1, "Lua is not supported yet"),
+        ("luacall(x())", 1, "Lua has to run first"),
         ("nop", 1, "an address is missing before this line, for example the name of the memory and a colon"),
         ("aobscan(a,12 34 56 78)", 1, "the pattern was not found"),
         ("aobscan(a,CC CC CC)", 1, "the pattern is in more places, so it is not clear which one is meant"),

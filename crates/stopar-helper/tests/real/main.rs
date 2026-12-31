@@ -3,6 +3,7 @@
 //! What cannot run here is listed as `ignored`, with the reason in its name.
 
 mod checks;
+mod lua;
 mod pointers;
 mod rig;
 mod root;
@@ -109,6 +110,13 @@ fn trials() -> Vec<Trial> {
         each("speed_with_scripts", foreign, speed::with_scripts);
         each("speed_killed_at_any_moment", foreign, speed::killed_at_any_moment);
         each("speed_of_a_silent_program", foreign, speed::of_a_silent_program);
+        each("lua_reads_writes_and_finds", foreign, lua::reads_writes_and_finds);
+        each("lua_works_with_the_table", foreign, lua::works_with_the_table);
+        each("lua_turns_scripts_on", foreign, lua::turns_scripts_on);
+        each("lua_changes_the_speed", foreign, lua::changes_the_speed);
+        each("lua_asks_first", foreign, lua::asks_first);
+        each("lua_can_be_stopped", foreign, lua::can_be_stopped);
+        each("lua_killed_leaves_nothing", foreign, lua::killed_leaves_nothing);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);

@@ -7,7 +7,7 @@
 
 use crate::{
     memory::asm_bits,
-    places::{Places, Symbol},
+    places::{Owner, Places, Symbol},
     selection::is_device,
 };
 use memchr::memmem;
@@ -21,7 +21,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use stopar_asm::{Alloc, Area, Chunk, Game, Known, Linked, Pattern, Problem, Resolved, Script};
+use stopar_asm::{Alloc, Area, Chunk, Expanded, Game, Known, Linked, Pattern, Problem, Resolved, Script};
 use stopar_helper::{
     Client,
     protocol::{Change, FailKind, MAX_ALLOC, MAX_CHANGE, MAX_CHANGES, MAX_PATCH},
@@ -174,10 +174,15 @@ impl Game for View {
 
 /// What has to be done for one script, on any thread. It changes nothing.
 pub(crate) struct Job {
-    pub key: Key,
+    pub key: Owner,
     pub name: String,
+    /// The text as it is in the table.
     pub source: String,
+    /// What Lua has made of it, or why it could not. `None` for a script without Lua.
+    pub expanded: Option<Result<Expanded, Vec<Problem>>>,
     pub enable: bool,
+    /// Lua turns it on, so it goes off together with Lua.
+    pub by_lua: bool,
     /// Names from enabling, for the other part.
     pub known: Known,
     pub view: View,
@@ -186,12 +191,26 @@ pub(crate) struct Job {
 /// A script that has been checked for this game.
 pub(crate) struct Prepared {
     pub job: Job,
+    /// Lines of the original script for those of the translated one.
+    place: Expanded,
     pub resolved: Result<Resolved, Vec<Problem>>,
 }
 
 impl Job {
-    pub fn prepare(self) -> Prepared {
-        let resolved = Script::parse(&self.source).and_then(|script| {
+    pub fn prepare(mut self) -> Prepared {
+        let expanded = self.expanded.take().unwrap_or_else(|| Ok(Expanded::plain(&self.source)));
+        let (place, resolved) = match expanded {
+            Err(problems) => return Prepared { place: Expanded::default(), resolved: Err(problems), job: self },
+            Ok(expanded) => {
+                let resolved = self.resolve(&expanded.text).map_err(|problems| expanded.place(problems));
+                (expanded, resolved)
+            }
+        };
+        Prepared { job: self, place, resolved }
+    }
+
+    fn resolve(&self, text: &str) -> Result<Resolved, Vec<Problem>> {
+        Script::parse(text).and_then(|script| {
             let resolved = script.resolve(self.enable, &self.known, &self.view)?;
             // A trial with memory where it could be. Everything that can go wrong has to show up now.
             let hint = resolved.hint(&self.view).or_else(|| Some(self.view.places.program()?.base));
@@ -202,8 +221,7 @@ impl Job {
             }
             resolved.link(&known, &self.view)?;
             Ok(resolved)
-        });
-        Prepared { job: self, resolved }
+        })
     }
 }
 
@@ -217,7 +235,8 @@ pub(crate) struct Replaced {
 
 /// A script that is on.
 pub(crate) struct Enabled {
-    pub key: Key,
+    pub key: Owner,
+    pub by_lua: bool,
     pub name: String,
     pub source: String,
     /// The number of its changes in the helper.
@@ -283,8 +302,37 @@ pub(crate) fn when_free<T>(mut attempt: impl FnMut() -> stopar_helper::Result<T>
 }
 
 impl Scripts {
-    pub fn is_on(&self, key: Key) -> bool {
+    pub fn is_on(&self, key: Owner) -> bool {
         self.enabled.iter().any(|e| e.key == key)
+    }
+
+    /// Entries of the table that are on.
+    pub fn entries(&self) -> impl Iterator<Item = Key> + '_ {
+        self.enabled.iter().filter_map(|e| if let Owner::Entry(key) = e.key { Some(key) } else { None })
+    }
+
+    /// Lua often changes the same code again, for example to put it back. The later change then replaces the
+    /// earlier one, if it covers all of it.
+    fn take_over(&mut self, chunks: &[Chunk], client: &mut Client) -> Result<(), Failed> {
+        let overlaps = |r: &Replaced| {
+            chunks.iter().any(|c| c.range().start < r.addr + r.original.len() as u64 && r.addr < c.range().end)
+        };
+        let covered = |r: &Replaced| {
+            chunks.iter().any(|c| c.range().start <= r.addr && r.addr + r.original.len() as u64 <= c.range().end)
+        };
+        while let Some(at) =
+            self.enabled.iter().position(|e| matches!(e.key, Owner::Lua(_)) && e.replaced.iter().any(overlaps))
+        {
+            if !self.enabled[at].replaced.iter().all(covered) {
+                return Err(Failed::Taken);
+            }
+            if let Some(patch) = self.enabled[at].patch {
+                when_free(|| client.revert(patch))?;
+            }
+            // Its memory stays, because names may still lead there.
+            self.enabled.remove(at);
+        }
+        Ok(())
     }
 
     /// Memory of all scripts that are on.
@@ -294,10 +342,13 @@ impl Scripts {
 
     /// Makes all changes of a script, or none.
     pub fn enable(&mut self, prepared: Prepared, client: &mut Client) -> Result<(), Failed> {
-        let Prepared { job, resolved } = prepared;
+        let Prepared { job, place, resolved } = prepared;
         let resolved = resolved.map_err(Failed::Problems)?;
         let mut blocks = Vec::new();
-        let result = self.make(&job, &resolved, client, &mut blocks);
+        let result = self.make(&job, &resolved, client, &mut blocks).map_err(|e| match e {
+            Failed::Problems(problems) => Failed::Problems(place.place(problems)),
+            e => e,
+        });
         match result {
             Ok(mut enabled) => {
                 enabled.memory = blocks.iter().filter(|(_, shared)| !shared).map(|(r, _)| r.clone()).collect();
@@ -375,11 +426,15 @@ impl Scripts {
         let mut replaced = Vec::new();
         let mut changes = Vec::new();
         let fresh: Vec<Range<u64>> = blocks.iter().map(|(r, _)| r.clone()).collect();
+        let from_lua = matches!(job.key, Owner::Lua(_));
+        if from_lua {
+            self.take_over(&linked.chunks, client)?;
+        }
         for chunk in &linked.chunks {
             if fresh.iter().any(|b| b.contains(&chunk.addr)) {
                 // Nobody uses it yet.
                 view.memory.write(chunk.addr, &chunk.bytes)?;
-            } else {
+            } else if !from_lua || view.read(chunk.addr, chunk.bytes.len()).as_ref() != Some(&chunk.bytes) {
                 replace(chunk, view, &mut changes, &mut replaced)?;
             }
         }
@@ -409,6 +464,7 @@ impl Scripts {
         let allocated = resolved.allocs.iter().filter(|a| !a.global).map(|a| a.name.clone()).collect();
         Ok(Enabled {
             key: job.key,
+            by_lua: job.by_lua,
             name: job.name.clone(),
             source: job.source.clone(),
             patch,
@@ -423,12 +479,13 @@ impl Scripts {
     /// Puts the bytes of the game back and does what `[DISABLE]` says besides. Returns what the user should
     /// know about it.
     pub fn disable(&mut self, prepared: Prepared, client: Option<&mut Client>) -> Result<Vec<String>, Failed> {
-        let Prepared { job, resolved } = prepared;
+        let Prepared { job, place, resolved } = prepared;
         let Some(at) = self.enabled.iter().position(|e| e.key == job.key) else { return Ok(Vec::new()) };
         let view = &job.view;
         let mut notes = Vec::new();
         // Before anything is put back: `[DISABLE]` may read the bytes that enabling has left.
-        let linked = match resolved.and_then(|r| r.link(&Known::new(), view)) {
+        let link = |r: Resolved| r.link(&Known::new(), view).map_err(|problems| place.place(problems));
+        let linked = match resolved.and_then(link) {
             Ok(linked) => linked,
             Err(problems) => {
                 let Problem { line, text } =

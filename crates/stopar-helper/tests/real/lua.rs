@@ -1,0 +1,636 @@
+//! Lua from tables on a running program: what it reads and writes, scripts it turns on, consent, stopping it in the
+//! middle, and `kill -9` of its process and of Stopar.
+
+use crate::{
+    checks::{
+        Outcome, code, code_unchanged, ensure, hp_falls, kill, next_line, runs, site_is_original, spawn_role,
+        wait_until,
+    },
+    rig::{HELPER, Kind, Options, Platform, Rig, Via, tmp},
+    table::config,
+};
+use libtest_mimic::Failed;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::mpsc::channel,
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use stopar_app::{
+    Ability, Command, Config, Error, Key, LineKind, Live, LuaInfo, LuaQuestion, LuaState, Origin, Reply, SpeedState,
+    Status, TableInfo, Worker,
+};
+use stopar_target::process;
+
+/// Built together with the helper, because all programs of the workspace are.
+fn lua() -> PathBuf {
+    let path = Path::new(HELPER).with_file_name("stopar-lua");
+    assert!(path.is_file(), "{} is missing, build it with cargo build --workspace", path.display());
+    path
+}
+
+fn lua_config(id: &str) -> Config {
+    Config { lua: lua(), ..config(id) }
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// A value entry, or a script when there is one.
+struct Item<'a> {
+    name: &'a str,
+    address: String,
+    kind: &'a str,
+    script: Option<String>,
+}
+
+fn value<'a>(name: &'a str, address: u64, kind: &'a str) -> Item<'a> {
+    Item { name, address: format!("{address:X}"), kind, script: None }
+}
+
+fn script(name: &str, text: impl Into<String>) -> Item<'_> {
+    Item { name, address: String::new(), kind: "", script: Some(text.into()) }
+}
+
+fn table(lua: &str, items: &[Item]) -> String {
+    let entries: String = items
+        .iter()
+        .enumerate()
+        .map(|(id, item)| {
+            let inside = match &item.script {
+                Some(text) => format!(
+                    "<VariableType>Auto Assembler Script</VariableType><AssemblerScript>{}</AssemblerScript>",
+                    escape(text)
+                ),
+                None => {
+                    format!("<VariableType>{}</VariableType><Address>{}</Address>", item.kind, item.address)
+                }
+            };
+            format!("<CheatEntry><ID>{id}</ID><Description>\"{}\"</Description>{inside}</CheatEntry>\n", item.name)
+        })
+        .collect();
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<CheatTable>\n<CheatEntries>\n{entries}</CheatEntries>\n\
+         <LuaScript>{}</LuaScript>\n</CheatTable>\n",
+        escape(lua)
+    )
+}
+
+struct Player {
+    rig: Rig,
+    worker: Worker,
+    file: PathBuf,
+}
+
+impl Player {
+    fn start(kind: Kind, options: Options) -> Result<Self, Failed> {
+        let via = if kind.platform == Platform::Proton { Via::Test } else { Via::Namespace };
+        let rig = Rig::start(kind, via, options);
+        let worker = Worker::start(lua_config(&rig.id));
+        let file = tmp().join(&rig.id).join("table.CT");
+        let player = Self { rig, worker, file };
+        player.run(Command::Attach { pid: player.rig.pid })?;
+        Ok(player)
+    }
+
+    fn ask(&self, command: Command) -> Result<Reply, Error> {
+        ask(&self.worker, command)
+    }
+
+    fn run(&self, command: Command) -> Outcome {
+        let what = format!("{command:?}");
+        self.ask(command).map(drop).map_err(|e| format!("{what}: {e}").into())
+    }
+
+    fn addr(&self, name: &str) -> u64 {
+        self.rig.addr(name)
+    }
+
+    fn open(&self, lua: &str, items: &[Item]) -> Outcome {
+        fs::write(&self.file, table(lua, items))?;
+        self.run(Command::OpenTable { path: self.file.clone() })
+    }
+
+    fn question(&self) -> Result<LuaQuestion, Failed> {
+        match self.ask(Command::LuaQuestion)? {
+            Reply::Question(question) => Ok(*question),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    fn allow(&self) -> Outcome {
+        let mark = self.question()?.mark;
+        self.run(Command::RunLua { mark, remember: false })
+    }
+
+    /// Opens a table with this script and lets it run up to `done`.
+    fn play(&self, lua: &str, items: &[Item]) -> Result<Vec<String>, Failed> {
+        self.open(&format!("{lua}\nprint('done')"), items)?;
+        self.allow()?;
+        self.printed("done")
+    }
+
+    fn info(&self) -> Result<LuaInfo, Failed> {
+        match self.ask(Command::LuaInfo)? {
+            Reply::Lua(info) => Ok(info),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    /// Waits for a line and returns all before it. An error in a script ends the wait.
+    fn printed(&self, last: &str) -> Result<Vec<String>, Failed> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let info = self.info()?;
+            let bad = info.lines.iter().find(|l| l.kind == LineKind::Error);
+            ensure!(bad.is_none(), "{:?}", info.lines);
+            if let Some(at) = info.lines.iter().position(|l| l.text == last) {
+                return Ok(info.lines[..at].iter().map(|l| l.text.clone()).collect());
+            }
+            ensure!(Instant::now() < deadline, "{last} did not come: {:?}", info.lines);
+            sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits for an error that contains the text.
+    fn fails_with(&self, text: &str) -> Outcome {
+        let found = || {
+            let lines = self.info().map(|i| i.lines).unwrap_or_default();
+            lines.iter().any(|l| l.kind == LineKind::Error && l.text.contains(text))
+        };
+        wait_until(text, found).map_err(|_| format!("{text} did not come: {:?}", self.info().map(|i| i.lines)).into())
+    }
+
+    fn table(&self) -> Result<TableInfo, Failed> {
+        match self.ask(Command::TableInfo)? {
+            Reply::Table(info) => Ok(info),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    fn key(&self, name: &str) -> Result<Key, Failed> {
+        let table = self.table()?;
+        Ok(table.entries.iter().find(|e| e.description == name).ok_or(format!("no entry {name}"))?.key)
+    }
+
+    fn live(&self, name: &str) -> Result<(Live, bool), Failed> {
+        match self.ask(Command::EntryValues { keys: vec![self.key(name)?] })? {
+            Reply::Values(mut all) => all.pop().map(|v| (v.live, v.frozen)).ok_or_else(|| "no value".into()),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    fn hp(&self) -> Result<u32, Failed> {
+        Ok(self.rig.mem.read_u32(self.addr("hp"))?)
+    }
+
+    fn hp_stays(&self) -> Outcome {
+        self.ticks(3)?;
+        let before = self.hp()?;
+        self.ticks(12)?;
+        ensure!(self.hp()? == before, "HP still falls");
+        Ok(())
+    }
+
+    fn ticks(&self, count: u64) -> Outcome {
+        let ticks = || self.rig.mem.read_u64(self.addr("ticks"));
+        let now = ticks()?;
+        wait_until("ticks", || ticks().is_ok_and(|n| n > now + count))
+    }
+}
+
+fn ask(worker: &Worker, command: Command) -> Result<Reply, Error> {
+    let (sender, receiver) = channel();
+    worker.send(Origin::User, command, move |reply| drop(sender.send(reply)));
+    receiver.recv_timeout(Duration::from_secs(60)).unwrap_or(Err(Error::Internal))
+}
+
+pub fn reads_writes_and_finds(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let hex = |name: &str| format!("0x{:X}", p.addr(name));
+    let text = |name: &str| format!("'{:X}'", p.addr(name));
+    let module = p.rig.mem.pid();
+    let script = [
+        // Values the program has from the start, by numbers and by texts.
+        format!("print(readByte({}), readSmallInteger({}), readSmallInteger({}, true))", hex("byte"), hex("short"), hex("short")),
+        format!("print(string.format('%X', readQword({})), readDouble({}))", hex("long"), text("double")),
+        format!("print(readInteger({}), readFloat({}))", hex("health_int"), text("health")),
+        format!("print(readString({}, 100), readString({}, 6), readString({}, 100, true))", hex("name"), hex("name"), hex("wide_name")),
+        format!("print(string.format('%X %X %X', readBytes({}, 3)), #readBytes({}, 8, true))", hex("bytes"), hex("bytes")),
+        // Writes.
+        format!("print(writeInteger({0}, 55), readInteger({0}), writeFloat({1}, 12.5), readFloat({1}))", hex("health_int"), hex("health")),
+        format!("print(writeByte({0}, 7), readByte({0}), writeSmallInteger({1}, -2), readSmallInteger({1}, true))", hex("byte"), hex("short")),
+        format!("print(writeQword({0}, -9), readQword({0}), writeDouble({1}, 0.25), readDouble({1}))", hex("long"), hex("double")),
+        format!("print(writeString({0}, 'Lua\\0'), readString({0}, 4), writeBytes({1}, 1, 2, 3), readByte({1}))", hex("name"), hex("bytes")),
+        // Names, modules and patterns.
+        format!("registerSymbol('health', {}) print(readInteger('health'), getAddress('health') == {0}, getNameFromAddress({0}))", hex("health_int")),
+        "unregisterSymbol('health') print(getAddressSafe('health'), process ~= nil, readBytes(process, 2) == readBytes(getAddress(process), 2))".into(),
+        format!("local n = getNameFromAddress({0}) print(n:find('+', 1, true) ~= nil, getAddress(n) == {0}, inModule({0}))", hex("hook_site")),
+        format!("local l = AOBScan('8B 01 29 D0 89 01', '+X') local found = false for i = 0, l.Count - 1 do found = found or tonumber(l[i], 16) == {} end print(found)", hex("hook_site")),
+        "print(AOBScanModuleUnique(process, '8B 01 29 D0 89 01 ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? ?? FE FE FE') == nil, AOBScan('FE ED FA CE 13 37 13 37 99 98 97 96') == nil)".into(),
+        // What is not there.
+        "print(readInteger(16), readString(16, 5), writeInteger(16, 1), readPointer(16))".into(),
+        format!("print(getOpenedProcessID() == {module}, targetIs64Bit())"),
+    ];
+    let lines = p.play(&script.join("\n"), &[])?;
+    let wide = kind.bits == 64;
+    let expected = [
+        "200\t53191\t-12345".into(),
+        "123456789ABCDEF\t1234.5".into(),
+        "100\t100.0".into(),
+        "Stopar Test Player\tStopar\tStopar Wide".into(),
+        "DE C0 57\t8".into(),
+        "true\t55\ttrue\t12.5".into(),
+        "true\t7\ttrue\t-2".into(),
+        "true\t-9\ttrue\t0.25".into(),
+        "true\tLua\ttrue\t1".into(),
+        "55\ttrue\thealth".into(),
+        "nil\ttrue\ttrue".into(),
+        "true\ttrue\ttrue".into(),
+        "true".into(),
+        "true\ttrue".into(),
+        "nil\tnil\tfalse\tnil".into(),
+        format!("true\t{wide}"),
+    ];
+    for (line, expected) in lines.iter().zip(&expected) {
+        ensure!(line == expected, "{line:?} instead of {expected:?}");
+    }
+    ensure!(lines.len() == expected.len(), "{lines:?}");
+    ensure!(p.rig.mem.read_u32(p.addr("health_int"))? == 55, "nothing was written");
+    // Undo leaves out what Lua writes while it runs, and takes it back afterwards.
+    ensure!(matches!(p.ask(Command::Undo), Err(Error::NothingToUndo)), "undo took a write of Lua");
+    p.run(Command::StopLua)?;
+    p.run(Command::Undo)?;
+    runs(&p.rig)
+}
+
+pub fn works_with_the_table(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let items = [
+        value("Health", p.addr("health_int"), "4 Bytes"),
+        value("Shield", p.addr("health"), "Float"),
+        value("HP", p.addr("hp"), "4 Bytes"),
+    ];
+    let lines = p.play(
+        "local list = getAddressList()\n\
+         local health = list.getMemoryRecordByDescription('Health')\n\
+         print(list.Count, health.ID, health.Value, health.Type == vtDword, list[1].Description)\n\
+         health.Value = 77 health.Active = true print(health.Active, health.Value)\n\
+         local new = list.createMemoryRecord() new.Description = 'From Lua' new.Address = health.Address\n\
+         new.Type = vtWord new.Value = '78' print(new.Value, new.CurrentAddress == health.CurrentAddress, list.Count)\n\
+         memoryrecord_unfreeze(health) print(memoryrecord_isActive(health), addresslist_getMemoryRecordByID(list, 1).Value)\n\
+         -- Holds the value, although the program takes from it all the time.\n\
+         hp = list.getMemoryRecordByDescription('HP')\n\
+         t = createTimer() t.Interval = 10 t.OnTimer = function() hp.Value = 500000 end",
+        &items,
+    )?;
+    let expected = ["3\t0\t100\ttrue\tShield", "true\t77", "78\ttrue\t4", "false\t100"];
+    ensure!(lines == expected, "{lines:?}");
+    wait_until("the timer", || p.hp().is_ok_and(|hp| hp <= 500_000))?;
+    for _ in 0..20 {
+        ensure!((499_000..=500_000).contains(&p.hp()?), "the timer does not hold {}", p.hp()?);
+        sleep(Duration::from_millis(20));
+    }
+    // One entry from Lua is one step back for the user, whatever the script did with it.
+    ensure!(p.table()?.entries.len() == 4 && p.table()?.modified, "the entry is missing");
+    // `Health` stays frozen by the script until it is stopped.
+    p.run(Command::StopLua)?;
+    hp_falls(&p.rig)?;
+    ensure!(p.info()?.state == LuaState::Off, "it still runs");
+    // The program has changed the value since, so undo asks before it writes the first one back.
+    ensure!(matches!(p.ask(Command::Undo), Err(Error::Changed { .. })), "undo did not notice");
+    p.run(Command::UndoAnyway)?;
+    ensure!(p.hp()? > 600_000, "the value from before Lua is not back");
+    runs(&p.rig)
+}
+
+/// Replaces the instruction that takes from the health, for both kinds of code.
+const NO_DAMAGE: &str = "aobscanmodule(hit,$process,8B 01 29 D0 89 01)\nhit+2:\n  db 90 90";
+const DAMAGE: &str = "hit+2:\n  db 29 D0\nunregistersymbol(hit)";
+
+pub fn turns_scripts_on(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let before = code(&p.rig)?;
+    let site = p.addr("hook_site");
+    // `autoAssemble` with `[DISABLE]`, and without it, where the script puts the bytes back itself.
+    let lines = p.play(
+        &format!(
+            "text = [[\n[ENABLE]\n{NO_DAMAGE}\nregistersymbol(hit)\n[DISABLE]\n{DAMAGE}\n]]\n\
+             ok, info = autoAssemble(text) print(ok, type(info), readBytes({}, 1))\n\
+             print(autoAssemble(text, info), readBytes({}, 1))\n\
+             print(autoAssemble('{site:X}+2:\\ndb 90 90'), readBytes({}, 1))\n\
+             print(autoAssemble('{site:X}+2:\\ndb 29 D0'), readBytes({}, 1))\n\
+             print(autoAssemble('{site:X}+2:\\nnonsense'))\n\
+             print(autoAssembleCheck('{site:X}+2:\\nnop'))",
+            site + 2,
+            site + 2,
+            site + 2,
+            site + 2
+        ),
+        &[],
+    )?;
+    ensure!(lines.len() == 6, "{lines:?}");
+    ensure!(lines[0] == "true\ttable\t144" && lines[1] == "true\t41", "{lines:?}");
+    ensure!(lines[2] == "true\t144" && lines[3] == "true\t41", "{lines:?}");
+    ensure!(lines[4].starts_with("false\tline 2:") && lines[5] == "true", "{lines:?}");
+    code_unchanged(&p.rig, &before)?;
+    hp_falls(&p.rig)?;
+
+    // Entries with Lua inside, turned on by the user.
+    let block = "{$lua}\nprint('block', syntaxcheck, memrec.Description, shared)\n{$asm}\n[ENABLE]\n\
+                 {$lua}\nif syntaxcheck then return end\nreturn 'label(unused)'\n{$asm}\n"
+        .to_owned()
+        + NO_DAMAGE
+        + "\nregistersymbol(hit)\nluacall(print('called'))\nSayHello(there)\n[DISABLE]\n{$lua}\n\
+           return [[hit+2:\n  db 29 D0]]\n{$asm}\nunregistersymbol(hit)\n";
+    let items = [script("No damage", block), script("Plain", format!("[ENABLE]\n{NO_DAMAGE}\n[DISABLE]\n"))];
+    p.play(
+        "shared = 'from the table'\n\
+         registerAutoAssemblerCommand('SayHello', function(inside, check) print('hello', inside, check) return '' end)\n\
+         local r = getAddressList().getMemoryRecordByDescription('No damage')\n\
+         r.OnActivate = function(m, before, now) print('on', before, now) return allowed end\n\
+         r.OnDeactivate = function(m, before, now) print('off', before, now) return true end\n\
+         createTimer(300, function() allowed = true print('ready') end)",
+        &items,
+    )?;
+    let key = p.key("No damage")?;
+    ensure!(matches!(p.ask(Command::EnableScript { key }), Err(Error::LuaRefused)), "OnActivate was not asked");
+    p.printed("ready")?;
+    p.run(Command::ClearLuaOutput)?;
+    p.run(Command::EnableScript { key })?;
+    ensure!(p.live("No damage")?.0 == Live::Enabled, "it is not on");
+    p.hp_stays()?;
+    let first = p.printed("on\tfalse\ttrue")?;
+    let expected = [
+        "on\ttrue\tfalse",
+        "block\ttrue\tNo damage\tfrom the table",
+        "hello\tthere\ttrue",
+        "block\tfalse\tNo damage\tfrom the table",
+        "called",
+        "hello\tthere\tfalse",
+    ];
+    ensure!(first == expected, "{first:?}");
+    match p.ask(Command::DisableScript { key })? {
+        Reply::Disabled(notes) => ensure!(notes.is_empty(), "{notes:?}"),
+        other => return Err(format!("{other:?}").into()),
+    }
+    ensure!(site_is_original(&p.rig), "the bytes are not back");
+    hp_falls(&p.rig)?;
+
+    // One that Lua turned on goes off when Lua is stopped, one of the user stays.
+    let items = [
+        script("By Lua", format!("[ENABLE]\n{NO_DAMAGE}\n[DISABLE]\n")),
+        script(
+            "Marker",
+            "[ENABLE]\nalloc(mem,64)\nregistersymbol(mem)\nmem:\n  dd 5\n[DISABLE]\nunregistersymbol(mem)\ndealloc(mem)\n",
+        ),
+    ];
+    p.play("getAddressList().getMemoryRecordByDescription('By Lua').Active = true", &items)?;
+    ensure!(p.live("By Lua")?.0 == Live::Enabled, "Lua did not turn it on");
+    p.hp_stays()?;
+    let marker = p.key("Marker")?;
+    let text = match p.ask(Command::Script { key: marker })? {
+        Reply::Script(info) => info.text,
+        other => return Err(format!("{other:?}").into()),
+    };
+    // The permission for Lua is not one for the user's own click on another script.
+    ensure!(matches!(p.ask(Command::EnableScript { key: marker }), Err(Error::NotAllowed)), "it did not ask");
+    p.run(Command::AllowScript { key: marker, text, remember: false })?;
+    p.run(Command::EnableScript { key: marker })?;
+    p.run(Command::StopLua)?;
+    ensure!(p.live("By Lua")?.0 == Live::Nothing && p.live("Marker")?.0 == Live::Enabled, "wrong scripts were ended");
+    code_unchanged(&p.rig, &before)?;
+    hp_falls(&p.rig)?;
+    p.run(Command::NewTable)?;
+    runs(&p.rig)
+}
+
+pub fn changes_the_speed(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let before = code(&p.rig)?;
+    p.play("speedhack_setSpeed(2) print(speedhack_getSpeed())", &[])?;
+    let speed = |p: &Player| match p.ask(Command::SpeedInfo) {
+        Ok(Reply::Speed(info)) => Ok(info),
+        other => Err(Failed::from(format!("{other:?}"))),
+    };
+    let info = speed(&p)?;
+    ensure!(info.state == SpeedState::On && info.speed == 2., "{info:?}");
+    sleep(Duration::from_millis(300));
+    p.run(Command::StopLua)?;
+    ensure!(speed(&p)?.state != SpeedState::On, "the speed stays without the script");
+    let off = || speed(&p).is_ok_and(|s| s.state == SpeedState::Off);
+    wait_until("the real time", off)?;
+    code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}
+
+pub fn asks_first(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let hp = p.addr("hp");
+    let site = p.addr("hook_site");
+    let writes = format!("writeInteger(0x{hp:X}, 5) print('done')");
+    let items = [script("With Lua", "[ENABLE]\n{$lua}\nprint('x')\n{$asm}\n[DISABLE]\n")];
+    p.open(&writes, &items)?;
+    // Nothing runs on its own, and an entry with Lua does not either.
+    sleep(Duration::from_millis(100));
+    ensure!(p.info()?.state == LuaState::Off && p.info()?.lines.is_empty(), "it ran without asking");
+    let key = p.key("With Lua")?;
+    ensure!(matches!(p.ask(Command::EnableScript { key }), Err(Error::LuaNotAllowed)), "no question");
+    let question = p.question()?;
+    ensure!(!question.remembered && question.scripts.len() == 2, "{question:?}");
+    ensure!(question.uses.may(Ability::Write) && question.uses.may(Ability::Code), "{:?}", question.uses);
+    // Another table than the one that was shown.
+    p.run(Command::RenameEntry { key, description: "Changed".into() })?;
+    let mark = question.mark.clone();
+    let stale = p.ask(Command::RunLua { mark: mark.clone(), remember: true });
+    ensure!(matches!(stale, Err(Error::ScriptChanged)), "{stale:?}");
+    p.run(Command::UndoLast)?;
+
+    // Only for now: a new Stopar asks again. For good: it does not, until the file changes.
+    for remember in [false, true] {
+        p.run(Command::RunLua { mark: mark.clone(), remember })?;
+        p.printed("done")?;
+        let other = Worker::start(lua_config(&p.rig.id));
+        ask(&other, Command::OpenTable { path: p.file.clone() })?;
+        let Reply::Question(again) = ask(&other, Command::LuaQuestion)? else { return Err("no question".into()) };
+        ensure!(again.remembered == remember, "remembered {} after {remember}", again.remembered);
+        ensure!(matches!(ask(&other, Command::LuaInfo)?, Reply::Lua(i) if i.state == LuaState::Off), "it runs");
+    }
+    p.open(&format!("{writes} "), &items)?;
+    ensure!(!p.question()?.remembered, "a changed table did not ask");
+    ensure!(p.info()?.lines.is_empty(), "the output of another table is still there");
+
+    // What the question did not show is refused, whatever the script does to hide it.
+    p.play(
+        &format!(
+            "local t = createTimer() for name, value in pairs({{ t = t }}) do end\n\
+             local r = getAddressList()[0] print(pcall(function() r['Act' .. 'ive'] = true end))\n\
+             print(pcall(writeInteger, 0x{site:X}, 0))"
+        ),
+        &items,
+    )?;
+    let lines = p.info()?.lines;
+    ensure!(lines[0].text.contains("did not say") && lines[0].text.starts_with("false"), "{lines:?}");
+    ensure!(lines[1].text.contains("only change that with autoAssemble"), "{lines:?}");
+    ensure!(site_is_original(&p.rig), "code was changed");
+    // Another program than the one the user chose, and one that does not exist.
+    p.play("print(pcall(openProcess, 1)) openProcess(process) openProcess(getOpenedProcessID())", &[])?;
+    let lines = p.info()?.lines;
+    ensure!(lines[0].text.contains("only you can open another game"), "{lines:?}");
+    match p.ask(Command::Status)? {
+        Reply::Status(Some(Status { process, .. })) => ensure!(process.pid == p.rig.pid, "another process is open"),
+        other => return Err(format!("{other:?}").into()),
+    }
+    // A question of the script waits for the user and nothing else does.
+    p.open("print('answer', messageDialog('Really?', mtConfirmation, mbYes, mbNo) == mrNo)", &[])?;
+    p.allow()?;
+    wait_until("the message", || p.info().is_ok_and(|i| !i.messages.is_empty()))?;
+    let message = p.info()?.messages.remove(0);
+    ensure!(message.text == "Really?" && message.buttons == [0, 1] && message.open.is_none(), "{message:?}");
+    p.run(Command::AnswerLua { id: message.id, button: Some(1) })?;
+    p.printed("answer\ttrue")?;
+    ensure!(p.info()?.messages.is_empty(), "the message is still there");
+    runs(&p.rig)
+}
+
+/// The window stays quick whatever a script does, and Stop works at once.
+pub fn can_be_stopped(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let before = code(&p.rig)?;
+    let hp = p.addr("hp");
+    let setup = format!(
+        "getAddressList()[0].Active = true autoAssemble('{:X}+2:\\ndb 90 90')\n\
+         hotkey = createHotkey(function() print('key') end, VK_F1)\n\
+         t = createTimer() t.OnTimer = function() end\n",
+        p.addr("hook_site")
+    );
+    let stuck = [
+        "while true do end".to_owned(),
+        "while true do pcall(function() while true do end end) end".into(),
+        "string.find(string.rep('a', 1e6), '.-.-.-.-b')".into(),
+        format!("while true do writeInteger(0x{:X}, 1) end", p.addr("scratch")),
+        "while true do print(math.random()) end".into(),
+        "while true do AOBScan('12 34 56 78 9A') end".into(),
+        "while true do getAddressList()[0].Description = 'x' .. math.random() end".into(),
+        "sleep(100000000)".into(),
+        "showMessage('Hello')".into(),
+    ];
+    let items = [value("HP", hp, "4 Bytes")];
+    for (round, end) in stuck.iter().enumerate() {
+        p.open(&format!("{setup}print('stuck')\n{end}"), &items)?;
+        p.allow()?;
+        p.printed("stuck")?;
+        sleep(Duration::from_millis(50));
+        ensure!(p.info()?.keys.len() == 1, "no hotkey");
+        let mut slowest = Duration::ZERO;
+        for _ in 0..20 {
+            let start = Instant::now();
+            p.run(Command::TableInfo)?;
+            slowest = slowest.max(start.elapsed());
+            sleep(Duration::from_millis(2));
+        }
+        ensure!(slowest < Duration::from_millis(400), "{end}: the window would wait {slowest:?}");
+        let start = Instant::now();
+        // Stop, another table, and the end of Stopar do the same.
+        match round % 2 {
+            0 => p.run(Command::StopLua)?,
+            _ => p.run(Command::NewTable)?,
+        }
+        ensure!(start.elapsed() < Duration::from_secs(3), "{end}: stopping took {:?}", start.elapsed());
+        let info = p.info()?;
+        ensure!(info.state == LuaState::Off && info.keys.is_empty() && info.messages.is_empty(), "{info:?}");
+        code_unchanged(&p.rig, &before)?;
+        hp_falls(&p.rig)?;
+    }
+    // Nothing of it is left behind.
+    p.open(&format!("{setup}print('stuck')\nwhile true do end"), &items)?;
+    p.allow()?;
+    p.printed("stuck")?;
+    let Player { rig, worker, .. } = p;
+    drop(worker);
+    wait_until("the original code", || site_is_original(&rig))?;
+    code_unchanged(&rig, &before)?;
+    hp_falls(&rig)?;
+    runs(&rig)
+}
+
+/// What the processes that are killed below run.
+fn killed_table(hp: u64, site: u64) -> String {
+    let lua = format!(
+        "getAddressList()[0].Active = true autoAssemble('{site:X}+2:\\ndb 90 90')\n\
+         t = createTimer() t.Interval = 10 t.OnTimer = function() writeInteger(0x{hp:X}, 700000) end\n\
+         speedhack_setSpeed(2) print('ready')"
+    );
+    table(&lua, &[value("HP", hp, "4 Bytes")])
+}
+
+pub fn killed_leaves_nothing(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let before = code(&p.rig)?;
+    let (hp, site) = (p.addr("hp"), p.addr("hook_site"));
+    // The process with Lua.
+    fs::write(&p.file, killed_table(hp, site))?;
+    p.run(Command::OpenTable { path: p.file.clone() })?;
+    p.allow()?;
+    p.printed("ready")?;
+    kill(p.info()?.pid.ok_or("no process with Lua")?, libc::SIGKILL);
+    wait_until("the end of Lua", || p.info().is_ok_and(|i| i.state == LuaState::Off))?;
+    p.fails_with("Lua was ended")?;
+    ensure!(site_is_original(&p.rig), "the code is not back");
+    hp_falls(&p.rig)?;
+    p.run(Command::NewTable)?;
+    wait_until(
+        "the real time",
+        || matches!(p.ask(Command::SpeedInfo), Ok(Reply::Speed(info)) if info.state == SpeedState::Off),
+    )?;
+    code_unchanged(&p.rig, &before)?;
+
+    // Stopar itself.
+    let id = format!("lua-{}", p.rig.id);
+    fs::create_dir_all(tmp().join(&id))?;
+    let Player { rig, worker, file } = p;
+    drop(worker);
+    let args = ["lua", &rig.pid.to_string(), &id, &file.display().to_string()].map(str::to_owned);
+    let (mut child, mut lines) = spawn_role(&args.each_ref().map(String::as_str), &rig.id);
+    let ready = next_line(&mut lines)?;
+    ensure!(ready == "ready", "{ready}");
+    ensure!(!site_is_original(&rig), "the script did nothing");
+    let left = process::tree(&process::list(), child.id() as i32);
+    let lua = left.iter().find(|p| p.name == "stopar-lua").ok_or("no process with Lua")?.pid;
+    child.kill()?;
+    child.wait()?;
+    wait_until("the end of Lua", || !Path::new(&format!("/proc/{lua}/exe")).exists() || zombie(lua))?;
+    wait_until("the original code", || site_is_original(&rig))?;
+    // The speed goes back to the real one by itself within three seconds.
+    sleep(Duration::from_millis(3500));
+    hp_falls(&rig)?;
+    runs(&rig)
+}
+
+fn zombie(pid: i32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |s| s.contains(") Z "))
+}
+
+/// The process that gets killed.
+pub fn role(args: &[String]) {
+    let worker = Worker::start(lua_config(&args[1]));
+    ask(&worker, Command::Attach { pid: args[0].parse().unwrap() }).unwrap();
+    ask(&worker, Command::OpenTable { path: args[2].clone().into() }).unwrap();
+    let Reply::Question(question) = ask(&worker, Command::LuaQuestion).unwrap() else { panic!() };
+    ask(&worker, Command::RunLua { mark: question.mark, remember: false }).unwrap();
+    loop {
+        if let Ok(Reply::Lua(info)) = ask(&worker, Command::LuaInfo) {
+            assert!(info.lines.iter().all(|l| l.kind != LineKind::Error), "{:?}", info.lines);
+            if info.lines.iter().any(|l| l.text == "ready") {
+                break;
+            }
+        }
+        sleep(Duration::from_millis(5));
+    }
+    println!("ready");
+    loop {
+        sleep(Duration::from_secs(1));
+    }
+}

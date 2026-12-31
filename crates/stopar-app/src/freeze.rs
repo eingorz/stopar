@@ -126,6 +126,11 @@ impl Freezer {
         state.frozen.len() != before
     }
 
+    /// Lets go of everything that scripts have frozen.
+    pub fn release_strict(&self) {
+        self.state().frozen.retain(|f| !f.strict);
+    }
+
     pub fn has_path(&self, key: Key, path: &Path) -> bool {
         self.state().frozen.iter().any(|f| f.key == key && f.path == *path)
     }

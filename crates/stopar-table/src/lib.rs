@@ -67,6 +67,18 @@ impl std::error::Error for Error {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Key(u32);
 
+impl Key {
+    /// For somebody outside who only knows the entry by a number.
+    pub fn number(self) -> u32 {
+        self.0
+    }
+
+    /// The key with this number, if there is such an entry in the table.
+    pub fn from_number(number: u32) -> Self {
+        Self(number)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntryKind {
     /// Only holds other entries.
@@ -83,6 +95,8 @@ pub enum EntryKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub key: Key,
+    /// As in the file, where scripts refer to it.
+    pub id: Option<i64>,
     /// Index of the parent, which always comes earlier.
     pub parent: Option<usize>,
     pub depth: usize,
@@ -170,6 +184,19 @@ impl Table {
     /// Lua that belongs to the table as a whole.
     pub fn has_lua(&self) -> bool {
         self.has_content("LuaScript")
+    }
+
+    /// Text of that Lua, with `\n` at the ends of lines.
+    pub fn lua(&self) -> Option<String> {
+        let node = self.tree.child(&self.source, 0, "LuaScript").filter(|_| self.has_lua())?;
+        Some(unix_lines(&self.tree.text(&self.source, node)))
+    }
+
+    /// Names of the windows of scripts, which are also names for Lua.
+    pub fn form_names(&self) -> Vec<String> {
+        let Some(forms) = self.tree.child(&self.source, 0, "Forms") else { return Vec::new() };
+        let name = |n: Index| String::from_utf8_lossy(&self.source[self.tree.nodes[n].name.clone()]).into_owned();
+        self.tree.children(forms).map(name).collect()
     }
 
     /// Forms with windows of scripts.
@@ -623,6 +650,14 @@ impl Table {
     }
 }
 
+/// Whether an Auto Assembler script has a part in Lua.
+pub fn contains_lua(script: &str) -> bool {
+    let called =
+        |line: &str| line.trim_start().strip_prefix("luacall").is_some_and(|l| l.trim_start().starts_with('('));
+    let lower = script.to_ascii_lowercase();
+    lower.contains("{$lua}") || lower.contains("{$luacode}") || lower.lines().any(called)
+}
+
 fn unix_lines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -657,10 +692,7 @@ fn entry(source: &[u8], tree: &Tree, node: Index, key: Key, parent: Option<usize
     let kind = text("VariableType").unwrap_or_default();
     let kind = match kind.to_ascii_lowercase().as_str() {
         _ if flag("GroupHeader") == Some(true) => EntryKind::Group,
-        "auto assembler script" => {
-            let script = text(SCRIPT).unwrap_or_default().to_ascii_lowercase();
-            EntryKind::Script { lua: script.contains("{$lua}") }
-        }
+        "auto assembler script" => EntryKind::Script { lua: contains_lua(&text(SCRIPT).unwrap_or_default()) },
         "string" => EntryKind::Value(ValueKind::Text { len: len("Length"), wide: flag("Unicode") == Some(true) }),
         "unicode string" => EntryKind::Value(ValueKind::Text { len: len("Length"), wide: true }),
         "array of byte" => EntryKind::Value(ValueKind::Bytes(len("ByteLength"))),
@@ -680,6 +712,7 @@ fn entry(source: &[u8], tree: &Tree, node: Index, key: Key, parent: Option<usize
     let offsets = child("Offsets").map(|n| tree.children(n).map(|c| tree.text(source, c).trim().to_owned()).collect());
     Entry {
         key,
+        id: text("ID").and_then(|id| id.parse().ok()),
         parent,
         depth,
         description: description.to_owned(),

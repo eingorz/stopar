@@ -27,10 +27,10 @@ use stopar_app::{Command, EntryKind, Error, Key, Paint, Reply, ScriptInfo, Scrip
 /// How long after the last key the text is checked and put into the table.
 const PAUSE: Duration = Duration::from_millis(400);
 /// Longer scripts are shown without colors, so that typing stays quick.
-const MAX_COLORED: usize = 256 << 10;
+pub const MAX_COLORED: usize = 256 << 10;
 const NEW: &str = "[ENABLE]\n\n\n[DISABLE]\n\n";
 
-fn color(paint: Paint) -> u32 {
+pub fn color(paint: Paint) -> u32 {
     match paint {
         Paint::Keyword => ACCENT,
         Paint::Comment => TEXT_3,
@@ -155,6 +155,49 @@ impl ScriptPane {
         self.check = None;
         self.in_front = false;
     }
+}
+
+/// Lines of a text that can only be read, with numbers and colors. The parts are sorted and do not overlap.
+pub fn numbered(
+    id: &'static str,
+    text: &str,
+    parts: Vec<(Range<usize>, u32)>,
+    scroll: &UniformListScrollHandle,
+) -> impl IntoElement + use<> {
+    let (text, parts): (Rc<str>, _) = (text.into(), Rc::new(parts));
+    let mut starts = vec![0];
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    uniform_list(id, starts.len(), move |range, _, _| {
+        let row_of = |i: usize| {
+            let start = starts[i];
+            let end = starts.get(i + 1).map_or(text.len(), |next| next - 1);
+            let from = parts.partition_point(|(part, _)| part.end <= start);
+            let marks = parts[from..].iter().take_while(|(part, _)| part.start < end).map(|(part, color)| {
+                let range = part.start.max(start) - start..part.end.min(end) - start;
+                (range, HighlightStyle { color: Some(rgb(*color).into()), ..Default::default() })
+            });
+            let line = SharedString::from(text[start..end].replace('\t', " "));
+            row()
+                .h(px(19.))
+                .font_family(MONO)
+                .text_size(px(12.))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .w(px(34.))
+                        .flex_shrink_0()
+                        .pr(px(12.))
+                        .text_right()
+                        .text_color(rgb(TEXT_3))
+                        .child(format!("{}", i + 1)),
+                )
+                .child(StyledText::new(line).with_highlights(marks.collect::<Vec<_>>()))
+        };
+        range.map(row_of).collect::<Vec<_>>()
+    })
+    .track_scroll(scroll)
+    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+    .size_full()
 }
 
 impl Main {
@@ -339,6 +382,7 @@ impl Main {
                 Ok(Reply::Disabled(notes)) => this.warn(format!("{} is off. {}", named(&name), notes.join(" ")), cx),
                 Ok(_) => this.say(format!("{} is on.", named(&name)), cx),
                 Err(Error::NotAllowed) => this.ask_consent(key, window, cx),
+                Err(Error::LuaNotAllowed) => this.ask_lua(Some(key), window, cx),
                 Err(Error::Script(problems)) if open => {
                     // Shown at the lines.
                     this.script.from_game = true;
@@ -462,7 +506,8 @@ impl Main {
         let Some(key) = self.script.key else { return div() };
         let (on, working) = (self.is_on(key), self.script.working.contains(&key));
         let running = self.status.as_ref().is_some_and(|s| s.running);
-        let lua = self.script.info.as_ref().is_some_and(|i| i.problems.iter().any(|p| p.text.starts_with("Lua is")));
+        let entry = self.table.as_ref().and_then(|t| Some((t, t.entries.iter().find(|e| e.key == key)?)));
+        let unusable = entry.and_then(|(table, entry)| table.unsupported(entry));
         let button = Button::new("toggle-script", if on { "Disable" } else { "Enable" });
         let button = if on { button } else { button.primary() };
         let head = panel_bar()
@@ -476,7 +521,7 @@ impl Main {
                 button
                     .small()
                     .keys("Ctrl Enter")
-                    .enabled(running && !working && (on || !lua))
+                    .enabled(running && !working && (on || unusable.is_none()))
                     .tab(tab)
                     .build(cx.listener(move |this, _, window, cx| this.toggle_script(key, window, cx))),
             );
@@ -513,6 +558,7 @@ impl Main {
             );
         }
         let note = |color: u32, text: SharedString| div().text_color(rgb(color)).child(text).into_any_element();
+        notes.extend(unusable.map(|why| note(CHANGED, format!("{why}.").into())));
         if self.script.problems.len() > 3 {
             notes.push(note(TEXT_2, format!("and {} more", self.script.problems.len() - 3).into()));
         }
@@ -575,46 +621,10 @@ impl Main {
             .when(!uses.registered.is_empty(), |this| {
                 this.child(use_("Gives names to addresses", uses.registered.clone()))
             });
-        let text: Rc<str> = info.text.as_str().into();
-        let parts = Rc::new(if text.len() <= MAX_COLORED { paint(&text) } else { Vec::new() });
-        let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
-        let starts = Rc::new(starts);
-        let lines = starts.len();
-        let code = uniform_list("consent-code", lines, {
-            let (text, parts, starts) = (text.clone(), parts.clone(), starts.clone());
-            move |range, _, _| {
-                let row_of = |i: usize| {
-                    let start = starts[i];
-                    let end = starts.get(i + 1).map_or(text.len(), |next| next - 1);
-                    let from = parts.partition_point(|(part, _)| part.end <= start);
-                    let marks = parts[from..].iter().take_while(|(part, _)| part.start < end).map(|(part, paint)| {
-                        let range = part.start.max(start) - start..part.end.min(end) - start;
-                        (range, HighlightStyle { color: Some(rgb(color(*paint)).into()), ..Default::default() })
-                    });
-                    let line = SharedString::from(text[start..end].replace('\t', " "));
-                    row()
-                        .h(px(19.))
-                        .font_family(MONO)
-                        .text_size(px(12.))
-                        .whitespace_nowrap()
-                        .child(
-                            div()
-                                .w(px(34.))
-                                .flex_shrink_0()
-                                .pr(px(12.))
-                                .text_right()
-                                .text_color(rgb(TEXT_3))
-                                .child(format!("{}", i + 1)),
-                        )
-                        .child(StyledText::new(line).with_highlights(marks.collect::<Vec<_>>()))
-                };
-                range.map(row_of).collect::<Vec<_>>()
-            }
-        })
-        .track_scroll(&consent.scroll)
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .size_full();
+        let parts = if info.text.len() <= MAX_COLORED { paint(&info.text) } else { Vec::new() };
+        let parts = parts.into_iter().map(|(range, paint)| (range, color(paint))).collect();
+        let lines = info.text.matches('\n').count() + 1;
+        let code = numbered("consent-code", &info.text, parts, &consent.scroll);
         let right = column()
             .flex_1()
             .min_w_0()

@@ -20,6 +20,7 @@ stopar-asm.workspace = true
 stopar-core.workspace = true
 stopar-helper.workspace = true
 stopar-inject.workspace = true
+stopar-lua.workspace = true
 stopar-table.workspace = true
 stopar-target.workspace = true
 

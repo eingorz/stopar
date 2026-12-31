@@ -16,6 +16,7 @@ futures.workspace = true
 gpui-kit.workspace = true
 libc.workspace = true
 stopar-app.workspace = true
+x11rb.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }

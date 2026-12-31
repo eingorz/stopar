@@ -3,9 +3,11 @@
 use crate::{
     Error,
     freeze::{Path as AddressPath, follow},
+    lua,
     places::Places,
 };
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -33,16 +35,24 @@ pub struct TableInfo {
     pub unsupported: usize,
     /// The table has a Lua script of its own.
     pub has_lua: bool,
+    /// Lua is in the table at all, also only in one of its entries.
+    pub lua: bool,
+    /// Why entries with Lua cannot be used.
+    reasons: Reasons,
     /// Changes with every edit.
     pub version: u64,
 }
 
-/// Why Stopar cannot use the entry yet.
-pub fn unsupported(kind: &EntryKind) -> Option<String> {
-    match kind {
-        EntryKind::Group | EntryKind::Value(_) | EntryKind::Script { lua: false } => None,
-        EntryKind::Script { lua: true } => Some("Lua is not supported yet".into()),
-        EntryKind::Unknown(name) => Some(format!("Type {name} is not supported")),
+type Reasons = Arc<HashMap<Key, String>>;
+
+impl TableInfo {
+    /// Why Stopar cannot use the entry.
+    pub fn unsupported(&self, entry: &Entry) -> Option<String> {
+        match &entry.kind {
+            EntryKind::Group | EntryKind::Value(_) => None,
+            EntryKind::Script { .. } => self.reasons.get(&entry.key).cloned(),
+            EntryKind::Unknown(name) => Some(format!("Type {name} is not supported")),
+        }
     }
 }
 
@@ -88,6 +98,11 @@ pub(crate) struct OpenTable {
     script: Option<(Key, u64)>,
     /// The next edit continues the last one.
     join: bool,
+    /// Edits come from Lua now. All of them in a row are one step for undo.
+    pub from_lua: bool,
+    lua_edit: Option<u64>,
+    /// With the version they belong to.
+    reasons: RefCell<Option<(u64, Reasons)>>,
 }
 
 impl OpenTable {
@@ -126,14 +141,34 @@ impl OpenTable {
 
     pub fn info(&self) -> TableInfo {
         let entries = self.table.shared_entries();
-        TableInfo {
+        let has_lua = self.table.has_lua();
+        let mut info = TableInfo {
             path: self.path.clone(),
             modified: self.modified(),
-            unsupported: entries.iter().filter(|e| unsupported(&e.kind).is_some()).count(),
+            unsupported: 0,
+            has_lua,
+            lua: has_lua || entries.iter().any(|e| e.kind == EntryKind::Script { lua: true }),
+            reasons: self.reasons(),
             entries,
-            has_lua: self.table.has_lua(),
             version: self.version,
+        };
+        info.unsupported = info.entries.iter().filter(|e| info.unsupported(e).is_some()).count();
+        info
+    }
+
+    fn reasons(&self) -> Reasons {
+        let mut known = self.reasons.borrow_mut();
+        if let Some((version, reasons)) = &*known
+            && *version == self.version
+        {
+            return reasons.clone();
         }
+        let scripts = lua::scripts(&self.table);
+        let defined = lua::defined(&scripts);
+        let one = |s: &lua::LuaText| Some((s.entry?, lua::reason(s, &defined)?));
+        let reasons: Reasons = Arc::new(scripts.iter().filter_map(one).collect());
+        *known = Some((self.version, reasons.clone()));
+        reasons
     }
 
     /// Runs an edit. `time` orders it among writes to the game.
@@ -150,10 +185,12 @@ impl OpenTable {
         }
         if before.source() != self.table.source() {
             self.version += 1;
-            if std::mem::take(&mut self.join) {
+            let goes_on = self.from_lua && self.lua_edit.is_some() && self.lua_edit == self.last_edit();
+            if std::mem::take(&mut self.join) || goes_on {
                 return Ok(result?);
             }
             self.undo.push((time, before));
+            self.lua_edit = self.from_lua.then_some(time);
             let mut bytes = 0;
             let fits = |(_, t): &&(u64, Table)| {
                 bytes += t.source().len();

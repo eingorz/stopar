@@ -5,6 +5,7 @@ use crate::{
     dialogs::Modal,
     form::{self, How, Mode},
     list::ListView,
+    lua::LuaPane,
     memory::{MemoryView, Step},
     pointers::Paths,
     script::ScriptPane,
@@ -25,8 +26,8 @@ use std::{
 };
 use stopar_app::{
     BytesView, CodeView, Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key,
-    Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, SpeedInfo, Status, TableInfo, Undone, ValueKind,
-    WatchInfo, Watching, Worker,
+    LuaInfo, Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, SpeedInfo, Status, TableInfo, Undone,
+    ValueKind, WatchInfo, Watching, Worker,
     core::{Kind, Relation, ValueType},
 };
 
@@ -101,6 +102,7 @@ pub struct Main {
     pub job: JobState,
     pub table: Option<TableInfo>,
     pub speed: SpeedInfo,
+    pub lua: LuaPane,
     pub rows: (usize, Vec<ResultRow>),
     pub values: HashMap<Key, EntryValue>,
     pub detail: Option<Inspected>,
@@ -182,6 +184,7 @@ struct Got {
     bytes: Option<BytesView>,
     watches: Vec<WatchInfo>,
     speed: SpeedInfo,
+    lua: LuaInfo,
 }
 
 pub fn ask(worker: &Worker, command: Command) -> impl Future<Output = Result<Reply, Error>> + use<> {
@@ -236,6 +239,7 @@ async fn read(worker: &Worker, wants: Wants) -> Got {
         code,
         bytes,
         speed: get!(Command::SpeedInfo, Reply::Speed(speed) => speed, SpeedInfo::off()),
+        lua: get!(Command::LuaInfo, Reply::Lua(lua) => lua, LuaInfo::default()),
         watches: get!(Command::Watches, Reply::Watches(all) => all, Vec::new()),
         // The state comes last, so that rows never belong to a newer version than it says.
         table: get!(Command::TableInfo, Reply::Table(t) => Some(t), None),
@@ -258,7 +262,8 @@ impl Main {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = Config {
-            helper: helper(),
+            helper: beside("stopar-helper", Config::default().helper),
+            lua: beside("stopar-lua", Config::default().lua),
             disk_limit: settings.disk_limit_gb << 30,
             freeze_interval: Duration::from_millis(settings.freeze_interval_ms),
             ..Config::default()
@@ -301,6 +306,7 @@ impl Main {
             job: JobState::Idle,
             table: None,
             speed: SpeedInfo::off(),
+            lua: LuaPane::default(),
             rows: (0, Vec::new()),
             values: HashMap::new(),
             detail: None,
@@ -443,6 +449,7 @@ impl Main {
         self.job = got.job;
         self.accept_paths(got.paths, got.path_rows);
         changed |= self.accept_speed(got.speed, cx);
+        changed |= self.accept_lua(got.lua, window, cx);
         changed |= self.accept_memory(got.code, got.bytes, got.watches, window, cx);
         if table_changed {
             self.table_changed();
@@ -577,7 +584,7 @@ impl Main {
 
     /// The list of processes is only needed where it is visible.
     fn ask_processes(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let visible = self.at_start() || matches!(self.modal, Some(Modal::Picker(_)));
+        let visible = self.at_start() || matches!(self.modal, Some(Modal::Picker(_))) || self.lua_wants_a_game();
         if !visible || self.processes_asked.is_some_and(|at| at.elapsed() < PROCESSES) {
             return;
         }
@@ -958,9 +965,13 @@ impl Main {
             this.remember(&path, info.entries.len(), cx);
             this.say(opened(&info), cx);
             // Shown at once, so that the list is there to get the focus.
+            let has_lua = info.has_lua;
             this.table = Some(info);
             this.table_changed();
             this.entries.focus.focus(window, cx);
+            if has_lua {
+                this.ask_lua(None, window, cx);
+            }
         });
     }
 
@@ -1013,10 +1024,10 @@ impl Main {
     }
 }
 
-/// The helper for games that need no password: the one built together with this program, or the installed one.
-fn helper() -> PathBuf {
-    let own = std::env::current_exe().ok().map(|path| path.with_file_name("stopar-helper"));
-    own.filter(|path| path.is_file()).unwrap_or(Config::default().helper)
+/// Another program of Stopar: the one built together with this one, or the installed one.
+fn beside(name: &str, installed: PathBuf) -> PathBuf {
+    let own = std::env::current_exe().ok().map(|path| path.with_file_name(name));
+    own.filter(|path| path.is_file()).unwrap_or(installed)
 }
 
 /// Space around the frame that some desktops use for a shadow.
@@ -1028,14 +1039,10 @@ fn window_shadow(window: &Window) -> Size<Pixels> {
 fn opened(info: &TableInfo) -> String {
     let all = info.entries.iter().filter(|e| e.kind != EntryKind::Group).count();
     let entries = |n: usize| if n == 1 { "1 entry".to_owned() } else { format!("{n} entries") };
-    let mut text = match info.unsupported {
+    match info.unsupported {
         0 => format!("{} opened.", entries(all)),
         n => format!("{} of {} can be used, the others are kept as they are.", all - n, entries(all)),
-    };
-    if info.has_lua {
-        text.push_str(" The Lua script of the table does not run, Stopar does not support it yet.");
     }
-    text
 }
 
 /// Rows of results after hiding and filtering.
@@ -1074,6 +1081,7 @@ impl Render for Main {
         let body = self.body(window, cx);
         let status = self.status_bar(window, cx);
         let modal = self.modal_layer(window, cx);
+        let script = self.lua_message(cx);
         column()
             .key_context("Stopar")
             .track_focus(&self.focus)
@@ -1086,6 +1094,7 @@ impl Render for Main {
             .line_height(px(18.))
             // Not a shortcut, because it would take Enter from focused buttons.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.lua_key(&event.keystroke);
                 if event.keystroke.key == "enter" && this.focus.is_focused(window) {
                     this.confirm(&Confirm, window, cx);
                 }
@@ -1234,6 +1243,8 @@ impl Render for Main {
             .child(title)
             .child(body)
             .child(status)
+            // Below any dialog of Stopar, so that a script cannot cover it.
+            .children(script)
             .children(modal)
             .children(self.notice_layer(cx))
     }

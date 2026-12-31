@@ -1,6 +1,6 @@
 //! Runs a session on a thread of its own, so that the window never waits for it.
 
-use crate::{Command, Config, Effect, Error, Origin, Reply, Session, script::Prepared};
+use crate::{Command, Config, Error, Origin, Reply, Session, script::Prepared};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -9,16 +9,20 @@ use std::{
 };
 use stopar_target::Memory;
 
-type Answer = Box<dyn FnOnce(Result<Reply, Error>) + Send>;
+pub(crate) type Answer = Box<dyn FnOnce(Result<Reply, Error>) + Send>;
 type Opened = Result<(Memory, stopar_helper::Client), Error>;
 
-enum Message {
+pub(crate) enum Message {
     Run(Origin, Command, Answer),
     /// The helper has started, or the user has closed the password prompt.
     Attach(Opened, Answer),
     /// A script is to be prepared on another thread.
     Script(Origin, Command, Answer),
     Prepared(Box<Prepared>, Answer),
+    /// Work for Lua. It is left out when that Lua has been stopped meanwhile.
+    Lua(u64, Box<dyn FnOnce(&mut Session) + Send>),
+    /// The process with Lua has ended, and why if it is worth telling.
+    LuaEnded(u64, Option<String>),
     /// The session itself can send messages too, so its queue never closes on its own.
     End,
 }
@@ -29,7 +33,22 @@ pub struct Worker {
     helper: PathBuf,
 }
 
+/// Sends commands without keeping the session alive.
+#[derive(Clone)]
+pub struct Remote(Sender<Message>);
+
+impl Remote {
+    /// Only for short commands. After the end of the session, nothing happens.
+    pub fn send(&self, origin: Origin, command: Command, answer: impl FnOnce(Result<Reply, Error>) + Send + 'static) {
+        let _ = self.0.send(Message::Run(origin, command, Box::new(answer)));
+    }
+}
+
 impl Worker {
+    pub fn sender(&self) -> Remote {
+        Remote(self.queue.clone())
+    }
+
     pub fn start(config: Config) -> Self {
         let helper = config.helper.clone();
         let (queue, messages) = channel();
@@ -38,12 +57,39 @@ impl Worker {
             .name("session".into())
             .spawn(move || {
                 let mut session = Session::new(config);
+                session.connect(back.clone());
                 for message in messages {
                     // A bug in one command must not take the table with unsaved changes along.
                     let guarded = |run: &mut dyn FnMut() -> Result<Reply, Error>| {
                         catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(Error::Internal))
                     };
                     match message {
+                        Message::Run(Origin::User, Command::RunLua { mark, remember }, answer) => {
+                            session.run_lua(&mark, remember, answer);
+                        }
+                        Message::Run(Origin::User, command @ Command::Freeze { .. }, answer) => {
+                            if let Some(answer) = session.toggle_with_lua(&command, answer) {
+                                answer(guarded(&mut || session.execute(Origin::User, command.clone())));
+                            }
+                        }
+                        Message::Lua(run, work) => {
+                            if session.is_lua(run) {
+                                let mut work = Some(work);
+                                // Without an answer, the host knows that something went wrong.
+                                let _ = guarded(&mut || {
+                                    if let Some(work) = work.take() {
+                                        work(&mut session);
+                                    }
+                                    Ok(Reply::Done)
+                                });
+                            }
+                        }
+                        Message::LuaEnded(run, why) => {
+                            let _ = guarded(&mut || {
+                                session.lua_ended(run, why.clone());
+                                Ok(Reply::Done)
+                            });
+                        }
                         Message::Run(origin, command, answer) => {
                             answer(guarded(&mut || session.execute(origin, command.clone())));
                         }
@@ -52,12 +98,14 @@ impl Worker {
                             answer(guarded(&mut || session.attach_opened(opened.take().ok_or(Error::Internal)??)));
                         }
                         Message::Script(origin, command, answer) => {
+                            let answer = match origin {
+                                Origin::User => session.toggle_with_lua(&command, answer),
+                                Origin::Lua => Some(answer),
+                            };
+                            let Some(answer) = answer else { continue };
                             let mut job = None;
                             let result = guarded(&mut || {
-                                if session.effect(&command) == Effect::Inject && origin != Origin::User {
-                                    return Err(Error::UserOnly);
-                                }
-                                job = session.script_job(&command)?;
+                                job = session.script_job(origin, &command)?;
                                 Ok(Reply::Done)
                             });
                             let Some(job) = job else {

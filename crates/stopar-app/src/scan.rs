@@ -34,6 +34,8 @@ pub struct Config {
     pub threads: usize,
     /// The helper for processes that can be accessed without a password.
     pub helper: PathBuf,
+    /// The program that runs Lua scripts from tables.
+    pub lua: PathBuf,
     /// How often frozen values are written.
     pub freeze_interval: Duration,
     /// Directory for pointer paths, which stay between runs of Stopar.
@@ -61,6 +63,7 @@ impl Default for Config {
             // The other half of the processor stays free for the game.
             threads: thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
             helper: stopar_helper::INSTALLED_HELPER.into(),
+            lua: "/usr/lib/stopar/stopar-lua".into(),
             freeze_interval: Duration::from_millis(50),
         }
     }

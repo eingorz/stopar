@@ -39,10 +39,19 @@ pub(crate) struct Places {
     program: String,
 }
 
+/// Whose a script or a name is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Owner {
+    /// An entry of the table.
+    Entry(Key),
+    /// A text that Lua has turned on. Zero is for names that Lua has registered itself.
+    Lua(u32),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Symbol {
-    /// Of the entry in the table, `None` for memory that all scripts share.
-    pub owner: Option<Key>,
+    /// `None` for memory that all scripts share.
+    pub owner: Option<Owner>,
     pub name: String,
     pub addr: u64,
 }
@@ -61,6 +70,10 @@ impl Places {
         symbols.push(symbol);
     }
 
+    pub fn count_symbols(&self) -> usize {
+        self.symbols.read().unwrap().len()
+    }
+
     pub fn keep_symbols(&self, keep: impl Fn(&Symbol) -> bool) {
         self.symbols.write().unwrap().retain(keep);
     }
@@ -68,6 +81,12 @@ impl Places {
     fn symbol(&self, name: &str) -> Option<u64> {
         let symbols = self.symbols.read().unwrap();
         symbols.iter().rev().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.addr)
+    }
+
+    /// The name a script gave to the address.
+    pub fn symbol_at(&self, addr: u64) -> Option<String> {
+        let symbols = self.symbols.read().unwrap();
+        symbols.iter().rev().find(|s| s.addr == addr).map(|s| s.name.clone())
     }
 
     /// The module of the program itself.

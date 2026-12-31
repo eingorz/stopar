@@ -186,7 +186,7 @@ fn strip_comments(source: &str, problems: &mut Vec<Problem>) -> Vec<String> {
                         foreign &= name != "asm";
                         continue;
                     }
-                    "lua" | "luacode" => "Lua is not supported yet",
+                    "lua" | "luacode" => "Lua has to run first",
                     "c" | "ccode" => "C code is not supported",
                     _ => {
                         problems.push(Problem { line: number, text: format!("{{${name}}} is not supported") });
@@ -324,7 +324,7 @@ fn is_word(c: char) -> bool {
 }
 
 /// `name(inside)`. A size or a type in brackets is no command.
-fn command(line: &str) -> Option<(&str, &str)> {
+pub(crate) fn command(line: &str) -> Option<(&str, &str)> {
     let (name, rest) = line.split_once('(')?;
     let name = name.trim_end();
     let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -356,7 +356,7 @@ fn size(text: &str) -> Result<u64> {
 }
 
 /// `48 8B ?? 05`, `488B`, with `?`, `??`, `*` or `x` for bytes that may be anything and `4?` for half of one.
-pub(crate) fn pattern(text: &str) -> Result<Pattern> {
+pub fn pattern(text: &str) -> Result<Pattern> {
     let mut out = Pattern::new();
     let any = |c: char| "?*xX".contains(c);
     for token in text.split([' ', '\t', ',']).filter(|t| !t.is_empty()) {
@@ -485,7 +485,7 @@ impl Section {
             "createthread" | "createthreadandwait" => {
                 Err(format!("the command {name} is not supported: a crash of the new thread would end the game"))
             }
-            "luacall" => Err("Lua is not supported yet".into()),
+            "luacall" => Err("Lua has to run first".into()),
             _ => Err(format!("the command {} is not supported", name.chars().take(40).collect::<String>())),
         }
     }

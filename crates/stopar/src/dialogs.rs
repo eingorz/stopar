@@ -16,9 +16,7 @@ use gpui_kit::{
     *,
 };
 use std::path::PathBuf;
-use stopar_app::{
-    Command, Details, EntryKind, Fields, Key, Reply, Runtime, ValueKind, cheat_table::MAX_LEN, unsupported,
-};
+use stopar_app::{Command, Details, EntryKind, Fields, Key, Reply, Runtime, ValueKind, cheat_table::MAX_LEN};
 
 pub const ENTRY_TYPES: [&str; 9] =
     ["4 Bytes", "Float", "Double", "Byte", "2 Bytes", "8 Bytes", "Text", "Text UTF-16", "Array of bytes"];
@@ -54,6 +52,8 @@ pub enum Modal {
     },
     /// A script from somebody else is to be turned on.
     Consent(crate::script::Consent),
+    /// Lua of the table wants to run.
+    Lua(crate::lua::LuaConsent),
     /// The speed of time in the game.
     Speed(crate::speed::SpeedForm),
     /// Write bytes, or change code.
@@ -124,6 +124,7 @@ impl Modal {
             Modal::Bytes(b) => &b.focus,
             Modal::Speed(s) => &s.focus,
             Modal::Consent(c) => &c.focus,
+            Modal::Lua(l) => &l.focus,
             Modal::Name { focus, .. }
             | Modal::Value { focus, .. }
             | Modal::Path { focus, .. }
@@ -158,6 +159,7 @@ impl Main {
         match &modal {
             // The safe choice has the focus, so that Enter cannot do harm.
             Modal::Consent(consent) => consent.first.focus(window, cx),
+            Modal::Lua(consent) => consent.first.focus(window, cx),
             Modal::AntiCheat { first, .. }
             | Modal::Access { first, .. }
             | Modal::Unsaved { first, .. }
@@ -612,6 +614,7 @@ impl Main {
             Modal::Bytes(_) => self.bytes_view(window, cx),
             Modal::Speed(_) => self.speed_view(window, cx),
             Modal::Consent(_) => self.consent_view(window, cx),
+            Modal::Lua(_) => self.lua_consent_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
             Modal::Access { .. } => self.access_view(cx),
             Modal::Unsaved { .. } => self.unsaved_view(cx),
@@ -732,7 +735,7 @@ impl Main {
     fn name_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(Modal::Name { key, input, .. }) = &self.modal else { return div() };
         let entry = key.and_then(|key| self.table.as_ref()?.entries.iter().find(|e| e.key == key));
-        let note = entry.and_then(|e| unsupported(&e.kind));
+        let note = entry.and_then(|e| self.table.as_ref()?.unsupported(e));
         column()
             .key_context("Form")
             .w(px(440.))

@@ -12,7 +12,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use stopar_app::{Command, Entry, EntryKind, Error, Key, Live, Reply, cheat_table, unsupported};
+use stopar_app::{Command, Entry, EntryKind, Error, Key, Live, Reply, cheat_table};
 
 impl Main {
     /// Entries that are not inside a collapsed one, with their index.
@@ -131,7 +131,7 @@ impl Main {
     }
 
     pub fn freeze(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(reason) = unsupported(&entry.kind) {
+        if let Some(reason) = self.table.as_ref().and_then(|t| t.unsupported(entry)) {
             self.warn(format!("{reason}. The entry stays in the file as it is."), cx);
             return;
         }
@@ -276,7 +276,7 @@ impl Main {
         let selected = index == self.entries.cursor && self.entries.count > 0;
         let value = self.values.get(&key);
         let frozen = value.is_some_and(|v| v.frozen);
-        let reason = unsupported(&entry.kind);
+        let reason = table.unsupported(entry);
         let group = entry.kind == EntryKind::Group;
         let dim = if selected { TEXT_2 } else { TEXT_3 };
 
@@ -338,6 +338,7 @@ impl Main {
         let kind = match &entry.kind {
             EntryKind::Group => String::new(),
             EntryKind::Value(kind) => kind.to_string(),
+            EntryKind::Script { lua: true } => "Lua script".into(),
             EntryKind::Script { .. } => "Auto Assembler".into(),
             EntryKind::Unknown(name) => name.clone(),
         };
@@ -421,9 +422,7 @@ impl Main {
                         .text_color(rgb(CHANGED)),
                 )
             })
-            .when(!narrow && table.is_some_and(|t| t.has_lua), |this| {
-                this.child(line("Lua script does not run").pl(px(8.)).text_color(rgb(TEXT_2)))
-            })
+            .children(self.lua_state(narrow, cx))
             .child(space())
             .child(
                 Button::new("add-entry", "Add")
@@ -450,18 +449,23 @@ impl Main {
                     .tab(tab)
                     .build(cx.listener(|this, _, window, cx| this.save_table(false, window, cx))),
             );
+        let output = empty.then(|| self.lua_output(cx)).flatten();
         if empty {
-            return panel().child(head).child(
-                column()
-                    .p(px(24.))
-                    .gap(px(6.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child("The table is empty."))
-                    .child(
-                        div()
-                            .text_color(rgb(TEXT_2))
-                            .child("Select a result and press Enter to add it, or open a cheat table with Ctrl O."),
-                    ),
-            );
+            return panel()
+                .child(head)
+                .child(
+                    column()
+                        .p(px(24.))
+                        .gap(px(6.))
+                        .child(div().font_weight(FontWeight::MEDIUM).child("The table is empty."))
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT_2))
+                                .child("Select a result and press Enter to add it, or open a cheat table with Ctrl O."),
+                        ),
+                )
+                .child(space())
+                .children(output);
         }
         let header = table_head()
             .child(div().w(px(14.)).flex_shrink_0())
@@ -472,7 +476,7 @@ impl Main {
         let focused = self.entries.focus.contains_focused(window, cx);
         let rows = self.entries.visible().filter_map(|i| self.entry_row(i, focused, window, cx)).collect();
         let list = self.list_body(Which::Entries, rows, cx);
-        panel().child(head).child(header).child(list)
+        panel().child(head).child(header).child(list).children(self.lua_output(cx))
     }
 }
 
