@@ -687,7 +687,7 @@ fn operand(argument: &Argument, before: Option<u64>, after: Option<u64>, scope: 
 }
 
 /// The same instruction at another address: it jumps to the same place and works with the same memory.
-fn relocate(original: &Instruction, at: u64, bits: Bits, reach: &mut Reach) -> Result<Vec<u8>, String> {
+pub(crate) fn relocate(original: &Instruction, at: u64, bits: Bits, reach: &mut Reach) -> Result<Vec<u8>, String> {
     if let Some(to) = encode::target(original) {
         let (bytes, needed) = encode::branch(original.mnemonic(), to, at, bits, *reach, None)?;
         *reach = needed;

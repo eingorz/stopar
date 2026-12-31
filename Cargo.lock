@@ -6895,6 +6895,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stopar-inject"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "stopar-table"
 version = "0.0.0"
 dependencies = [
