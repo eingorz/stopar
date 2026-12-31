@@ -9,16 +9,20 @@ pub mod protocol;
 use protocol::{FailKind, Request, Response};
 use std::{
     ffi::OsStr,
-    fmt, io,
+    fmt, fs, io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
+        fd::{AsRawFd, OwnedFd},
+        unix::{fs::MetadataExt, process::CommandExt},
     },
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use stopar_target::Memory;
+
+/// The only place from which the helper may start with root rights, see `packaging/README.md`.
+pub const INSTALLED_HELPER: &str = "/usr/lib/stopar/stopar-helper";
+const PKEXEC: &str = "/usr/bin/pkexec";
 
 /// The helper itself limits an intervention to a few seconds, this is one more safeguard.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
@@ -36,6 +40,8 @@ pub enum Error {
     },
     /// The helper did not start, the user closed the password prompt, or the watchdog crashed as well.
     Disconnected,
+    /// The helper for use with a password is missing, or somebody other than root could replace it.
+    NotInstalled(String),
     Io(io::Error),
 }
 
@@ -67,6 +73,7 @@ impl fmt::Display for Error {
             }
             Error::HelperDied { problems, .. } => write!(f, "helper crashed: {}", problems.join("; ")),
             Error::Disconnected => write!(f, "helper is not running"),
+            Error::NotInstalled(reason) => write!(f, "the helper is not installed for use with a password: {reason}"),
             Error::Io(e) => write!(f, "{e}"),
         }
     }
@@ -79,11 +86,27 @@ pub fn direct(helper: &Path) -> Command {
     Command::new(helper)
 }
 
-/// The helper with root rights after entering a password.
-pub fn privileged(helper: &Path) -> Command {
-    let mut command = Command::new("pkexec");
-    command.arg(helper);
-    command
+/// The helper after entering a password. It always starts from [`INSTALLED_HELPER`]: a path from
+/// elsewhere would let anybody who can choose it run their own program as root.
+pub fn privileged() -> Result<Command> {
+    for path in [PKEXEC, INSTALLED_HELPER] {
+        only_root_can_change(Path::new(path)).map_err(Error::NotInstalled)?;
+    }
+    let mut command = Command::new(PKEXEC);
+    command.arg(INSTALLED_HELPER);
+    Ok(command)
+}
+
+/// The file and all directories above it must belong to root and be writable only by root.
+fn only_root_can_change(file: &Path) -> std::result::Result<(), String> {
+    for path in file.ancestors() {
+        let info = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let expected = if path == file { info.is_file() } else { info.is_dir() };
+        if !expected || info.uid() != 0 || info.mode() & 0o022 != 0 {
+            return Err(format!("{} can be changed by others than root", path.display()));
+        }
+    }
+    Ok(())
 }
 
 /// A helper that starts the game itself, so it is its ancestor and Yama grants it access.
@@ -105,14 +128,7 @@ pub struct Client {
 impl Client {
     /// Starts the helper and waits for it. With [`privileged`] that lasts until the user enters the password.
     pub fn start(mut command: Command) -> Result<Self> {
-        let mut fds = [0; 2];
-        // SAFETY: fds has room for two descriptors; after success only we own them.
-        let (ours, theirs) = unsafe {
-            if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
-        };
+        let (ours, theirs) = protocol::socketpair()?;
         // Its own process group: Ctrl+C in a terminal must not end the helper before it cleans up.
         let child = command.stdin(Stdio::from(theirs)).process_group(0).spawn()?;
         drop(command);
@@ -172,7 +188,7 @@ impl Client {
     }
 
     fn call(&mut self, request: &Request) -> Result<(Response, Option<OwnedFd>)> {
-        if let Err(e) = protocol::send(&self.socket, request, None) {
+        if let Err(e) = protocol::send(&self.socket, request, &[]) {
             // A message about a crash may be waiting in the queue.
             return Err(self.receive(Some(Duration::ZERO)).err().unwrap_or(e.into()));
         }
@@ -180,7 +196,8 @@ impl Client {
     }
 
     fn receive(&mut self, timeout: Option<Duration>) -> Result<(Response, Option<OwnedFd>)> {
-        match protocol::receive(&self.socket, timeout)? {
+        let (response, mut fds) = protocol::receive(&self.socket, timeout, 1)?;
+        match (response, fds.pop()) {
             (Response::Failed { kind, message }, _) => Err(Error::Failed { kind, message }),
             (Response::WorkerDied { restored, problems }, _) => Err(Error::HelperDied { restored, problems }),
             ok => Ok(ok),
@@ -201,4 +218,30 @@ impl Drop for Client {
 
 fn unexpected(response: Response) -> Error {
     Error::Io(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected reply {response:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_files_of_root_may_run_as_root() {
+        assert_eq!(only_root_can_change(Path::new("/usr/bin/env")), Ok(()));
+        // A file of root in a directory where anybody may replace it would not be enough either.
+        let own = std::env::current_exe().unwrap();
+        for path in [own.as_path(), Path::new("/tmp"), Path::new("/usr/lib"), Path::new("/no/such/file")] {
+            assert!(only_root_can_change(path).is_err(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn polkit_policy_covers_exactly_the_installed_helper() {
+        let policy = include_str!("../../../packaging/io.github.eingorz.stopar.policy");
+        let path = format!(r#"<annotate key="org.freedesktop.policykit.exec.path">{INSTALLED_HELPER}</annotate>"#);
+        assert_eq!(policy.matches("exec.path").count(), 1);
+        assert!(policy.contains(&path));
+        // A cached or missing password would let any program of the user start the helper.
+        assert!(policy.contains("<allow_active>auth_admin</allow_active>"));
+        assert!(!policy.contains("auth_admin_keep") && !policy.contains(">yes<"));
+    }
 }

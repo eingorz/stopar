@@ -1,4 +1,5 @@
-//! Messages between Stopar and the helper: one message is one packet of JSON, fds use `SCM_RIGHTS`.
+//! Messages between Stopar and the helper, and between the two processes of the helper: one message
+//! is one packet of JSON, fds use `SCM_RIGHTS`.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -42,7 +43,7 @@ pub enum FailKind {
     /// Another debugger holds the process.
     Busy,
     Timeout,
-    /// Memory does not contain what the caller expected.
+    /// Memory does not contain what the caller expected, or an active patch is in the way.
     Conflict,
     /// There is no free space within reach of a jump.
     NoSpace,
@@ -50,41 +51,49 @@ pub enum FailKind {
     Other,
 }
 
-#[repr(C, align(8))]
-struct Control([u8; 64]);
+/// Most descriptors in one message.
+const MAX_FDS: usize = 4;
+const FD_SIZE: usize = size_of::<RawFd>();
 
-pub fn send<T: Serialize>(socket: &impl AsRawFd, message: &T, fd: Option<RawFd>) -> io::Result<()> {
+/// Has room for more than `MAX_FDS`, so that surplus descriptors arrive and can be refused.
+#[repr(C, align(8))]
+struct Control([u8; 128]);
+
+pub fn send<T: Serialize>(socket: &impl AsRawFd, message: &T, fds: &[RawFd]) -> io::Result<()> {
     let body = serde_json::to_vec(message)?;
-    if body.len() > MAX_MESSAGE {
+    if body.len() > MAX_MESSAGE || fds.len() > MAX_FDS {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let mut iov = libc::iovec { iov_base: body.as_ptr().cast_mut().cast(), iov_len: body.len() };
-    let mut control = Control([0; 64]);
+    let mut control = Control([0; 128]);
+    let size = (fds.len() * FD_SIZE) as u32;
     // SAFETY: all pointers in msghdr lead to variables that outlive the call, and control is large
-    // enough and aligned for one SCM_RIGHTS message.
+    // enough and aligned for one SCM_RIGHTS message with MAX_FDS descriptors.
     let sent = unsafe {
         let mut msg: libc::msghdr = mem::zeroed();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        if let Some(fd) = fd {
+        if !fds.is_empty() {
             msg.msg_control = control.0.as_mut_ptr().cast();
-            msg.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as usize;
+            msg.msg_controllen = libc::CMSG_SPACE(size) as usize;
             let header = libc::CMSG_FIRSTHDR(&msg);
             (*header).cmsg_level = libc::SOL_SOCKET;
             (*header).cmsg_type = libc::SCM_RIGHTS;
-            (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize;
-            ptr::write_unaligned(libc::CMSG_DATA(header).cast(), fd);
+            (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
+            ptr::copy_nonoverlapping(fds.as_ptr().cast(), libc::CMSG_DATA(header), size as usize);
         }
         libc::sendmsg(socket.as_raw_fd(), &msg, libc::MSG_NOSIGNAL)
     };
     if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Reports a closed connection as `UnexpectedEof` and a timeout as `TimedOut`.
+/// Reports a closed connection as `UnexpectedEof` and a timeout as `TimedOut`. A message with more than
+/// `max_fds` descriptors is refused and all of them are closed.
 pub fn receive<T: DeserializeOwned>(
     socket: &impl AsRawFd,
     timeout: Option<Duration>,
-) -> io::Result<(T, Option<OwnedFd>)> {
+    max_fds: usize,
+) -> io::Result<(T, Vec<OwnedFd>)> {
     let mut poll = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let millis = timeout.map_or(-1, |t| t.as_millis() as i32);
     loop {
@@ -98,30 +107,77 @@ pub fn receive<T: DeserializeOwned>(
     }
     let mut body = vec![0; MAX_MESSAGE];
     let mut iov = libc::iovec { iov_base: body.as_mut_ptr().cast(), iov_len: body.len() };
-    let mut control = Control([0; 64]);
-    let mut fd = None;
-    // SAFETY: see `send`; nobody else owns the received fd.
+    let mut control = Control([0; 128]);
+    let mut fds = Vec::new();
+    // SAFETY: see `send`; the kernel fills in only whole messages, and nobody else owns the received fds.
     let (got, flags) = unsafe {
         let mut msg: libc::msghdr = mem::zeroed();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.0.as_mut_ptr().cast();
-        msg.msg_controllen = libc::CMSG_SPACE(size_of::<RawFd>() as u32) as usize;
+        msg.msg_controllen = control.0.len();
         let got = libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
         if got < 0 {
             return Err(io::Error::last_os_error());
         }
-        let header = libc::CMSG_FIRSTHDR(&msg);
-        if !header.is_null() && (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
-            fd = Some(OwnedFd::from_raw_fd(ptr::read_unaligned(libc::CMSG_DATA(header).cast())));
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let count = ((*header).cmsg_len - libc::CMSG_LEN(0) as usize) / FD_SIZE;
+                let data = libc::CMSG_DATA(header).cast::<RawFd>();
+                fds.extend((0..count).map(|i| OwnedFd::from_raw_fd(ptr::read_unaligned(data.add(i)))));
+            }
+            header = libc::CMSG_NXTHDR(&msg, header);
         }
         (got as usize, msg.msg_flags)
     };
     if got == 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    if flags & libc::MSG_TRUNC != 0 {
+    if flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 || fds.len() > max_fds {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    Ok((serde_json::from_slice(&body[..got])?, fd))
+    Ok((serde_json::from_slice(&body[..got])?, fds))
+}
+
+pub fn socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    // SAFETY: fds has room for two descriptors; after success only we own them.
+    unsafe {
+        if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn surplus_descriptors_are_refused_and_closed() {
+        for (sent, allowed) in [(1, 0), (2, 1), (4, 3)] {
+            let (ours, theirs) = socketpair().unwrap();
+            let (mut reader, writer) = io::pipe().unwrap();
+            send(&ours, &7, &vec![writer.as_raw_fd(); sent]).unwrap();
+            drop(writer);
+            let refused = receive::<i32>(&theirs, None, allowed).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+            // The pipe ends only once every copy of its writing end is closed.
+            let mut poll = libc::pollfd { fd: reader.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: poll is one valid structure.
+            assert_eq!(unsafe { libc::poll(&mut poll, 1, 2000) }, 1, "a descriptor stayed open");
+            assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn expected_descriptors_arrive() {
+        let (ours, theirs) = socketpair().unwrap();
+        send(&ours, &7, &[0, 1, 2]).unwrap();
+        let (value, fds) = receive::<i32>(&theirs, None, 3).unwrap();
+        assert_eq!((value, fds.len()), (7, 3));
+    }
 }

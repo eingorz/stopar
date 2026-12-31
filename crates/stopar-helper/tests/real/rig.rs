@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        LazyLock, OnceLock,
+        Condvar, LazyLock, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
     thread::sleep,
@@ -122,15 +122,7 @@ static PROTON: LazyLock<Result<Proton, String>> = LazyLock::new(|| {
 
 /// Temporary directory of this run.
 pub fn tmp() -> &'static Path {
-    static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        // A helper role runs in another process but in the same directory.
-        let dir = env::var_os("STOPAR_TEST_TMP")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("real-{}", std::process::id())));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    })
+    programs::run::dir()
 }
 
 fn copy_tree(from: &Path, to: &Path) {
@@ -145,16 +137,82 @@ pub fn prepare(kind: Kind) {
     }
 }
 
-/// A finished prefix that each test copies.
+/// Tells a role which prefix it may use; the test that started it holds the prefix.
+pub const PREFIX: &str = "STOPAR_TEST_PREFIX";
+/// Most prefixes of one platform, with the template. Each has thousands of files, so tests wait for a free
+/// one instead.
+const MAX_PREFIXES: usize = 3;
+
+struct Pool {
+    idle: Vec<PathBuf>,
+    made: usize,
+}
+
+static POOLS: [Mutex<Pool>; 2] = [const { Mutex::new(Pool { idle: Vec::new(), made: 0 }) }; 2];
+static RETURNED: Condvar = Condvar::new();
+static RETURNED_PROTON: Condvar = Condvar::new();
+
+/// A prefix that only one test uses at a time. The next one gets it once no process of Wine is left in it, so
+/// each test starts its own Wine server and services.
+pub struct Prefix {
+    pub dir: PathBuf,
+    /// `None` in a role, where the prefix belongs to the test.
+    platform: Option<Platform>,
+    /// All processes have ended, so another test may use it.
+    pub clean: bool,
+}
+
+fn pool(platform: Platform) -> (&'static Mutex<Pool>, &'static Condvar) {
+    if platform == Platform::Proton { (&POOLS[1], &RETURNED_PROTON) } else { (&POOLS[0], &RETURNED) }
+}
+
+impl Prefix {
+    pub fn take(platform: Platform) -> Option<Self> {
+        if platform == Platform::Native {
+            return None;
+        }
+        if let Some(dir) = env::var_os(PREFIX) {
+            return Some(Self { dir: dir.into(), platform: None, clean: false });
+        }
+        let template = template(platform);
+        let (pool, returned) = pool(platform);
+        let full = |p: &mut Pool| p.idle.is_empty() && p.made == MAX_PREFIXES;
+        let (mut pool, waited) =
+            returned.wait_timeout_while(pool.lock().unwrap(), Duration::from_secs(100), full).unwrap();
+        assert!(!waited.timed_out(), "no test returned a usable prefix");
+        let dir = pool.idle.pop().unwrap_or_else(|| {
+            pool.made += 1;
+            // Once all copies are made, the template serves as the last prefix.
+            if pool.made == MAX_PREFIXES {
+                return template.to_owned();
+            }
+            let dir = tmp().join(format!("prefix-{}", next_id()));
+            copy_tree(template, &dir);
+            dir
+        });
+        Some(Self { dir, platform: Some(platform), clean: false })
+    }
+}
+
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        let Some(platform) = self.platform else { return };
+        // One in which processes are left is not used again.
+        if self.clean {
+            let (pool, returned) = pool(platform);
+            pool.lock().unwrap().idle.push(std::mem::take(&mut self.dir));
+            returned.notify_one();
+        }
+    }
+}
+
+/// A finished prefix from which the others are copied.
 fn template(platform: Platform) -> &'static Path {
     static WINE: OnceLock<PathBuf> = OnceLock::new();
     static PROTON_PREFIX: OnceLock<PathBuf> = OnceLock::new();
     let cell = if platform == Platform::Proton { &PROTON_PREFIX } else { &WINE };
     cell.get_or_init(|| {
         let dir = tmp().join(format!("template-{platform:?}"));
-        if env::var_os("STOPAR_TEST_TMP").is_some() {
-            return dir;
-        }
         if platform == Platform::Proton {
             copy_tree(&PROTON.as_ref().unwrap().dir, &tmp().join("proton"));
         }
@@ -221,14 +279,14 @@ fn command(kind: Kind, dir: &Path, id: &str, program: &str, args: &[&str]) -> Co
         }
         Platform::Proton => {
             // Everything Proton or the runtime would write to Steam goes to the temporary directory.
-            for name in ["compat", "client", "var"] {
-                fs::create_dir_all(dir.join(name)).unwrap();
+            let var = tmp().join("runtime");
+            for dir in [&dir.join("compat"), &dir.join("client"), &var] {
+                fs::create_dir_all(dir).unwrap();
             }
             command
                 .env("STEAM_COMPAT_DATA_PATH", dir.join("compat"))
                 .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", dir.join("client"))
-                .env("PRESSURE_VESSEL_VARIABLE_DIR", dir.join("var"))
-                .env("PRESSURE_VESSEL_GC_RUNTIMES", "0")
+                .env("PRESSURE_VESSEL_VARIABLE_DIR", var)
                 .env("PYTHONDONTWRITEBYTECODE", "1");
         }
     }
@@ -246,11 +304,12 @@ fn marked(id: &str) -> Vec<process::Process> {
     process::tree(&process::list(), own).into_iter().filter(|p| p.pid != own && is_marked(p.pid)).collect()
 }
 
-fn kill_marked(id: &str) {
+/// `false` if some of them would not end.
+fn kill_marked(id: &str) -> bool {
     for _ in 0..200 {
         let left = marked(id);
         if left.is_empty() {
-            return;
+            return true;
         }
         for p in left {
             // SAFETY: we started the process, it carries our mark.
@@ -262,6 +321,7 @@ fn kill_marked(id: &str) {
         sleep(Duration::from_millis(10));
     }
     eprintln!("{id}: some processes cannot be ended");
+    false
 }
 
 pub struct Rig {
@@ -273,6 +333,8 @@ pub struct Rig {
     /// The tests' own access for checking; the tests are an ancestor of all targets.
     pub mem: Memory,
     pub client: Option<Client>,
+    /// Returned after all processes have ended.
+    pub prefix: Option<Prefix>,
 }
 
 pub struct Options<'a> {
@@ -293,10 +355,8 @@ impl Rig {
     pub fn start(kind: Kind, via: Via, options: Options) -> Self {
         let id = options.id.unwrap_or_else(next_id);
         let dir = tmp().join(&id);
-        match kind.platform {
-            Platform::Native => fs::create_dir_all(&dir).unwrap(),
-            platform => copy_tree(template(platform), &dir),
-        }
+        fs::create_dir_all(&dir).unwrap();
+        let prefix = Prefix::take(kind.platform);
         let (program, mut args) = (kind.program().unwrap(), Vec::new());
         let program = if options.launcher {
             args.push(program);
@@ -309,7 +369,7 @@ impl Rig {
         let drive = if kind.platform == Platform::Native { "" } else { "Z:" };
         let report_arg = format!("--report={drive}{}", report.display());
         args.push(&report_arg);
-        let game = command(kind, &dir, &id, program, &args);
+        let game = command(kind, prefix.as_ref().map_or(&dir, |p| &p.dir), &id, program, &args);
         let log = dir.join("out.log");
         let out = File::create(&log).unwrap();
         let wrap = |mut wrapper: Command| {
@@ -351,11 +411,26 @@ impl Rig {
             },
         };
         let mem = Memory::open(pid).expect("tests may access their own descendant");
-        Self { id, pid, root, addresses, mem, client }
+        Self { id, pid, root, addresses, mem, client, prefix }
     }
 
     pub fn addr(&self, name: &str) -> u64 {
         self.addresses[name]
+    }
+
+    /// Lets the program restart itself through `exec` and follows it.
+    pub fn restart(&mut self) {
+        let dir = tmp().join(&self.id);
+        let report = dir.join("report");
+        fs::remove_file(&report).unwrap();
+        self.act(3);
+        self.addresses = wait_for_addresses(&report, &dir.join("out.log"));
+        self.mem = Memory::open(self.pid).unwrap();
+    }
+
+    /// Writes the number of an action, see `target.c`.
+    pub fn act(&self, action: u32) {
+        self.mem.write(self.addr("action"), &action.to_le_bytes()).unwrap();
     }
 
     pub fn processes(&self) -> Vec<process::Process> {
@@ -375,7 +450,18 @@ impl Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.client = None;
-        kill_marked(&self.id);
+        // The mark of a program that disabled dumps cannot be read.
+        if process::tree(&process::list(), std::process::id() as i32).iter().any(|p| p.pid == self.pid) {
+            // SAFETY: it is our descendant.
+            unsafe {
+                libc::kill(self.pid, libc::SIGKILL);
+                libc::waitpid(self.pid, std::ptr::null_mut(), 0);
+            }
+        }
+        let clean = kill_marked(&self.id);
+        if let Some(prefix) = &mut self.prefix {
+            prefix.clean = clean;
+        }
     }
 }
 
@@ -411,6 +497,6 @@ pub fn cleanup() {
         unsafe { libc::kill(p.pid, libc::SIGKILL) };
     }
     if env::var_os("STOPAR_TEST_KEEP").is_none() {
-        let _ = fs::remove_dir_all(tmp());
+        programs::run::finish();
     }
 }

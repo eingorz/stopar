@@ -4,7 +4,7 @@
 //! through the TEB: it points to itself and to the PEB, so it can be found without ptrace.
 
 use crate::{Mapping, Memory, Result};
-use std::collections::HashMap;
+use std::{collections::HashMap, fs::File, os::unix::fs::FileExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bits {
@@ -55,7 +55,7 @@ pub fn list(mem: &Memory, maps: &[Mapping]) -> Vec<Module> {
                 name: m.file_name().unwrap_or_default().to_owned(),
                 path: m.path.clone(),
                 base: m.start,
-                size: elf_size(mem, m.start, bits).unwrap_or(m.len()),
+                size: elf_size(mem, m.start, bits).filter(|s| m.start.checked_add(*s).is_some()).unwrap_or(m.len()),
                 kind: ModuleKind::Elf,
                 bits,
                 in_loader: false,
@@ -87,72 +87,102 @@ pub fn find<'a>(modules: &'a [Module], name: &str) -> Option<&'a Module> {
     hits.first().copied()
 }
 
-/// Space for code in a 32-bit program under new Wine.
-///
-/// Wine reserves the whole 4 GB there, so no address is free, and Wine would eventually overwrite
-/// a foreign mapping inside the reservation. It allocates only in 64 kB units, though, so it does not
-/// use the rest of the last block of a module while that is loaded. So only modules that are never unloaded count.
-pub fn wine_slack(mem: &Memory, maps: &[Mapping], size: u64) -> Option<u64> {
-    const GRANULARITY: u64 = 0x1_0000;
+/// What is needed to choose a place for code. Finding it out means searching a lot of memory, so it is
+/// done while the game runs; with the game stopped, a look at its maps is enough.
+pub struct CodeSpace {
+    pub bits: Bits,
+    /// Ends of modules that are never unloaded; only in 32-bit programs under Wine.
+    module_ends: Vec<u64>,
+}
+
+impl CodeSpace {
+    /// `exe` is the file `/proc/PID/exe`.
+    pub fn find(mem: &Memory, maps: &[Mapping], exe: &File) -> Result<Self> {
+        let image = main_image(mem, maps);
+        let bits = program_bits(mem, image, exe)?;
+        let module_ends = match image {
+            Some(image) if bits == Bits::B32 => permanent_module_ends(mem, maps, image),
+            _ => Vec::new(),
+        };
+        Ok(Self { bits, module_ends })
+    }
+
+    /// Space for code in a 32-bit program under new Wine.
+    ///
+    /// Wine reserves the whole 4 GB there, so no address is free, and Wine would eventually overwrite
+    /// a foreign mapping inside the reservation. It allocates only in 64 kB units, though, so it does not
+    /// use the rest of the last block of a module while that is loaded. So only modules that are never unloaded count.
+    pub fn wine_slack(&self, maps: &[Mapping], size: u64) -> Option<u64> {
+        const GRANULARITY: u64 = 0x1_0000;
+        self.module_ends.iter().find_map(|&end| {
+            let block_end = end.checked_next_multiple_of(GRANULARITY).filter(|e| *e <= 1 << 32)?;
+            maps.iter().filter(|m| !m.read && !m.write && !m.exec && !m.is_file()).find_map(|m| {
+                let start = m.start.max(end);
+                (start.checked_add(size)? <= m.end.min(block_end)).then_some(start)
+            })
+        })
+    }
+}
+
+fn permanent_module_ends(mem: &Memory, maps: &[Mapping], image: u64) -> Vec<u64> {
     const PERMANENT: &[&str] =
         &["ntdll.dll", "kernel32.dll", "kernelbase.dll", "wow64.dll", "wow64cpu.dll", "wow64win.dll"];
-    let image = main_image(mem, maps);
     let permanent =
-        |m: &Module| Some(m.base) == image || m.in_loader && PERMANENT.contains(&m.name.to_ascii_lowercase().as_str());
-    list(mem, maps).iter().filter(|m| permanent(m)).find_map(|module| {
-        let end = module.base + module.size.next_multiple_of(0x1000);
-        let block_end = end.next_multiple_of(GRANULARITY);
-        maps.iter().filter(|m| !m.read && !m.write && !m.exec && !m.is_file()).find_map(|m| {
-            let start = m.start.max(end);
-            (block_end <= 1 << 32 && start + size <= m.end.min(block_end)).then_some(start)
-        })
-    })
+        |m: &Module| m.base == image || m.in_loader && PERMANENT.contains(&m.name.to_ascii_lowercase().as_str());
+    let end = |m: &Module| m.base.checked_add(m.size)?.checked_next_multiple_of(0x1000);
+    list(mem, maps).iter().filter(|m| permanent(m)).filter_map(end).collect()
 }
 
 /// Bitness of the program: with Wine from the PE header of the main `.exe`, otherwise from ELF.
 pub fn target_bits(mem: &Memory, maps: &[Mapping]) -> Result<Bits> {
-    if let Some(image) = main_image(mem, maps)
-        && let Some(header) = pe_header(mem, image)
-    {
+    program_bits(mem, main_image(mem, maps), &File::open(format!("/proc/{}/exe", mem.pid()))?)
+}
+
+fn program_bits(mem: &Memory, image: Option<u64>, exe: &File) -> Result<Bits> {
+    if let Some(header) = image.and_then(|image| pe_header(mem, image)) {
         return Ok(header.bits);
     }
     let mut class = [0; 5];
-    let exe = std::fs::File::open(format!("/proc/{}/exe", mem.pid()))?;
-    std::os::unix::fs::FileExt::read_exact_at(&exe, &mut class, 0)?;
+    exe.read_exact_at(&mut class, 0)?;
     Ok(if class[4] == 1 { Bits::B32 } else { Bits::B64 })
 }
 
 /// Extent of the `PT_LOAD` segments including `.bss`, which has no file name in maps.
+///
+/// The target controls everything read here and below, so addresses are added with a check.
 fn elf_size(mem: &Memory, base: u64, bits: Bits) -> Option<u64> {
     const PT_LOAD: u32 = 1;
     let wide = bits == Bits::B64;
     let word = |addr| if wide { mem.read_u64(addr).ok() } else { mem.read_u32(addr).ok().map(u64::from) };
     let (table, entry_size, count) = if wide { (0x20, 0x36, 0x38) } else { (0x1c, 0x2a, 0x2c) };
     let (vaddr, mem_size) = if wide { (0x10, 0x28) } else { (0x08, 0x14) };
-    let (table, entry_size) = (base + word(base + table)?, u64::from(mem.read_u16(base + entry_size).ok()?));
+    let field = |offset| base.checked_add(offset);
+    let table = field(word(field(table)?)?)?;
+    let entry_size = u64::from(mem.read_u16(field(entry_size)?).ok()?);
     let (mut low, mut high) = (u64::MAX, 0);
-    for i in 0..u64::from(mem.read_u16(base + count).ok()?) {
-        let header = table + i * entry_size;
+    for i in 0..u64::from(mem.read_u16(field(count)?).ok()?) {
+        let header = table.checked_add(i * entry_size)?;
         if mem.read_u32(header).ok()? == PT_LOAD {
-            let start = word(header + vaddr)?;
+            let start = word(header.checked_add(vaddr)?)?;
             low = low.min(start);
-            high = high.max(start.checked_add(word(header + mem_size)?)?);
+            high = high.max(start.checked_add(word(header.checked_add(mem_size)?)?)?);
         }
     }
     high.checked_sub(low & !0xfff)
 }
 
 fn pe_header(mem: &Memory, base: u64) -> Option<PeHeader> {
-    let pe = base + u64::from(mem.read_u32(base + 0x3c).ok().filter(|o| *o < 0x1000)?);
+    let offset = mem.read_u32(base.checked_add(0x3c)?).ok().filter(|o| *o < 0x1000)?;
+    let pe = base.checked_add(offset.into())?;
     if mem.read_u32(pe).ok()? != u32::from_le_bytes(*b"PE\0\0") {
         return None;
     }
-    let bits = match mem.read_u16(pe + 24).ok()? {
+    let bits = match mem.read_u16(pe.checked_add(24)?).ok()? {
         0x10b => Bits::B32,
         0x20b => Bits::B64,
         _ => return None,
     };
-    Some(PeHeader { size: mem.read_u32(pe + 24 + 56).ok()?.into(), bits })
+    Some(PeHeader { size: mem.read_u32(pe.checked_add(24 + 56)?).ok()?.into(), bits })
 }
 
 /// Layout of the TEB, PEB and loader entries for one bitness.
@@ -193,7 +223,9 @@ const LAYOUT32: Layout = Layout {
 };
 
 impl Layout {
-    fn ptr(&self, mem: &Memory, addr: u64) -> Option<u64> {
+    /// The pointer stored `offset` bytes behind `base`.
+    fn ptr(&self, mem: &Memory, base: u64, offset: u64) -> Option<u64> {
+        let addr = base.checked_add(offset)?;
         if self.pointer == 8 { mem.read_u64(addr).ok() } else { mem.read_u32(addr).ok().map(u64::from) }
     }
 
@@ -217,9 +249,9 @@ impl Layout {
                 }
                 let peb = self.ptr_in(page, self.teb_peb);
                 let valid = self
-                    .ptr(mem, peb + self.peb_image)
+                    .ptr(mem, peb, self.peb_image)
                     .is_some_and(|image| image != 0 && pe_header(mem, image).is_some())
-                    && self.ptr(mem, peb + self.peb_ldr).is_some_and(|ldr| ldr != 0);
+                    && self.ptr(mem, peb, self.peb_ldr).is_some_and(|ldr| ldr != 0);
                 if valid {
                     return Some(peb);
                 }
@@ -228,27 +260,28 @@ impl Layout {
         None
     }
 
-    fn unicode_string(&self, mem: &Memory, addr: u64) -> Option<String> {
+    fn unicode_string(&self, mem: &Memory, entry: u64, offset: u64) -> Option<String> {
+        let addr = entry.checked_add(offset)?;
         let len = mem.read_u16(addr).ok()? as usize;
-        let bytes = mem.read_vec(self.ptr(mem, addr + self.pointer)?, len).ok()?;
+        let bytes = mem.read_vec(self.ptr(mem, addr, self.pointer)?, len).ok()?;
         let units: Vec<u16> = bytes.as_chunks().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         Some(String::from_utf16_lossy(&units))
     }
 
     fn collect(&self, mem: &Memory, maps: &[Mapping], out: &mut HashMap<u64, LoaderEntry>) -> Option<()> {
         let peb = self.find_peb(mem, maps)?;
-        let head = self.ptr(mem, peb + self.peb_ldr)? + self.ldr_list;
-        let mut entry = self.ptr(mem, head)?;
+        let head = self.ptr(mem, peb, self.peb_ldr)?.checked_add(self.ldr_list)?;
+        let mut entry = self.ptr(mem, head, 0)?;
         // The list may change while we read it, hence a fixed cap.
         for _ in 0..4096 {
             if entry == head || entry == 0 {
                 break;
             }
-            let base = self.ptr(mem, entry + self.entry_base)?;
-            let name = self.unicode_string(mem, entry + self.entry_base_name).unwrap_or_default();
-            let path = self.unicode_string(mem, entry + self.entry_full_name).unwrap_or_default();
+            let base = self.ptr(mem, entry, self.entry_base)?;
+            let name = self.unicode_string(mem, entry, self.entry_base_name).unwrap_or_default();
+            let path = self.unicode_string(mem, entry, self.entry_full_name).unwrap_or_default();
             out.insert(base, LoaderEntry { name, path });
-            entry = self.ptr(mem, entry)?;
+            entry = self.ptr(mem, entry, 0)?;
         }
         Some(())
     }
@@ -271,5 +304,82 @@ fn main_image(mem: &Memory, maps: &[Mapping]) -> Option<u64> {
     if !is_wine(maps) {
         return None;
     }
-    [&LAYOUT32, &LAYOUT64].into_iter().find_map(|l| l.find_peb(mem, maps).and_then(|peb| l.ptr(mem, peb + l.peb_image)))
+    [&LAYOUT32, &LAYOUT64].into_iter().find_map(|l| l.find_peb(mem, maps).and_then(|peb| l.ptr(mem, peb, l.peb_image)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maps::parse;
+
+    /// A file in RAM stands in for the memory of a program with broken or hostile headers.
+    fn memory(name: &str, parts: &[(u64, &[u8])]) -> Memory {
+        let name = std::ffi::CString::new(name).unwrap();
+        // SAFETY: name is a valid C string and nobody else owns the returned fd.
+        let file = unsafe {
+            let fd = libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC);
+            assert!(fd >= 0);
+            <File as std::os::fd::FromRawFd>::from_raw_fd(fd)
+        };
+        file.set_len(0x4000).unwrap();
+        for (at, bytes) in parts {
+            file.write_all_at(bytes, *at).unwrap();
+        }
+        Memory::from_fd(0, file.into())
+    }
+
+    #[test]
+    fn header_addresses_do_not_overflow() {
+        let mem = memory("empty", &[]);
+        for base in [u64::MAX, u64::MAX - 0x3c, u64::MAX - 0x40] {
+            assert!(pe_header(&mem, base).is_none());
+            assert!(elf_size(&mem, base, Bits::B64).is_none());
+            assert!(LAYOUT64.ptr(&mem, base, 0x40).is_none());
+            assert!(LAYOUT32.unicode_string(&mem, base, 0x40).is_none());
+        }
+    }
+
+    #[test]
+    fn elf_with_extreme_offsets_keeps_the_mapped_size() {
+        let maps = parse("1000-2000 r--p 0 0:0 7 /lib/bad.so\n");
+        let max = u64::MAX.to_le_bytes();
+        // The program header table lies past the end of the address space.
+        let far_table = memory("far-table", &[(0x1000, b"\x7fELF\x02"), (0x1020, &max), (0x1038, &[1])]);
+        // A segment so large that the end of the module does not fit into 64 bits.
+        let (table, entry, huge) = (0x40u64.to_le_bytes(), [56u8, 0], (u64::MAX - 0xfff).to_le_bytes());
+        let huge_segment = memory(
+            "huge-segment",
+            &[
+                (0x1000, b"\x7fELF\x02"),
+                (0x1020, &table),
+                (0x1036, &entry),
+                (0x1038, &[1]),
+                (0x1040, &[1]),
+                (0x1068, &huge),
+            ],
+        );
+        for mem in [far_table, huge_segment] {
+            assert_eq!(list(&mem, &maps)[0].size, 0x1000);
+        }
+    }
+
+    #[test]
+    fn teb_with_an_extreme_peb_is_skipped() {
+        let maps = parse("1000-2000 rw-p 0 0:0 0\n1000-2000 r-xp 0 0:0 7 /wine/ntdll.so\n");
+        let peb = (u64::MAX - 8).to_le_bytes();
+        let mem = memory("teb", &[(0x1030, &0x1000u64.to_le_bytes()), (0x1060, &peb)]);
+        assert!(LAYOUT64.find_peb(&mem, &maps).is_none());
+        assert!(loader_entries(&mem, &maps).is_empty());
+    }
+
+    #[test]
+    fn wine_slack_uses_only_reserved_space_behind_a_module() {
+        let space = |end| CodeSpace { bits: Bits::B32, module_ends: vec![end] };
+        let maps = parse("400000-40a000 r-xp 0 0:0 7 /g.exe\n40a000-900000 ---p 0 0:0 0\n");
+        assert_eq!(space(0x40a000).wine_slack(&maps, 0x1000), Some(0x40a000));
+        assert_eq!(space(0x40a000).wine_slack(&maps, 0x7000), None);
+        assert_eq!(space(0x400000).wine_slack(&maps, 0x1000), None);
+        assert_eq!(space(u64::MAX - 0xfff).wine_slack(&maps, 0x1000), None);
+        assert_eq!(space(0x40a000).wine_slack(&maps, u64::MAX), None);
+    }
 }

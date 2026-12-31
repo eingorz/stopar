@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1.0/policyconfig.dtd">
+<policyconfig>
+  <vendor>Stopar</vendor>
+  <vendor_url>https://github.com/eingorz/stopar</vendor_url>
+  <action id="io.github.eingorz.stopar.helper">
+    <description>Access the memory of a running game</description>
+    <message>Authentication is required to let Stopar read and change the memory of one of your running programs</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/stopar/stopar-helper</annotate>
+  </action>
+</policyconfig>

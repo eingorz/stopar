@@ -3,9 +3,13 @@
 //!
 //! It consists of two processes: the worker talks to Stopar and holds ptrace, the watchdog (its
 //! parent) waits for its end and restores the target after a crash.
+//!
+//! After a start through `pkexec` both give up root before they do anything else, see `privileges`.
 
 mod journal;
+mod privileges;
 mod server;
+mod target;
 mod tracer;
 
 use journal::Journal;
@@ -19,9 +23,10 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Command, ExitCode, Stdio, exit},
+    time::Duration,
 };
-use stopar_helper::protocol::{self, Response};
-use stopar_target::Memory;
+use stopar_helper::protocol::{self, FailKind, Response};
+use target::{Caller, Target};
 
 const IGNORED: [i32; 4] = [libc::SIGINT, libc::SIGHUP, libc::SIGTERM, libc::SIGPIPE];
 
@@ -44,13 +49,20 @@ fn run() -> Result<u8, String> {
     };
     // SAFETY: only reads the identity of the process.
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
-    let caller = caller_uid(uid, euid)?;
+    let uid = caller_uid(uid, euid)?;
     if euid == 0 && !launch.is_empty() {
         return Err("--launch must not run as root".into());
     }
     // SAFETY: fd 0 is our end of the socket and nobody else in this process uses it.
     let socket = unsafe { OwnedFd::from_raw_fd(0) };
-    check_peer(&socket, caller)?;
+    let (caller, groups) = check_peer(&socket, uid)?;
+    if euid == 0 {
+        privileges::drop_root(caller, &groups).map_err(|e| format!("cannot give up root: {e}"))?;
+    }
+    // If the parent ignored this signal, the kernel would not tell us how the worker ended.
+    // SAFETY: only restores the default action.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    let (to_watchdog, from_worker) = protocol::socketpair().map_err(|e| e.to_string())?;
     let journal = Journal::new().map_err(|e| e.to_string())?;
     // After a crash of the worker the game becomes a child of the watchdog, which may then repair it.
     subreaper();
@@ -60,7 +72,9 @@ fn run() -> Result<u8, String> {
         0 => {
             // SAFETY: getppid changes nothing.
             let watchdog = unsafe { libc::getppid() };
-            exit(work(socket, caller, journal, &launch, watchdog))
+            drop(from_worker);
+            let server = Server { socket, watchdog: to_watchdog, caller, journal, target: None };
+            exit(work(server, &launch, watchdog))
         }
         worker => {
             // SAFETY: only ignores signals; the watchdog must survive Ctrl+C and the end of the session.
@@ -69,7 +83,8 @@ fn run() -> Result<u8, String> {
                     libc::signal(signal, libc::SIG_IGN);
                 }
             }
-            Ok(watch(socket, journal, worker))
+            drop(to_watchdog);
+            Ok(watch(socket, from_worker, caller, journal, worker))
         }
     }
 }
@@ -88,20 +103,29 @@ fn caller_uid(uid: u32, euid: u32) -> Result<u32, String> {
     }
 }
 
-/// The other end must belong to the same user.
-fn check_peer(socket: &OwnedFd, caller: u32) -> Result<(), String> {
-    // SAFETY: the structure holds only numbers and the length matches its size.
-    let (result, peer) = unsafe {
+/// The other end must belong to the same user. Returns the identity that user had when creating the socket.
+fn check_peer(socket: &OwnedFd, uid: u32) -> Result<(Caller, Vec<u32>), String> {
+    // SAFETY: the structure and the array hold only numbers and the lengths match their sizes.
+    let (peer, groups) = unsafe {
         let mut peer: libc::ucred = mem::zeroed();
         let mut len = size_of::<libc::ucred>() as u32;
-        let result =
-            libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&raw mut peer).cast(), &mut len);
-        (result, peer)
+        let option = |name, value, len| libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, name, value, len);
+        if option(libc::SO_PEERCRED, (&raw mut peer).cast(), &mut len) < 0 {
+            return Err("stdin must be a socket from Stopar".into());
+        }
+        // The kernel allows no more groups than this.
+        let mut groups = vec![0u32; 65536];
+        let mut len = (groups.len() * size_of::<u32>()) as u32;
+        if option(libc::SO_PEERGROUPS, groups.as_mut_ptr().cast(), &mut len) < 0 {
+            return Err(format!("cannot read the groups of the user: {}", io::Error::last_os_error()));
+        }
+        groups.truncate(len as usize / size_of::<u32>());
+        (peer, groups)
     };
-    if result < 0 {
-        return Err("stdin must be a socket from Stopar".into());
+    if peer.uid != uid {
+        return Err("socket belongs to a different user".into());
     }
-    if peer.uid != caller { Err("socket belongs to a different user".into()) } else { Ok(()) }
+    Ok((Caller { uid, gid: peer.gid }, groups))
 }
 
 fn subreaper() {
@@ -109,7 +133,7 @@ fn subreaper() {
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
 }
 
-fn work(socket: OwnedFd, caller: u32, journal: Journal, launch: &[OsString], watchdog: i32) -> i32 {
+fn work(mut server: Server, launch: &[OsString], watchdog: i32) -> i32 {
     subreaper();
     let launched = match launch {
         [] => None,
@@ -121,46 +145,48 @@ fn work(socket: OwnedFd, caller: u32, journal: Journal, launch: &[OsString], wat
                 Ok(child) => Some(child.id() as i32),
                 Err(e) => {
                     let message = format!("cannot start {}: {e}", program.to_string_lossy());
-                    let kind = protocol::FailKind::Other;
-                    let _ = protocol::send(&socket, &Response::Failed { kind, message }, None);
+                    let kind = FailKind::Other;
+                    let _ = protocol::send(&server.socket, &Response::Failed { kind, message }, &[]);
                     return 0;
                 }
             }
         }
     };
     let ready = Response::Ready { launched, worker: std::process::id() as i32 };
-    if protocol::send(&socket, &ready, None).is_err() {
+    if protocol::send(&server.socket, &ready, &[]).is_err() {
         return 0;
     }
-    Server { socket, caller, journal, target: None }.run(watchdog)
+    server.run(watchdog)
 }
 
 /// Waits for the end of the worker and reverts its changes after a crash.
-fn watch(socket: OwnedFd, journal: Journal, worker: i32) -> u8 {
-    let mut status = 0;
-    // SAFETY: status is a valid variable.
-    while unsafe { libc::waitpid(worker, &mut status, 0) } < 0 {
-        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-            break;
-        }
-    }
-    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+fn watch(socket: OwnedFd, from_worker: OwnedFd, caller: Caller, journal: Journal, worker: i32) -> u8 {
+    if ended_in_order(worker) {
         return 0;
     }
-    let (restored, problems) = recover(&journal);
+    let (restored, problems) = match protocol::receive::<i32>(&from_worker, Some(Duration::ZERO), 3) {
+        Ok((pid, fds)) => match fds.try_into() {
+            Ok(fds) => tracer::restore_all(&Target::from_descriptors(pid, caller, fds), &journal),
+            Err(_) => (0, vec!["the worker passed on an incomplete target".into()]),
+        },
+        // The worker had no target yet.
+        Err(_) => (0, Vec::new()),
+    };
     let failed = !problems.is_empty();
-    let _ = protocol::send(&socket, &Response::WorkerDied { restored, problems }, None);
+    let _ = protocol::send(&socket, &Response::WorkerDied { restored, problems }, &[]);
     failed.into()
 }
 
-fn recover(journal: &Journal) -> (usize, Vec<String>) {
-    let Some(target) = journal.target().filter(|_| journal.is_dirty()) else { return (0, Vec::new()) };
-    if server::start_time(target.pid).ok() != Some(target.start_time) {
-        // The target has ended, there is nothing to restore.
-        return (0, Vec::new());
-    }
-    match Memory::open(target.pid).map_err(Into::into).and_then(|mem| tracer::restore_all(&mem, journal)) {
-        Ok(done) => done,
-        Err(e) => (0, vec![e.message]),
+/// `false` after a crash, and also if it is not known how the worker ended.
+fn ended_in_order(worker: i32) -> bool {
+    loop {
+        let mut status = 0;
+        // SAFETY: status is a valid variable.
+        if unsafe { libc::waitpid(worker, &mut status, 0) } == worker {
+            return libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return false;
+        }
     }
 }

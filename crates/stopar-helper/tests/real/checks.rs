@@ -1,25 +1,28 @@
 //! The individual checks. Each one starts its own test program.
 
 use crate::{
-    rig::{self, HELPER, Kind, Options, Platform, Rig, Via, tmp},
-    scan,
+    rig::{self, HELPER, Kind, Options, Platform, Prefix, Rig, Via, tmp},
+    root, scan,
 };
 use libtest_mimic::Failed;
 use std::{
     env,
     io::{BufRead, BufReader},
+    os::unix::process::CommandExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
 };
-use stopar_app::{Command as AppCommand, Effect, Origin, Reply, Session};
+use stopar_app::{Command as AppCommand, Config, Effect, Error as AppError, Origin, Reply, Session};
 use stopar_helper::{Client, Error, protocol::FailKind};
 use stopar_target::{
     Bits, Memory, ModuleKind, maps, modules,
     process::{self, Pick},
     watch::{Access, Watchpoint},
 };
+
+use stopar_testprogs::run::SHARED;
 
 pub type Outcome = Result<(), Failed>;
 
@@ -63,13 +66,13 @@ fn hp(rig: &Rig) -> Result<i32, Failed> {
     Ok(rig.mem.read_u32(rig.addr("hp"))? as i32)
 }
 
-fn hp_falls(rig: &Rig) -> Outcome {
+pub fn hp_falls(rig: &Rig) -> Outcome {
     let start = hp(rig)?;
     wait_until("HP falls", || hp(rig).is_ok_and(|now| now < start - 10))
 }
 
 /// A copy of all code from files, to show that nothing of ours remained.
-fn code(rig: &Rig) -> Result<Vec<(u64, String, Vec<u8>)>, Failed> {
+pub fn code(rig: &Rig) -> Result<Vec<(u64, String, Vec<u8>)>, Failed> {
     let exec = maps::read(rig.pid)?.into_iter().filter(|m| m.exec && m.read && m.is_file());
     Ok(exec
         .map(|m| {
@@ -81,7 +84,7 @@ fn code(rig: &Rig) -> Result<Vec<(u64, String, Vec<u8>)>, Failed> {
         .collect())
 }
 
-fn code_unchanged(rig: &Rig, before: &[(u64, String, Vec<u8>)]) -> Outcome {
+pub fn code_unchanged(rig: &Rig, before: &[(u64, String, Vec<u8>)]) -> Outcome {
     let now = code(rig)?;
     for (start, path, bytes) in before {
         if let Some((.., current)) = now.iter().find(|(s, p, _)| s == start && p == path) {
@@ -92,8 +95,8 @@ fn code_unchanged(rig: &Rig, before: &[(u64, String, Vec<u8>)]) -> Outcome {
     Ok(())
 }
 
-struct Hook {
-    patch: u32,
+pub struct Hook {
+    pub patch: u32,
     counter: u64,
 }
 
@@ -102,7 +105,7 @@ fn alloc_code(client: &mut Client, site: u64, far: bool) -> Result<u64, Error> {
 }
 
 /// God mode: skips the subtraction of HP and counts passes. `far` uses an absolute jump.
-fn install(client: &mut Client, mem: &Memory, site: u64, bits: u32, far: bool) -> Result<Hook, Error> {
+pub fn install(client: &mut Client, mem: &Memory, site: u64, bits: u32, far: bool) -> Result<Hook, Error> {
     let code = alloc_code(client, site, far)?;
     install_at(client, mem, code, site, bits, far)
 }
@@ -131,7 +134,7 @@ fn install_at(client: &mut Client, mem: &Memory, code: u64, site: u64, bits: u32
     Ok(Hook { patch, counter })
 }
 
-fn hook_works(rig: &Rig, hook: &Hook) -> Outcome {
+pub fn hook_works(rig: &Rig, hook: &Hook) -> Outcome {
     let count = || rig.mem.read_u32(hook.counter).unwrap_or(0);
     let start = count();
     wait_until("the hook counts", || count() > start.wrapping_add(20))?;
@@ -141,7 +144,7 @@ fn hook_works(rig: &Rig, hook: &Hook) -> Outcome {
     Ok(())
 }
 
-fn site_is_original(rig: &Rig) -> bool {
+pub fn site_is_original(rig: &Rig) -> bool {
     rig.mem.read_array::<14>(rig.addr("hook_site")).is_ok_and(|b| b == SITE)
 }
 
@@ -179,6 +182,12 @@ fn foreign(rig: &Rig, allowed: bool) -> Outcome {
         Err(e) => return Err(e.into()),
     }
     drop(client);
+    let mut session = Session::new(Config { helper: HELPER.into(), ..Config::default() });
+    match session.execute(Origin::User, AppCommand::AttachWithHelper { pid: rig.pid, privileged: false }) {
+        Ok(Reply::Attached { .. }) if allowed => {}
+        Err(AppError::NeedsHelper) if !allowed => {}
+        other => return Err(format!("session: {other:?}").into()),
+    }
     runs(rig)
 }
 
@@ -311,15 +320,15 @@ fn hook(kind: Kind, far: bool) -> Outcome {
 }
 
 /// Points at which the helper can kill itself with SIGKILL in a debug build.
-pub const STAGES: [&str; 6] =
-    ["stopped", "hijacked", "syscall-entry", "syscall-exit", "patch-before-write", "patch-after-write"];
+pub const STAGES: [&str; 7] =
+    ["open-stopped", "stopped", "hijacked", "syscall-entry", "syscall-exit", "patch-before-write", "patch-after-write"];
 
 pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
     let mut rig = Rig::start(kind, kind.via(), Options { fault: stage, ..Default::default() });
     let before = code(&rig)?;
     let mut client = rig.take_client(stage);
-    let mem = client.open(rig.pid)?;
-    match install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false) {
+    let opened = client.open(rig.pid);
+    match opened.and_then(|mem| install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false)) {
         Err(Error::HelperDied { problems, .. }) if problems.is_empty() => {}
         Err(e) => return Err(format!("{stage}: {e:?}").into()),
         Ok(_) => return Err(format!("{stage}: the helper did not crash").into()),
@@ -329,7 +338,7 @@ pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
     runs(&rig)
 }
 
-fn kill(pid: i32, signal: i32) {
+pub fn kill(pid: i32, signal: i32) {
     // SAFETY: only processes that the test itself started.
     unsafe { libc::kill(pid, signal) };
 }
@@ -369,20 +378,101 @@ pub fn kill_both(kind: Kind) -> Outcome {
 
 pub fn kill_ui(kind: Kind) -> Outcome {
     let id = format!("ui-{}", kind.name());
-    rig::prepare(kind);
-    let (mut child, mut lines) = spawn_role(&["ui", &kind.name(), &id], &id);
+    let prefix = Prefix::take(kind.platform);
+    let (mut child, mut lines) = spawn_role_in(prefix.as_ref(), &["ui", &kind.name(), &id], &id);
     let line = next_line(&mut lines)?;
     let fields: Vec<&str> = line.split(' ').collect();
     ensure!(fields[0] == "hooked", "{line}");
     let pid = fields[1].parse()?;
     let addresses =
         fields[2..].iter().filter_map(|f| f.split_once('=')).map(|(k, v)| (k.to_owned(), v.parse().unwrap())).collect();
-    let rig = Rig { id, pid, root: pid, addresses, mem: Memory::open(pid)?, client: None };
+    let rig = Rig { id, pid, root: pid, addresses, mem: Memory::open(pid)?, client: None, prefix };
     ensure!(!site_is_original(&rig), "the hook is not written");
     child.kill()?;
     child.wait()?;
     wait_until("the helper restored the bytes", || site_is_original(&rig))?;
     hp_falls(&rig)?;
+    runs(&rig)
+}
+
+/// After `exec` the same process is another program; the helper must keep its hands off it.
+pub fn restart_with_active_hook(kind: Kind) -> Outcome {
+    let mut rig = Rig::start(kind, kind.via(), Options::default());
+    let mut client = rig.take_client("");
+    let mem = client.open(rig.pid)?;
+    let hook = install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false)?;
+    hook_works(&rig, &hook)?;
+    rig.restart();
+    let before = code(&rig)?;
+    match client.alloc(None, 4096) {
+        Err(e) if e.is(FailKind::Gone) => {}
+        other => return Err(format!("allocation in the new program: {other:?}").into()),
+    }
+    kill(client.worker, libc::SIGKILL);
+    match client.wait_for_crash() {
+        Error::HelperDied { restored: 0, problems } if problems.is_empty() => {}
+        e => return Err(format!("watchdog: {e:?}").into()),
+    }
+    code_unchanged(&rig, &before)?;
+    hp_falls(&rig)?;
+    runs(&rig)
+}
+
+/// A process that disabled dumps is refused, and before the helper touches it with ptrace.
+pub fn refuses_disabled_dumps(kind: Kind) -> Outcome {
+    let rig = Rig::start(kind, Via::Test, Options::default());
+    let actions = rig.mem.read_u32(rig.addr("actions"))?;
+    // While we trace it, any attempt of the helper would end as `Busy`.
+    // SAFETY: attaches to our own test program without stopping it; ends with this thread.
+    let traced = unsafe { libc::ptrace(libc::PTRACE_SEIZE, rig.pid, 0, 0) };
+    ensure!(traced == 0, "cannot trace the test program");
+    rig.act(4);
+    wait_until("dumps are disabled", || rig.mem.read_u32(rig.addr("actions")).is_ok_and(|now| now > actions))?;
+    let mut client = Client::start(stopar_helper::direct(Path::new(HELPER)))?;
+    match client.open(rig.pid) {
+        Err(e) if e.is(FailKind::NotOwned) => {}
+        other => return Err(format!("protected process: {other:?}").into()),
+    }
+    runs(&rig)
+}
+
+/// Replaces code that a busy thread runs all the time with one-byte instructions. Restoring the longer
+/// original ones under a thread in the middle would crash the program.
+pub fn revert_under_a_busy_thread(kind: Kind) -> Outcome {
+    let mut rig = Rig::start(kind, kind.via(), Options::default());
+    let mut client = rig.take_client("");
+    client.open(rig.pid)?;
+    let site = rig.addr("hook_site");
+    let stay = [(site + 2, site + 2), (site + 4, site + 4), (site + 6, site + 6)];
+    for _ in 0..300 {
+        let patch = client.patch(site, &SITE, &[0x90; SITE.len()], &stay)?;
+        client.revert(patch)?;
+        ensure!(site_is_original(&rig), "the bytes were not restored");
+    }
+    hp_falls(&rig)?;
+    runs(&rig)
+}
+
+/// If the parent ignores SIGCHLD, the kernel does not tell the watchdog how the worker ended.
+pub fn crash_with_ignored_sigchld(kind: Kind) -> Outcome {
+    let rig = Rig::start(kind, Via::Namespace, Options::default());
+    let mut command = stopar_helper::direct(Path::new(HELPER));
+    // SAFETY: `signal` may be called between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut client = Client::start(command)?;
+    let mem = client.open(rig.pid)?;
+    install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false)?;
+    kill(client.worker, libc::SIGKILL);
+    match client.wait_for_crash() {
+        Error::HelperDied { restored: 1, problems } if problems.is_empty() => {}
+        e => return Err(format!("watchdog: {e:?}").into()),
+    }
+    ensure!(site_is_original(&rig), "the bytes were not restored");
     runs(&rig)
 }
 
@@ -406,25 +496,20 @@ pub fn finds_game(kind: Kind) -> Outcome {
     runs(&launcher)
 }
 
-/// The helper through `pkexec` on an unrelated process that denies direct access.
-pub fn privileged(kind: Kind) -> Outcome {
-    let rig = Rig::start(kind, Via::Test, Options::default());
-    let before = code(&rig)?;
-    let mut client = Client::start(stopar_helper::privileged(Path::new(HELPER)))?;
-    let mem = client.open(rig.pid)?;
-    let hook = install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false)?;
-    hook_works(&rig, &hook)?;
-    drop(client);
-    code_unchanged(&rig, &before)?;
-    hp_falls(&rig)?;
-    runs(&rig)
+pub fn spawn_role(args: &[&str], id: &str) -> (Child, impl Iterator<Item = std::io::Result<String>> + use<>) {
+    spawn_role_in(None, args, id)
 }
 
-pub fn spawn_role(args: &[&str], id: &str) -> (Child, impl Iterator<Item = std::io::Result<String>> + use<>) {
+fn spawn_role_in(
+    prefix: Option<&Prefix>,
+    args: &[&str],
+    id: &str,
+) -> (Child, impl Iterator<Item = std::io::Result<String>> + use<>) {
     let mut child = Command::new(env::current_exe().unwrap())
+        .envs(prefix.map(|p| (rig::PREFIX, &p.dir)))
         .arg("--role")
         .args(args)
-        .env("STOPAR_TEST_TMP", tmp())
+        .env(SHARED, tmp())
         .env("STOPAR_TEST_RIG", id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -440,6 +525,9 @@ pub fn next_line(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> R
 
 /// Helper processes that a test kills with SIGKILL.
 pub fn role(args: &[String]) {
+    // Some of them run forever, and nobody would end them after a kill -9 of the tests.
+    // SAFETY: only asks for a signal at the end of the parent.
+    unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
     match args[0].as_str() {
         "watch" => {
             let (pid, addr) = (args[1].parse().unwrap(), args[2].parse().unwrap());
@@ -467,6 +555,7 @@ pub fn role(args: &[String]) {
             }
         }
         "scan" => scan::scan_forever(),
+        "root" => root::role(&args[1..]),
         other => panic!("unknown role {other}"),
     }
 }

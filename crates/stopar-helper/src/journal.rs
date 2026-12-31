@@ -33,14 +33,6 @@ pub struct Patch {
     pub new: [u8; MAX_PATCH],
 }
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub struct Target {
-    pub pid: i32,
-    /// Start time: reveals that another process got the PID meanwhile.
-    pub start_time: u64,
-}
-
 #[repr(C)]
 struct Slot<T> {
     active: AtomicU32,
@@ -49,7 +41,6 @@ struct Slot<T> {
 
 #[repr(C)]
 struct Shared {
-    target: Slot<Target>,
     hijack: Slot<Hijack>,
     patches: [Slot<Patch>; MAX_PATCHES],
 }
@@ -73,34 +64,24 @@ impl Journal {
         if base == libc::MAP_FAILED { Err(io::Error::last_os_error()) } else { Ok(Self(base.cast())) }
     }
 
-    pub fn set_target(&self, value: Target) {
-        // SAFETY: the pointer leads to a mapping that is never freed.
-        unsafe { set(&raw mut (*self.0).target, value) }
-    }
-
-    pub fn target(&self) -> Option<Target> {
-        // SAFETY: see set_target.
-        unsafe { get(&raw const (*self.0).target) }
-    }
-
     pub fn set_hijack(&self, value: Hijack) {
-        // SAFETY: see set_target.
+        // SAFETY: the pointer leads to a mapping that is never freed.
         unsafe { set(&raw mut (*self.0).hijack, value) }
     }
 
     pub fn hijack(&self) -> Option<Hijack> {
-        // SAFETY: see set_target.
+        // SAFETY: see set_hijack.
         unsafe { get(&raw const (*self.0).hijack) }
     }
 
     pub fn clear_hijack(&self) {
-        // SAFETY: see set_target.
+        // SAFETY: see set_hijack.
         unsafe { clear(&raw const (*self.0).hijack) }
     }
 
     pub fn add_patch(&self, value: Patch) -> Option<u32> {
         let id = (0..MAX_PATCHES as u32).find(|id| self.patch(*id).is_none())?;
-        // SAFETY: id is within the array, otherwise see set_target.
+        // SAFETY: id is within the array, otherwise see set_hijack.
         unsafe { set(&raw mut (*self.0).patches[id as usize], value) }
         Some(id)
     }
@@ -109,13 +90,13 @@ impl Journal {
         if id as usize >= MAX_PATCHES {
             return None;
         }
-        // SAFETY: id is within the array, otherwise see set_target.
+        // SAFETY: id is within the array, otherwise see set_hijack.
         unsafe { get(&raw const (*self.0).patches[id as usize]) }
     }
 
     pub fn clear_patch(&self, id: u32) {
         assert!((id as usize) < MAX_PATCHES);
-        // SAFETY: id is within the array, otherwise see set_target.
+        // SAFETY: id is within the array, otherwise see set_hijack.
         unsafe { clear(&raw const (*self.0).patches[id as usize]) }
     }
 

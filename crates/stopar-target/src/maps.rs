@@ -1,7 +1,6 @@
 //! `/proc/pid/maps`. Reading needs only `PTRACE_MODE_READ`, which Yama does not restrict.
 
-use crate::Result;
-use std::fs;
+use crate::{ProcDir, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mapping {
@@ -44,8 +43,11 @@ impl Mapping {
 }
 
 pub fn read(pid: i32) -> Result<Vec<Mapping>> {
-    // Paths need not be UTF-8.
-    Ok(parse(&String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/maps"))?)))
+    read_in(&ProcDir::open(pid)?)
+}
+
+pub fn read_in(dir: &ProcDir) -> Result<Vec<Mapping>> {
+    Ok(parse(&dir.read("maps")?))
 }
 
 pub fn parse(text: &str) -> Vec<Mapping> {

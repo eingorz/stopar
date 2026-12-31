@@ -30,6 +30,8 @@ pub struct Config {
     /// Most disk space they may take.
     pub disk_limit: u64,
     pub threads: usize,
+    /// The helper for processes that can be accessed without a password.
+    pub helper: PathBuf,
 }
 
 impl Default for Config {
@@ -41,6 +43,7 @@ impl Default for Config {
             disk_limit: 16 << 30,
             // The other half of the processor stays free for the game.
             threads: thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
+            helper: stopar_helper::INSTALLED_HELPER.into(),
         }
     }
 }

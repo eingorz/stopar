@@ -39,6 +39,12 @@ impl Memory {
         self.pid
     }
 
+    /// Whether the program whose memory this is still runs. It ends with the process, but also when the
+    /// process replaces itself through `exec`; the kernel then reads zero bytes instead of failing.
+    pub fn is_alive(&self) -> bool {
+        !matches!(self.file.read_at(&mut [0], 0), Ok(0))
+    }
+
     /// Reads what it can and returns the number of bytes. Zero means an unreadable address.
     pub fn read_partial(&self, addr: u64, buf: &mut [u8]) -> usize {
         let mut done = 0;

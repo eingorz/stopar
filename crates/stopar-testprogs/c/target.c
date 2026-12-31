@@ -30,6 +30,8 @@ static void free_pages(char *start, size_t size) {
 #define SPAWN(name) CloseHandle(CreateThread(NULL, 0, name, NULL, 0, NULL))
 #else
 #include <pthread.h>
+#include <sys/prctl.h>
+#include <unistd.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -113,7 +115,8 @@ static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' 
 static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
 static volatile int g_action;
 static volatile int g_actions;
-enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2 };
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4 };
+static char **g_argv;
 
 /* Four pages, the last one read-only. An int crosses the border of the first two pages and
  * another one the border of the writable part. */
@@ -134,6 +137,11 @@ static void act(void) {
         free_pages(g_doomed, PAGE);
         g_doomed = NULL;
     }
+#ifndef _WIN32
+    /* The same process goes on as a new program. */
+    if (action == RESTART) execv("/proc/self/exe", g_argv);
+    if (action == DISABLE_DUMPS) prctl(PR_SET_DUMPABLE, 0);
+#endif
     g_actions++;
 }
 
@@ -190,6 +198,7 @@ int main(int argc, char **argv) {
     int i, hot = 0, fill_mb = 0;
     u64 life = 120, start;
     FILE *report = stdout;
+    g_argv = argv;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);

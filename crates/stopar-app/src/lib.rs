@@ -27,6 +27,8 @@ pub enum Origin {
 pub enum Effect {
     Read,
     Write,
+    /// Starts the helper, which can change the code of the game. Only the user may ask for it.
+    Elevate,
 }
 
 #[derive(Debug, Clone)]
@@ -43,10 +45,10 @@ pub enum Command {
     Attach {
         pid: i32,
     },
-    /// Attaches through the helper; `privileged` asks for a password.
+    /// Attaches through the helper; `privileged` asks for a password. Which program is the helper cannot
+    /// be chosen here: with a password it is always the installed one, otherwise [`Config::helper`].
     AttachWithHelper {
         pid: i32,
-        helper: PathBuf,
         privileged: bool,
     },
     ListModules,
@@ -124,6 +126,7 @@ impl Command {
     pub fn effect(&self) -> Effect {
         match self {
             Command::WriteMemory { .. } | Command::Undo => Effect::Write,
+            Command::AttachWithHelper { .. } => Effect::Elevate,
             _ => Effect::Read,
         }
     }
@@ -144,6 +147,8 @@ pub enum Reply {
 
 #[derive(Debug)]
 pub enum Error {
+    /// A script asked for something only the user may do.
+    UserOnly,
     NotAttached,
     NothingToUndo,
     /// The kernel denied direct access.
@@ -197,6 +202,7 @@ impl From<InputError> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Error::UserOnly => write!(f, "only the user may do this, not a script"),
             Error::NotAttached => write!(f, "no process is attached"),
             Error::NothingToUndo => write!(f, "nothing to undo"),
             Error::NeedsHelper => write!(f, "direct access denied, the helper is needed"),
@@ -227,6 +233,7 @@ pub struct HistoryEntry {
 pub struct Session {
     // Dropped first, which stops a running scan.
     scan: Scan,
+    helper_path: PathBuf,
     memory: Option<Arc<Memory>>,
     helper: Option<Client>,
     history: Vec<HistoryEntry>,
@@ -240,10 +247,19 @@ impl Default for Session {
 
 impl Session {
     pub fn new(config: Config) -> Self {
-        Self { scan: Scan::new(config), memory: None, helper: None, history: Vec::new() }
+        Self {
+            helper_path: config.helper.clone(),
+            scan: Scan::new(config),
+            memory: None,
+            helper: None,
+            history: Vec::new(),
+        }
     }
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
+        if command.effect() == Effect::Elevate && origin != Origin::User {
+            return Err(Error::UserOnly);
+        }
         self.scan.settle();
         match command {
             Command::ListProcesses { root } => {
@@ -255,9 +271,9 @@ impl Session {
                 let memory = Memory::open(pid)?;
                 self.attach(memory, None)
             }
-            Command::AttachWithHelper { pid, helper, privileged } => {
+            Command::AttachWithHelper { pid, privileged } => {
                 let command =
-                    if privileged { stopar_helper::privileged(&helper) } else { stopar_helper::direct(&helper) };
+                    if privileged { stopar_helper::privileged()? } else { stopar_helper::direct(&self.helper_path) };
                 let mut client = Client::start(command)?;
                 let memory = client.open(pid)?;
                 self.attach(memory, Some(client))
@@ -348,4 +364,19 @@ impl Session {
 
 fn done(result: Result<(), Error>) -> Result<Reply, Error> {
     result.map(|()| Reply::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_must_not_start_the_helper() {
+        let mut session = Session::default();
+        for privileged in [false, true] {
+            let command = Command::AttachWithHelper { pid: std::process::id() as i32, privileged };
+            assert_eq!(command.effect(), Effect::Elevate);
+            assert!(matches!(session.execute(Origin::Lua, command), Err(Error::UserOnly)));
+        }
+    }
 }

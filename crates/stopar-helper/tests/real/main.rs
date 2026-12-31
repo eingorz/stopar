@@ -4,6 +4,7 @@
 
 mod checks;
 mod rig;
+mod root;
 mod scan;
 
 use libtest_mimic::{Arguments, Failed, Trial};
@@ -55,6 +56,8 @@ fn trials() -> Vec<Trial> {
     let password = env::var_os("STOPAR_TEST_PKEXEC").is_none();
     let password = password.then(|| "needs a password, STOPAR_TEST_PKEXEC=1".to_owned());
 
+    let root_namespace = root::missing();
+
     let mut trials = Vec::new();
     let mut add = |name: String, reason: Option<String>, run: Box<dyn FnOnce() -> Result<(), Failed> + Send>| {
         let name = reason.as_ref().map_or(name.clone(), |r| format!("{name} [{r}]"));
@@ -87,6 +90,16 @@ fn trials() -> Vec<Trial> {
         if !proton {
             each("access_in_user_namespace", &unshare, checks::access_in_user_namespace);
         }
+        if !proton {
+            each("root_helper_works_and_gives_up_root", &root_namespace, root::works_and_gives_up_root);
+        }
+        if kind.platform == Platform::Native {
+            each("root_helper_refuses_protected_processes", &root_namespace, root::refuses_protected_processes);
+            each("refuses_disabled_dumps", &None, checks::refuses_disabled_dumps);
+            each("restart_with_active_hook", &None, checks::restart_with_active_hook);
+            each("revert_under_a_busy_thread", &None, checks::revert_under_a_busy_thread);
+            each("crash_with_ignored_sigchld", &unshare, checks::crash_with_ignored_sigchld);
+        }
         if kind.platform != Platform::Native {
             each("finds_game_behind_launcher", &None, checks::finds_game);
         }
@@ -100,7 +113,7 @@ fn trials() -> Vec<Trial> {
         }
         if (kind.platform, kind.bits) == (Platform::Native, 64) || (kind.platform, kind.bits) == (Platform::Wine, 32) {
             let reason = kind.missing().or(password.clone());
-            add(format!("{}::privileged_helper", kind.name()), reason, Box::new(move || checks::privileged(kind)));
+            add(format!("{}::privileged_helper", kind.name()), reason, Box::new(move || root::with_password(kind)));
         }
     }
     trials

@@ -28,7 +28,7 @@ impl Scanner {
         // No hot thread; the tests run side by side.
         let rig = Rig::start(kind, Via::Test, Options { args: &[], ..Default::default() });
         let scratch = tmp().join(&rig.id).join("scan");
-        let mut session = Session::new(Config { scratch, disk_limit: 8 << 30, threads: 2 });
+        let mut session = Session::new(Config { scratch, disk_limit: 8 << 30, threads: 2, ..Config::default() });
         session.execute(Origin::User, Command::Attach { pid: rig.pid })?;
         Ok(Self { rig, session })
     }
@@ -342,7 +342,7 @@ pub fn scan_forever() {
     let rig =
         Rig::start(Kind::parse("native64"), Via::Test, Options { args: &["--fill=64"], id, ..Default::default() });
     let scratch = tmp().join("killed").join("scratch");
-    let mut session = Session::new(Config { scratch, disk_limit: 8 << 30, threads: 2 });
+    let mut session = Session::new(Config { scratch, disk_limit: 8 << 30, threads: 2, ..Config::default() });
     session.execute(Origin::User, Command::Attach { pid: rig.pid }).unwrap();
     println!("scanning {}", rig.pid);
     loop {

@@ -5,12 +5,14 @@ pub mod anticheat;
 pub mod maps;
 pub mod memory;
 pub mod modules;
+pub mod procdir;
 pub mod process;
 pub mod watch;
 
 pub use maps::Mapping;
 pub use memory::Memory;
 pub use modules::{Bits, Module, ModuleKind};
+pub use procdir::ProcDir;
 pub use process::Process;
 
 use std::{fmt, io};
