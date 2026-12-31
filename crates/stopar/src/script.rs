@@ -349,7 +349,8 @@ impl Main {
                     let text = sentence(&e.to_string());
                     if open && this.view == View::Memory {
                         this.script.failed = Some(text.into());
-                    } else {
+                    } else if this.view != View::Scan {
+                        // The address table shows it in the row of the script.
                         this.warn(format!("{}: {text}", named(&name)), cx);
                     }
                 }

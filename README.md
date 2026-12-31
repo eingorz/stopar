@@ -24,11 +24,15 @@ writes it. It is written in Rust.
 *Screenshot, with a test program running in Proton. Scan on the left, results in
 the middle, the address table below. Entries that Stopar cannot use say why.*
 
-![The memory view: disassembly with jump arrows and marks at the instructions that work with the health, its bytes below, the list of these instructions and the registers on the right](docs/screens/02-memory.png)
+![The memory view: disassembly with a jump to added code in amber, bytes below, and on the right the instruction that writes the health, registers and the script that is on](docs/screens/02-memory.png)
 
 *Screenshot, with the test program in Proton. Stopar found the instruction that writes
 the health and made a script from it. The script is on: the amber lines jump to its
 code, and the health no longer falls.*
+
+![The question before a script from a table runs: what it does on the left, its text on the right, a warning, and Keep it off as the default](docs/screens/08-script-consent.png)
+
+*Screenshot. A script from somebody else is shown before it runs for the first time.*
 
 ![Pointer paths: a guide on the left with the steps that are done, paths sorted by stability on the right, and the selected path step by step below](docs/screens/03-pointer-scan.png)
 
