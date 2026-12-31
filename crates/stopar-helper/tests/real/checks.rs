@@ -1,6 +1,9 @@
-//! Jednotlivá ověření. Každé si spustí vlastní testovací program.
+//! The individual checks. Each one starts its own test program.
 
-use crate::rig::{self, HELPER, Kind, Options, Platform, Rig, Via, tmp};
+use crate::{
+    rig::{self, HELPER, Kind, Options, Platform, Rig, Via, tmp},
+    scan,
+};
 use libtest_mimic::Failed;
 use std::{
     env,
@@ -18,9 +21,9 @@ use stopar_target::{
     watch::{Access, Watchpoint},
 };
 
-type Outcome = Result<(), Failed>;
+pub type Outcome = Result<(), Failed>;
 
-/// Bajty na `hook_site`, viz `target.c`.
+/// Bytes at `hook_site`, see `target.c`.
 const SITE: [u8; 14] = [0x8b, 0x01, 0x29, 0xd0, 0x89, 0x01, 0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0];
 
 macro_rules! ensure {
@@ -30,18 +33,19 @@ macro_rules! ensure {
         }
     };
 }
+pub(crate) use ensure;
 
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Outcome {
+pub fn wait_until(what: &str, mut done: impl FnMut() -> bool) -> Outcome {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !done() {
-        ensure!(Instant::now() < deadline, "nedočkali jsme se: {what}");
+        ensure!(Instant::now() < deadline, "did not happen in time: {what}");
         sleep(Duration::from_millis(2));
     }
     Ok(())
 }
 
-/// Program dál počítá na všech vláknech a žádný přerušený Sleep neskončil předčasně.
-fn runs(rig: &Rig) -> Outcome {
+/// The program keeps counting on all threads and no interrupted Sleep ended early.
+pub fn runs(rig: &Rig) -> Outcome {
     let mut counters = vec![("ticks", 50), ("sleeps", 5)];
     if rig.mem.read_u64(rig.addr("hot_ticks"))? > 0 {
         counters.push(("hot_ticks", 1000));
@@ -51,7 +55,7 @@ fn runs(rig: &Rig) -> Outcome {
         wait_until(name, || rig.mem.read_u64(rig.addr(name)).is_ok_and(|now| now >= start + step))?;
     }
     let early = rig.mem.read_u64(rig.addr("early_sleeps"))?;
-    ensure!(early == 0, "{early} Sleep skončilo předčasně");
+    ensure!(early == 0, "{early} Sleep calls ended early");
     Ok(())
 }
 
@@ -61,10 +65,10 @@ fn hp(rig: &Rig) -> Result<i32, Failed> {
 
 fn hp_falls(rig: &Rig) -> Outcome {
     let start = hp(rig)?;
-    wait_until("HP klesá", || hp(rig).is_ok_and(|now| now < start - 10))
+    wait_until("HP falls", || hp(rig).is_ok_and(|now| now < start - 10))
 }
 
-/// Otisk všeho kódu ze souborů, aby bylo vidět, že po nás nic nezůstalo.
+/// A copy of all code from files, to show that nothing of ours remained.
 fn code(rig: &Rig) -> Result<Vec<(u64, String, Vec<u8>)>, Failed> {
     let exec = maps::read(rig.pid)?.into_iter().filter(|m| m.exec && m.read && m.is_file());
     Ok(exec
@@ -82,7 +86,7 @@ fn code_unchanged(rig: &Rig, before: &[(u64, String, Vec<u8>)]) -> Outcome {
     for (start, path, bytes) in before {
         if let Some((.., current)) = now.iter().find(|(s, p, _)| s == start && p == path) {
             let diff = bytes.iter().zip(current).position(|(a, b)| a != b);
-            ensure!(diff.is_none(), "změněný kód v {path} na {:#x}", start + diff.unwrap() as u64);
+            ensure!(diff.is_none(), "changed code in {path} at {:#x}", start + diff.unwrap() as u64);
         }
     }
     Ok(())
@@ -97,7 +101,7 @@ fn alloc_code(client: &mut Client, site: u64, far: bool) -> Result<u64, Error> {
     client.alloc((!far).then_some(site), 4096)
 }
 
-/// God mode: přeskočí odečtení HP a počítá průchody. `far` použije absolutní skok.
+/// God mode: skips the subtraction of HP and counts passes. `far` uses an absolute jump.
 fn install(client: &mut Client, mem: &Memory, site: u64, bits: u32, far: bool) -> Result<Hook, Error> {
     let code = alloc_code(client, site, far)?;
     install_at(client, mem, code, site, bits, far)
@@ -108,7 +112,7 @@ fn install_at(client: &mut Client, mem: &Memory, code: u64, site: u64, bits: u32
     let rel = |from: u64, to: u64| (to.wrapping_sub(from + 4) as u32).to_le_bytes();
     let absolute = |to: u64| [&[0xff, 0x25, 0, 0, 0, 0][..], &to.to_le_bytes()].concat();
 
-    // lock inc dword [counter]; mov eax,[rcx]; mov [rcx],eax; jmp zpět
+    // lock inc dword [counter]; mov eax,[rcx]; mov [rcx],eax; jmp back
     let mut body = vec![0xf0, 0xff, 0x05];
     body.extend(if bits == 64 { rel(code + 3, counter) } else { (counter as u32).to_le_bytes() });
     body.extend([0x8b, 0x01, 0x89, 0x01]);
@@ -130,10 +134,10 @@ fn install_at(client: &mut Client, mem: &Memory, code: u64, site: u64, bits: u32
 fn hook_works(rig: &Rig, hook: &Hook) -> Outcome {
     let count = || rig.mem.read_u32(hook.counter).unwrap_or(0);
     let start = count();
-    wait_until("hook počítá", || count() > start.wrapping_add(20))?;
+    wait_until("the hook counts", || count() > start.wrapping_add(20))?;
     let (before, ticks) = (hp(rig)?, rig.mem.read_u64(rig.addr("ticks"))?);
     wait_until("ticks", || rig.mem.read_u64(rig.addr("ticks")).is_ok_and(|now| now > ticks + 10))?;
-    ensure!(hp(rig)? == before, "HP s hookem dál klesá");
+    ensure!(hp(rig)? == before, "HP still falls with the hook");
     Ok(())
 }
 
@@ -142,17 +146,17 @@ fn site_is_original(rig: &Rig) -> bool {
 }
 
 pub fn access_as_ancestor(kind: Kind) -> Outcome {
-    // Rig::start otevře paměť z procesu testů, který je předkem.
+    // Rig::start opens memory from the test process, which is an ancestor.
     let mut rig = Rig::start(kind, kind.via(), Options::default());
     if kind.via() == Via::Helper {
         let mem = rig.take_client("").open(rig.pid)?;
-        ensure!(mem.read_u64(rig.addr("scratch"))? == 0x1122334455667788, "helper čte jinou hodnotu");
+        ensure!(mem.read_u64(rig.addr("scratch"))? == 0x1122334455667788, "the helper reads another value");
     }
     runs(&rig)
 }
 
-/// Helper spuštěný vedle cíle není jeho předkem. Projde jen tam, kde cíl běží v user namespace
-/// založeném stejným uživatelem.
+/// A helper started beside the target is not its ancestor. It succeeds only where the target runs
+/// in a user namespace created by the same user.
 pub fn access_as_foreign_process(kind: Kind) -> Outcome {
     let rig = Rig::start(kind, Via::Test, Options::default());
     foreign(&rig, kind.platform == Platform::Proton)
@@ -167,11 +171,11 @@ fn foreign(rig: &Rig, allowed: bool) -> Outcome {
     let mut client = Client::start(stopar_helper::direct(Path::new(HELPER)))?;
     match client.open(rig.pid) {
         Ok(mem) if allowed => {
-            ensure!(mem.read_u64(rig.addr("scratch"))? == 0x1122334455667788, "čte jinou hodnotu");
+            ensure!(mem.read_u64(rig.addr("scratch"))? == 0x1122334455667788, "reads another value");
             client.alloc(None, 4096)?;
         }
         Err(e) if !allowed && e.is(FailKind::Permission) => {}
-        Ok(_) => return Err("kernel přístup nečekaně povolil".into()),
+        Ok(_) => return Err("the kernel unexpectedly allowed access".into()),
         Err(e) => return Err(e.into()),
     }
     drop(client);
@@ -183,15 +187,15 @@ pub fn session(kind: Kind) -> Outcome {
     let mut session = Session::default();
     let mut run = |command| session.execute(Origin::User, command);
     let Reply::AntiCheat(None) = run(AppCommand::DetectAntiCheat { pid: rig.pid })? else {
-        return Err("falešný anti-cheat".into());
+        return Err("false anti-cheat".into());
     };
     let Reply::Attached { bits } = run(AppCommand::Attach { pid: rig.pid })? else {
-        return Err("nečekaná odpověď".into());
+        return Err("unexpected reply".into());
     };
     let expected = if kind.bits == 32 { Bits::B32 } else { Bits::B64 };
-    ensure!(bits == expected, "bitovost {bits:?}");
+    ensure!(bits == expected, "bitness {bits:?}");
 
-    let Reply::Modules(list) = run(AppCommand::ListModules)? else { return Err("nečekaná odpověď".into()) };
+    let Reply::Modules(list) = run(AppCommand::ListModules)? else { return Err("unexpected reply".into()) };
     let exe = Path::new(kind.program()?).file_name().unwrap().to_str().unwrap();
     let (module_kind, library) = if kind.platform == Platform::Native {
         (ModuleKind::Elf, "libc.so.6")
@@ -199,58 +203,58 @@ pub fn session(kind: Kind) -> Outcome {
         (ModuleKind::Pe, "kernel32.dll")
     };
     for name in [exe, library] {
-        let module = modules::find(&list, name).ok_or(format!("chybí modul {name}"))?;
+        let module = modules::find(&list, name).ok_or(format!("module {name} is missing"))?;
         ensure!(module.kind == module_kind && module.bits == expected, "{module:?}");
-        ensure!(module.in_loader == (module_kind == ModuleKind::Pe), "{name} není v seznamu loaderu");
+        ensure!(module.in_loader == (module_kind == ModuleKind::Pe), "{name} is not in the loader list");
     }
     let exe = modules::find(&list, exe).unwrap();
     for name in ["hp", "hook_site", "early_sleeps"] {
         let inside = (exe.base..exe.base + exe.size).contains(&rig.addr(name));
-        ensure!(inside, "{name} leží mimo {exe:?}");
+        ensure!(inside, "{name} lies outside {exe:?}");
     }
 
     let mut read = |addr, len| match run(AppCommand::ReadMemory { addr, len }) {
         Ok(Reply::Bytes(bytes)) => Ok(bytes),
-        other => Err(Failed::from(format!("čtení {addr:#x}: {other:?}"))),
+        other => Err(Failed::from(format!("reading {addr:#x}: {other:?}"))),
     };
     let number = |bytes: Vec<u8>| bytes.iter().rev().fold(0u64, |value, b| value << 8 | u64::from(*b));
     let pointer = kind.bits as usize / 8;
     let outer = number(read(rig.addr("chain"), pointer)?);
     let inner = number(read(outer + 0x18, pointer)?);
-    ensure!(number(read(inner + 0x2c, 4)?) == 4242, "pointer chain nesedí");
+    ensure!(number(read(inner + 0x2c, 4)?) == 4242, "the pointer chain does not match");
     let float = f32::from_bits(number(read(rig.addr("hp_float"), 4)?) as u32);
-    ensure!(float <= 1000.0 && float.fract().abs() % 0.5 == 0.0, "float HP je {float}");
+    ensure!(float <= 1000.0 && float.fract().abs() % 0.5 == 0.0, "float HP is {float}");
 
     let scratch = rig.addr("scratch");
     let write = AppCommand::WriteMemory { addr: scratch, bytes: vec![0xaa; 8] };
-    ensure!(write.effect() == Effect::Write, "zápis se hlásí jako čtení");
+    ensure!(write.effect() == Effect::Write, "a write is reported as a read");
     run(write)?;
-    ensure!(rig.mem.read_u64(scratch)? == 0xaaaa_aaaa_aaaa_aaaa, "zápis se neprojevil");
+    ensure!(rig.mem.read_u64(scratch)? == 0xaaaa_aaaa_aaaa_aaaa, "the write had no effect");
     run(AppCommand::Undo)?;
-    ensure!(rig.mem.read_u64(scratch)? == 0x1122334455667788, "undo nevrátilo hodnotu");
+    ensure!(rig.mem.read_u64(scratch)? == 0x1122334455667788, "undo did not restore the value");
     run(AppCommand::WriteMemory { addr: rig.addr("hp"), bytes: 5_000_000i32.to_le_bytes().to_vec() })?;
-    wait_until("program počítá s novým HP", || hp(&rig).is_ok_and(|now| now < 5_000_000 && now > 4_000_000))?;
-    ensure!(session.history().len() == 1, "historie má {} zápisů", session.history().len());
+    wait_until("the program uses the new HP", || hp(&rig).is_ok_and(|now| now < 5_000_000 && now > 4_000_000))?;
+    ensure!(session.history().len() == 1, "the history has {} writes", session.history().len());
     runs(&rig)
 }
 
-/// Watchpoint z procesu, který k paměti cíle nesmí, a jeho `kill -9`.
+/// A watchpoint from a process that may not access the target's memory, and its `kill -9`.
 pub fn watchpoint(kind: Kind) -> Outcome {
     let rig = Rig::start(kind, Via::Test, Options::default());
     let expected_ip = rig.addr("hook_site") + 6;
     let expected_cs = if kind.bits == 32 { 0x23 } else { 0x33 };
-    // Podruhé, aby bylo vidět, že po kill -9 zůstaly debug registry volné.
+    // Twice, to show that the debug registers are free again after kill -9.
     for _ in 0..2 {
         let hp = rig.addr("hp").to_string();
         let (mut child, mut lines) = spawn_role(&["watch", &rig.pid.to_string(), &hp], &rig.id);
         let memory = next_line(&mut lines)?;
         let may_open = kind.platform == Platform::Proton;
-        ensure!(memory == format!("memory {may_open}"), "cizí proces: {memory}");
+        ensure!(memory == format!("memory {may_open}"), "unrelated process: {memory}");
         for _ in 0..20 {
             let hit = next_line(&mut lines)?;
             ensure!(
                 hit == format!("hit {expected_ip:x} {expected_cs:x}"),
-                "{hit}, čekáno {expected_ip:x} {expected_cs:x}"
+                "{hit}, expected {expected_ip:x} {expected_cs:x}"
             );
         }
         hp_falls(&rig)?;
@@ -274,13 +278,13 @@ fn hook(kind: Kind, far: bool) -> Outcome {
     let before = code(&rig)?;
     let mut client = rig.take_client("");
     let mem = client.open(rig.pid)?;
-    // Horké vlákno stojí v přepisovaných bajtech často, opakování to prověří.
+    // The hot thread is often inside the patched bytes; repetition tests that.
     let site = rig.addr("hook_site");
     let code = alloc_code(&mut client, site, far)?;
-    // Každá alokace přeruší hlavní vlákno uprostřed Sleep; `runs` pak ověří, že dospalo.
+    // Each allocation interrupts the main thread in the middle of Sleep; `runs` then checks that it slept on.
     for _ in 0..6 {
         match alloc_code(&mut client, site, far) {
-            // U Wine32 je místa jen pár stránek.
+            // Wine32 has room for only a few pages.
             Err(e) if e.is(FailKind::NoSpace) => break,
             other => drop(other?),
         }
@@ -290,23 +294,23 @@ fn hook(kind: Kind, far: bool) -> Outcome {
         let hook = install_at(&mut client, &mem, code, site, kind.bits, far)?;
         if round == 0 {
             let distance = hook.counter.abs_diff(rig.addr("hook_site"));
-            ensure!(far || kind.bits == 32 || distance < 1 << 31, "kód je {distance:#x} daleko");
+            ensure!(far || kind.bits == 32 || distance < 1 << 31, "the code is {distance:#x} away");
         }
         hook_works(&rig, &hook)?;
         client.revert(hook.patch)?;
-        ensure!(site_is_original(&rig), "bajty se nevrátily");
+        ensure!(site_is_original(&rig), "the bytes were not restored");
         hp_falls(&rig)?;
     }
-    // Zavření spojení vrátí i to, co se nevrátilo ručně.
+    // Closing the connection also reverts what was not reverted by hand.
     install_at(&mut client, &mem, code, site, kind.bits, far)?;
-    ensure!(!site_is_original(&rig), "hook se nezapsal");
+    ensure!(!site_is_original(&rig), "the hook was not written");
     drop(client);
     code_unchanged(&rig, &before)?;
     hp_falls(&rig)?;
     runs(&rig)
 }
 
-/// Místa, kde se helper v debug buildu umí sám zabít přes SIGKILL.
+/// Points at which the helper can kill itself with SIGKILL in a debug build.
 pub const STAGES: [&str; 6] =
     ["stopped", "hijacked", "syscall-entry", "syscall-exit", "patch-before-write", "patch-after-write"];
 
@@ -318,7 +322,7 @@ pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
     match install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false) {
         Err(Error::HelperDied { problems, .. }) if problems.is_empty() => {}
         Err(e) => return Err(format!("{stage}: {e:?}").into()),
-        Ok(_) => return Err(format!("{stage}: helper nespadl").into()),
+        Ok(_) => return Err(format!("{stage}: the helper did not crash").into()),
     }
     code_unchanged(&rig, &before)?;
     hp_falls(&rig)?;
@@ -326,7 +330,7 @@ pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
 }
 
 fn kill(pid: i32, signal: i32) {
-    // SAFETY: jen procesy, které test sám spustil.
+    // SAFETY: only processes that the test itself started.
     unsafe { libc::kill(pid, signal) };
 }
 
@@ -340,25 +344,25 @@ pub fn kill_worker(kind: Kind) -> Outcome {
     kill(client.worker, libc::SIGKILL);
     match client.wait_for_crash() {
         Error::HelperDied { restored: 1, problems } if problems.is_empty() => {}
-        e => return Err(format!("hlídací proces: {e:?}").into()),
+        e => return Err(format!("watchdog: {e:?}").into()),
     }
     code_unchanged(&rig, &before)?;
     hp_falls(&rig)?;
     runs(&rig)
 }
 
-/// Pád obou procesů helperu: změny už nemá kdo vrátit, hook ale zůstává celý a program běží.
+/// Crash of both helper processes: nobody is left to revert the changes, but the hook stays whole and the program runs.
 pub fn kill_both(kind: Kind) -> Outcome {
     let mut rig = Rig::start(kind, kind.via(), Options::default());
     let mut client = rig.take_client("");
     let mem = client.open(rig.pid)?;
     let hook = install(&mut client, &mem, rig.addr("hook_site"), kind.bits, false)?;
-    // Pozastavený pracovní proces nestihne na konec hlídacího zareagovat.
+    // A suspended worker has no time to react to the end of the watchdog.
     kill(client.worker, libc::SIGSTOP);
     kill(client.helper_pid(), libc::SIGKILL);
     kill(client.worker, libc::SIGKILL);
     drop(client);
-    ensure!(!site_is_original(&rig), "bajty někdo vrátil");
+    ensure!(!site_is_original(&rig), "somebody restored the bytes");
     hook_works(&rig, &hook)?;
     runs(&rig)
 }
@@ -374,10 +378,10 @@ pub fn kill_ui(kind: Kind) -> Outcome {
     let addresses =
         fields[2..].iter().filter_map(|f| f.split_once('=')).map(|(k, v)| (k.to_owned(), v.parse().unwrap())).collect();
     let rig = Rig { id, pid, root: pid, addresses, mem: Memory::open(pid)?, client: None };
-    ensure!(!site_is_original(&rig), "hook není zapsaný");
+    ensure!(!site_is_original(&rig), "the hook is not written");
     child.kill()?;
     child.wait()?;
-    wait_until("helper vrátil bajty", || site_is_original(&rig))?;
+    wait_until("the helper restored the bytes", || site_is_original(&rig))?;
     hp_falls(&rig)?;
     runs(&rig)
 }
@@ -386,20 +390,23 @@ pub fn finds_game(kind: Kind) -> Outcome {
     let launcher = Rig::start(kind, Via::Test, Options { launcher: true, ..Default::default() });
     let all = launcher.processes();
     let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
-    ensure!(names.contains(&"GameLauncher.exe") && names.contains(&"services.exe"), "chybí launcher: {names:?}");
+    ensure!(
+        names.contains(&"GameLauncher.exe") && names.contains(&"services.exe"),
+        "the launcher is missing: {names:?}"
+    );
     let exe = Path::new(kind.program()?).file_name().unwrap().to_str().unwrap();
-    let game = process::Process::read(launcher.pid).ok_or("hra skončila")?;
-    ensure!(game.name == exe, "vybral se {}", game.name);
-    ensure!(process::pick_game(&all) == Pick::Game(launcher.pid), "výběr není stabilní");
+    let game = process::Process::read(launcher.pid).ok_or("the game has ended")?;
+    ensure!(game.name == exe, "picked {}", game.name);
+    ensure!(process::pick_game(&all) == Pick::Game(launcher.pid), "the choice is not stable");
     if kind.platform == Platform::Proton {
-        // V Protonu drží celý strom pohromadě kontejner, takže stačí znát proces launcheru.
+        // In Proton a container keeps the whole tree together, so knowing the launcher process is enough.
         let tree = process::tree(&process::list(), launcher.root);
-        ensure!(process::pick_game(&tree) == Pick::Game(launcher.pid), "strom od launcheru hru neobsahuje");
+        ensure!(process::pick_game(&tree) == Pick::Game(launcher.pid), "the launcher's tree does not contain the game");
     }
     runs(&launcher)
 }
 
-/// Helper přes `pkexec` na cizím procesu, ke kterému přímý přístup neprojde.
+/// The helper through `pkexec` on an unrelated process that denies direct access.
 pub fn privileged(kind: Kind) -> Outcome {
     let rig = Rig::start(kind, Via::Test, Options::default());
     let before = code(&rig)?;
@@ -413,7 +420,7 @@ pub fn privileged(kind: Kind) -> Outcome {
     runs(&rig)
 }
 
-fn spawn_role(args: &[&str], id: &str) -> (Child, impl Iterator<Item = std::io::Result<String>> + use<>) {
+pub fn spawn_role(args: &[&str], id: &str) -> (Child, impl Iterator<Item = std::io::Result<String>> + use<>) {
     let mut child = Command::new(env::current_exe().unwrap())
         .arg("--role")
         .args(args)
@@ -427,11 +434,11 @@ fn spawn_role(args: &[&str], id: &str) -> (Child, impl Iterator<Item = std::io::
     (child, lines)
 }
 
-fn next_line(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Result<String, Failed> {
-    Ok(lines.next().ok_or("pomocný proces skončil")??)
+pub fn next_line(lines: &mut impl Iterator<Item = std::io::Result<String>>) -> Result<String, Failed> {
+    Ok(lines.next().ok_or("the helper process ended")??)
 }
 
-/// Pomocné procesy, které test zabíjí přes SIGKILL.
+/// Helper processes that a test kills with SIGKILL.
 pub fn role(args: &[String]) {
     match args[0].as_str() {
         "watch" => {
@@ -445,7 +452,7 @@ pub fn role(args: &[String]) {
             }
         }
         "ui" => {
-            // SAFETY: mění jen to, komu připadnou osiřelí potomci.
+            // SAFETY: changes only who inherits orphaned descendants.
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
             let kind = Kind::parse(&args[1]);
             let mut rig = Rig::start(kind, kind.via(), Options { id: Some(args[2].clone()), ..Default::default() });
@@ -459,6 +466,7 @@ pub fn role(args: &[String]) {
                 sleep(Duration::from_secs(1));
             }
         }
-        other => panic!("neznámá role {other}"),
+        "scan" => scan::scan_forever(),
+        other => panic!("unknown role {other}"),
     }
 }

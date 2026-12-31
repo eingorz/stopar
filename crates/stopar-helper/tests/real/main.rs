@@ -1,13 +1,18 @@
-//! Testy na skutečných procesech: nativně, ve Wine a v Protonu, 64 i 32bit.
+//! Tests on real processes: native, in Wine and in Proton, 64-bit and 32-bit.
 //!
-//! Co tu nejde spustit, je ve výpisu jako `ignored` a důvod má v názvu.
+//! What cannot run here is listed as `ignored`, with the reason in its name.
 
 mod checks;
 mod rig;
+mod scan;
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use rig::{Kind, Platform};
-use std::{env, fs, process::ExitCode, thread};
+use std::{
+    env, fs,
+    process::{Command, ExitCode, Stdio},
+    thread,
+};
 
 type Check = fn(Kind) -> Result<(), Failed>;
 
@@ -17,16 +22,16 @@ fn main() -> ExitCode {
         checks::role(&args[2..]);
         return ExitCode::SUCCESS;
     }
-    // Osiřelé procesy (Wine, cíl po pádu helperu) připadnou nám, takže je umíme uklidit.
-    // SAFETY: mění jen to, komu připadnou osiřelí potomci.
+    // Orphaned processes (Wine, the target after a crash of the helper) become ours, so we can clean them up.
+    // SAFETY: changes only who inherits orphaned descendants.
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
 
     let mut arguments = Arguments::from_args();
-    // Každý test má vlastní program, ve kterém jedno vlákno počítá naplno.
+    // Each test has its own program with one thread that computes at full speed.
     let cpus = thread::available_parallelism().map_or(2, |n| n.get());
     arguments.test_threads.get_or_insert((cpus / 2).max(1));
     if arguments.filter.is_none() && !arguments.list {
-        // Prefixy vznikají několik sekund, ať na ně nečeká celá fronta.
+        // Prefixes take several seconds to create; the whole queue should not wait for them.
         for kind in Kind::all().filter(|k| k.bits == 64 && k.missing().is_none()) {
             thread::spawn(move || rig::prepare(kind));
         }
@@ -38,11 +43,17 @@ fn main() -> ExitCode {
 
 fn trials() -> Vec<Trial> {
     let yama = fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").unwrap_or_default();
-    let yama = (yama.trim() != "1").then(|| "platí jen pro ptrace_scope=1".to_owned());
-    let faults = (!cfg!(debug_assertions)).then(|| "jen v debug buildu".to_owned());
-    let unshare = (!rig::on_path("unshare")).then(|| "chybí unshare".to_owned());
+    let yama = (yama.trim() != "1").then(|| "only for ptrace_scope=1".to_owned());
+    let faults = (!cfg!(debug_assertions)).then(|| "only in a debug build".to_owned());
+    // Some distributions restrict user namespaces or perf events even for one's own processes.
+    let namespace =
+        || Command::new("unshare").args(["--user", "--map-current-user", "true"]).stderr(Stdio::null()).status();
+    let unshare = (!namespace().is_ok_and(|s| s.success())).then(|| "user namespaces are not available".to_owned());
+    let paranoid = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").unwrap_or_default();
+    let perf = paranoid.trim().parse().is_ok_and(|level: i32| level > 2);
+    let perf = perf.then(|| format!("perf_event_paranoid={} forbids watchpoints", paranoid.trim()));
     let password = env::var_os("STOPAR_TEST_PKEXEC").is_none();
-    let password = password.then(|| "potřebuje heslo, STOPAR_TEST_PKEXEC=1".to_owned());
+    let password = password.then(|| "needs a password, STOPAR_TEST_PKEXEC=1".to_owned());
 
     let mut trials = Vec::new();
     let mut add = |name: String, reason: Option<String>, run: Box<dyn FnOnce() -> Result<(), Failed> + Send>| {
@@ -58,11 +69,18 @@ fn trials() -> Vec<Trial> {
         each("access_as_ancestor", &None, checks::access_as_ancestor);
         each("access_as_foreign_process", &yama, checks::access_as_foreign_process);
         each("session_reads_writes_and_lists_modules", &None, checks::session);
-        each("watchpoint", &None, checks::watchpoint);
+        each("watchpoint", &perf, checks::watchpoint);
         each("hook_and_revert", &None, checks::hook_and_revert);
         each("kill_helper_with_active_hook", &None, checks::kill_worker);
         each("kill_ui_with_active_hook", &None, checks::kill_ui);
         each("kill_helper_and_watchdog", &None, checks::kill_both);
+        each("scan_finds_every_type", &None, scan::finds_every_type);
+        each("scan_follows_a_value", &None, scan::follows_a_value);
+        each("scan_hides_self_changing_values", &None, scan::hides_self_changing);
+        each("scan_compares_snapshot_groups", &None, scan::compares_snapshots);
+        if (kind.platform, kind.bits) == (Platform::Native, 64) {
+            each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);
+        }
         if kind.bits == 64 {
             each("hook_with_absolute_jump", &None, checks::hook_far);
         }

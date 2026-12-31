@@ -1,6 +1,7 @@
-/* Testovací cíl Stoparu. Po startu zapíše do --report=SOUBOR jeden řádek s adresami známých hodnot
- * a běží, dokud ho někdo neukončí, nejdéle --life sekund.
- *   --hot   navíc vlákno, které volá apply_damage bez přestávky */
+/* Stopar's test target. After starting it writes one line with addresses of known values to
+ * --report=FILE and runs until somebody ends it, at most --life seconds.
+ *   --hot      also a thread that calls apply_damage without a pause
+ *   --fill=MB  also a block of memory with a mix of values, for measurements */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,11 +16,22 @@ static u64 now_us(void) {
     QueryPerformanceFrequency(&f);
     return (u64)(c.QuadPart / f.QuadPart) * 1000000 + (u64)(c.QuadPart % f.QuadPart) * 1000000 / f.QuadPart;
 }
+enum { PAGE = 4096 };
+static char *pages(size_t size) { return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+static void make_read_only(char *page) {
+    DWORD old;
+    VirtualProtect(page, PAGE, PAGE_READONLY, &old);
+}
+static void free_pages(char *start, size_t size) {
+    (void)size;
+    VirtualFree(start, 0, MEM_RELEASE);
+}
 #define THREAD(name) static DWORD WINAPI name(void *arg)
 #define SPAWN(name) CloseHandle(CreateThread(NULL, 0, name, NULL, 0, NULL))
 #else
 #include <pthread.h>
 #include <stdint.h>
+#include <sys/mman.h>
 #include <time.h>
 typedef uint64_t u64;
 static void sleep_ms(int ms) {
@@ -31,15 +43,22 @@ static u64 now_us(void) {
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (u64)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
+enum { PAGE = 4096 };
+static char *pages(size_t size) {
+    char *start = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return start == MAP_FAILED ? NULL : start;
+}
+static void make_read_only(char *page) { mprotect(page, PAGE, PROT_READ); }
+static void free_pages(char *start, size_t size) { munmap(start, size); }
 #define THREAD(name) static void *name(void *arg)
 #define SPAWN(name) do { pthread_t t; pthread_create(&t, NULL, name, NULL); } while (0)
 #endif
 
-/* Funkce s damage. Od hook_site jsou ve všech variantách stejné bajty:
+/* The damage function. From hook_site on, all variants have the same bytes:
  *   8b 01     mov eax, [rcx]
  *   29 d0     sub eax, edx
- *   89 01     mov [rcx], eax      (watchpoint hlásí hook_site + 6)
- *   0f 1f 84 00 00 00 00 00  nop  (místo pro 14bajtový absolutní skok)
+ *   89 01     mov [rcx], eax      (the watchpoint reports hook_site + 6)
+ *   0f 1f 84 00 00 00 00 00  nop  (room for a 14-byte absolute jump)
  *   c3        ret */
 #if defined(_WIN32) && defined(__i386__)
 #define SYM(x) "_" #x
@@ -77,9 +96,68 @@ static volatile u64 g_scratch = 0x1122334455667788ULL;
 static struct outer *volatile g_chain;
 static volatile int g_hot_hp;
 static volatile u64 g_hot_ticks;
-/* Sleep, který skončil dřív, než měl: známka špatně obnoveného syscallu. */
+/* A Sleep that ended too early: a sign of a badly restored syscall. */
 static volatile u64 g_early_sleeps;
 static volatile u64 g_sleeps;
+
+/* Values for scans. An action of the player is a number written to g_action; g_actions counts
+ * those that are done. */
+static volatile unsigned char g_byte = 200;
+static volatile short g_short = -12345;
+static volatile u64 g_long = 0x0123456789abcdefULL;
+static volatile double g_double = 1234.5;
+static volatile float g_health = 100.0f;
+static volatile int g_health_int = 100;
+static volatile char g_name[] = "Stopar Test Player";
+static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' ', 'W', 'i', 'd', 'e', 0};
+static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
+static volatile int g_action;
+static volatile int g_actions;
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2 };
+
+/* Four pages, the last one read-only. An int crosses the border of the first two pages and
+ * another one the border of the writable part. */
+static char *g_arena;
+static char *g_doomed;
+#define CROSSING 0x5afe1234
+
+static void put_int(char *at, int value) { memcpy(at, &value, sizeof(value)); }
+
+static void act(void) {
+    int action = g_action;
+    if (!action) return;
+    g_action = 0;
+    if (action == TAKE_DAMAGE) {
+        g_health -= 13.0f;
+        g_health_int -= 13;
+    } else if (action == FREE_MEMORY && g_doomed) {
+        free_pages(g_doomed, PAGE);
+        g_doomed = NULL;
+    }
+    g_actions++;
+}
+
+/* 40 % zeros, 25 % small integers, 20 % floats, 15 % random bytes, in blocks of 4 kB. */
+static void fill(char *start, size_t size) {
+    u64 state = 42;
+    size_t page, i;
+    for (page = 0; page < size / PAGE; page++) {
+        u64 *words = (u64 *)(start + page * PAGE);
+        int kind = (int)(page * 7919 % 100);
+        for (i = 0; i < PAGE / 8; i++) {
+            float pair[2];
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            pair[0] = (float)(state % 1000) / 4.0f;
+            pair[1] = (float)(state / 1000 % 200);
+            if (kind < 40) words[i] = 0;
+            else if (kind < 65) words[i] = (state & 0x3ff) | (state >> 40 & 0xff) << 32;
+            else if (kind < 85) memcpy(&words[i], pair, 8);
+            else words[i] = state;
+        }
+    }
+}
 
 THREAD(hot_thread) {
     (void)arg;
@@ -93,7 +171,7 @@ THREAD(hot_thread) {
 static void checked_sleep(int ms) {
     u64 start = now_us();
     sleep_ms(ms);
-    /* 1 ms rezerva na zrnitost Sleep ve Windows API */
+    /* 1 ms of tolerance for the granularity of Sleep in the Windows API */
     if (now_us() - start < (u64)(ms - 1) * 1000) g_early_sleeps++;
 }
 
@@ -109,26 +187,44 @@ THREAD(sleep_thread) {
 static unsigned long long addr(const volatile void *p) { return (unsigned long long)(size_t)p; }
 
 int main(int argc, char **argv) {
-    int i, hot = 0;
+    int i, hot = 0, fill_mb = 0;
     u64 life = 120, start;
     FILE *report = stdout;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);
+        if (!strncmp(argv[i], "--fill=", 7)) fill_mb = atoi(argv[i] + 7);
         if (!strncmp(argv[i], "--report=", 9) && !(report = fopen(argv[i] + 9, "w"))) return 1;
     }
     g_chain = calloc(1, sizeof(struct outer));
     g_chain->inner = calloc(1, sizeof(struct inner));
     g_chain->inner->hp = 4242;
+    g_arena = pages(4 * PAGE);
+    g_doomed = pages(PAGE);
+    if (!g_arena || !g_doomed) return 1;
+    put_int(g_arena + PAGE - 2, CROSSING);
+    put_int(g_arena + 3 * PAGE - 2, CROSSING);
+    make_read_only(g_arena + 3 * PAGE);
+    put_int(g_doomed + 16, CROSSING);
+    if (fill_mb) {
+        char *block = pages((size_t)fill_mb << 20);
+        if (!block) return 1;
+        fill(block, (size_t)fill_mb << 20);
+    }
     start = now_us();
     SPAWN(sleep_thread);
     if (hot) SPAWN(hot_thread);
 
     fprintf(report, "STOPAR-TARGET bits=%x hp=%llx hp_float=%llx noise=%llx ticks=%llx elapsed_us=%llx scratch=%llx "
-           "chain=%llx hot_ticks=%llx early_sleeps=%llx sleeps=%llx hook_site=%llx .\n",
+           "chain=%llx hot_ticks=%llx early_sleeps=%llx sleeps=%llx hook_site=%llx ",
            (int)sizeof(void *) * 8, addr(&g_hp), addr(&g_hp_float), addr(&g_noise), addr(&g_ticks),
            addr(&g_elapsed_us), addr(&g_scratch), addr(&g_chain), addr(&g_hot_ticks), addr(&g_early_sleeps),
            addr(&g_sleeps), addr(hook_site));
+    fprintf(report, "byte=%llx short=%llx long=%llx double=%llx health=%llx health_int=%llx name=%llx wide_name=%llx "
+           "bytes=%llx action=%llx actions=%llx arena=%llx doomed=%llx .\n",
+           addr(&g_byte), addr(&g_short), addr(&g_long), addr(&g_double), addr(&g_health), addr(&g_health_int),
+           addr(g_name), addr(g_wide_name), addr(g_bytes), addr(&g_action), addr(&g_actions), addr(g_arena),
+           addr(g_doomed));
     fflush(report);
 
     while (now_us() - start < life * 1000000) {
@@ -137,7 +233,8 @@ int main(int argc, char **argv) {
         g_noise = rand();
         g_elapsed_us = now_us() - start;
         g_ticks++;
-        /* Do hlavního vlákna helper vkládá syscall, většinou právě uprostřed čekání. */
+        act();
+        /* The helper injects its syscall into the main thread, mostly in the middle of this wait. */
         checked_sleep(5);
     }
     return 0;

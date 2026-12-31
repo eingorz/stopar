@@ -1,4 +1,4 @@
-//! Spuštění testovacího programu v daném prostředí a úklid po něm.
+//! Starts a test program in a given environment and cleans up after it.
 
 use std::{
     collections::HashMap,
@@ -37,14 +37,14 @@ pub struct Kind {
     pub bits: u32,
 }
 
-/// Kdo program spustí, a tedy kdo k němu smí.
+/// Who starts the program, and therefore who may access it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// Testy; helper je pak cizí proces téhož uživatele.
+    /// The tests; the helper is then an unrelated process of the same user.
     Test,
-    /// Testy ve vlastním user namespace.
+    /// The tests, in a separate user namespace.
     Namespace,
-    /// Helper s `--launch`.
+    /// The helper with `--launch`.
     Helper,
 }
 
@@ -71,19 +71,19 @@ impl Kind {
         }
     }
 
-    /// Proč tu tuhle variantu nejde spustit.
+    /// Why this variant cannot run here.
     pub fn missing(self) -> Option<String> {
         if let Err(e) = self.program() {
             return Some(e.to_owned());
         }
         match self.platform {
             Platform::Native => None,
-            Platform::Wine => (!on_path("wine")).then(|| "chybí wine".into()),
+            Platform::Wine => (!on_path("wine")).then(|| "wine is missing".into()),
             Platform::Proton => PROTON.as_ref().err().cloned(),
         }
     }
 
-    /// Jak spustit helper, který se na program z [`Rig::start`] smí připojit.
+    /// How to start a helper that may attach to a program from [`Rig::start`].
     pub fn via(self) -> Via {
         if self.platform == Platform::Proton { Via::Test } else { Via::Helper }
     }
@@ -93,38 +93,38 @@ pub fn on_path(name: &str) -> bool {
     env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|dir| dir.join(name).is_file())
 }
 
-/// Nainstalovaný Proton a jeho runtime.
+/// The installed Proton and its runtime.
 struct Proton {
     dir: PathBuf,
     runtime: PathBuf,
 }
 
 static PROTON: LazyLock<Result<Proton, String>> = LazyLock::new(|| {
-    let home = PathBuf::from(env::var_os("HOME").ok_or("chybí HOME")?);
+    let home = PathBuf::from(env::var_os("HOME").ok_or("HOME is missing")?);
     let common = home.join(".local/share/Steam/steamapps/common");
     let runtime = common.join("SteamLinuxRuntime_4");
     if !runtime.join("_v2-entry-point").is_file() {
-        return Err("chybí Steam Linux Runtime 4".into());
+        return Err("Steam Linux Runtime 4 is missing".into());
     }
     let dir = common.join("Proton - Experimental");
-    // 4183110 je Steam Linux Runtime 4.
-    let manifest = fs::read_to_string(dir.join("toolmanifest.vdf")).map_err(|_| "chybí Proton Experimental")?;
+    // 4183110 is Steam Linux Runtime 4.
+    let manifest = fs::read_to_string(dir.join("toolmanifest.vdf")).map_err(|_| "Proton Experimental is missing")?;
     if !manifest.contains("4183110") {
-        return Err("Proton Experimental chce jiný runtime".into());
+        return Err("Proton Experimental needs another runtime".into());
     }
     let mut copy = Command::new("cp");
     copy.args(["--reflink=always", "--"]).arg(dir.join("version")).arg(tmp().join("reflink"));
     if !copy.stderr(Stdio::null()).status().is_ok_and(|s| s.success()) {
-        return Err("Proton nejde levně zkopírovat (souborový systém bez reflink)".into());
+        return Err("Proton cannot be copied cheaply (file system without reflink)".into());
     }
     Ok(Proton { dir, runtime })
 });
 
-/// Dočasný adresář tohoto běhu.
+/// Temporary directory of this run.
 pub fn tmp() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        // Pomocná role běží v jiném procesu, ale ve stejném adresáři.
+        // A helper role runs in another process but in the same directory.
         let dir = env::var_os("STOPAR_TEST_TMP")
             .map(PathBuf::from)
             .unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("real-{}", std::process::id())));
@@ -135,17 +135,17 @@ pub fn tmp() -> &'static Path {
 
 fn copy_tree(from: &Path, to: &Path) {
     let ok = Command::new("cp").args(["-a", "--reflink=auto", "--"]).arg(from).arg(to).status().unwrap().success();
-    assert!(ok, "cp {} selhalo", from.display());
+    assert!(ok, "cp {} failed", from.display());
 }
 
-/// Připraví prefix dopředu pro roli, která běží v jiném procesu.
+/// Prepares a prefix in advance for a role that runs in another process.
 pub fn prepare(kind: Kind) {
     if kind.platform != Platform::Native {
         template(kind.platform);
     }
 }
 
-/// Připravený prefix, který si každý test zkopíruje.
+/// A finished prefix that each test copies.
 fn template(platform: Platform) -> &'static Path {
     static WINE: OnceLock<PathBuf> = OnceLock::new();
     static PROTON_PREFIX: OnceLock<PathBuf> = OnceLock::new();
@@ -168,8 +168,8 @@ fn template(platform: Platform) -> &'static Path {
             .stderr(log)
             .status()
             .unwrap();
-        assert!(status.success(), "příprava prefixu {platform:?} selhala: {status}");
-        // Wine server zapisuje registr až při konci.
+        assert!(status.success(), "preparing the {platform:?} prefix failed: {status}");
+        // Wine server writes the registry only when it ends.
         stop_wine(&id);
         dir
     })
@@ -178,7 +178,7 @@ fn template(platform: Platform) -> &'static Path {
 fn stop_wine(id: &str) {
     let marked = || marked(id);
     for p in marked().iter().filter(|p| p.name == "wineserver") {
-        // SAFETY: proces jsme spustili my, má naši značku.
+        // SAFETY: we started the process, it carries our mark.
         unsafe { libc::kill(p.pid, libc::SIGINT) };
     }
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -193,7 +193,7 @@ fn next_id() -> String {
     format!("{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Příkaz, který spustí `program` v daném prostředí s prefixem v `dir`.
+/// A command that starts `program` in the given environment with its prefix in `dir`.
 fn command(kind: Kind, dir: &Path, id: &str, program: &str, args: &[&str]) -> Command {
     let mut command = match kind.platform {
         Platform::Native => Command::new(program),
@@ -220,7 +220,7 @@ fn command(kind: Kind, dir: &Path, id: &str, program: &str, args: &[&str]) -> Co
                 .env("WINEDLLOVERRIDES", "mscoree,mshtml=;winemenubuilder.exe=");
         }
         Platform::Proton => {
-            // Všechno, co by Proton nebo runtime zapisovaly do Steamu, jde do dočasného adresáře.
+            // Everything Proton or the runtime would write to Steam goes to the temporary directory.
             for name in ["compat", "client", "var"] {
                 fs::create_dir_all(dir.join(name)).unwrap();
             }
@@ -235,7 +235,7 @@ fn command(kind: Kind, dir: &Path, id: &str, program: &str, args: &[&str]) -> Co
     command
 }
 
-/// Naše běžící procesy s danou značkou. Prostředí čteme jen u vlastních potomků.
+/// Our running processes with the given mark. The environment is read only for our own descendants.
 fn marked(id: &str) -> Vec<process::Process> {
     let own = std::process::id() as i32;
     let wanted = format!("{MARK}={id}");
@@ -253,7 +253,7 @@ fn kill_marked(id: &str) {
             return;
         }
         for p in left {
-            // SAFETY: proces jsme spustili my, má naši značku.
+            // SAFETY: we started the process, it carries our mark.
             unsafe {
                 libc::kill(p.pid, libc::SIGKILL);
                 libc::waitpid(p.pid, std::ptr::null_mut(), libc::WNOHANG);
@@ -261,16 +261,16 @@ fn kill_marked(id: &str) {
         }
         sleep(Duration::from_millis(10));
     }
-    eprintln!("{id}: některé procesy nejde ukončit");
+    eprintln!("{id}: some processes cannot be ended");
 }
 
 pub struct Rig {
     pub id: String,
     pub pid: i32,
-    /// Kořen stromu, ve kterém program běží.
+    /// Root of the tree in which the program runs.
     pub root: i32,
     pub addresses: HashMap<String, u64>,
-    /// Vlastní přístup testů ke kontrole; testy jsou předkem všech cílů.
+    /// The tests' own access for checking; the tests are an ancestor of all targets.
     pub mem: Memory,
     pub client: Option<Client>,
 }
@@ -278,7 +278,7 @@ pub struct Rig {
 pub struct Options<'a> {
     pub args: &'a [&'a str],
     pub fault: &'a str,
-    /// Spustit přes napodobeninu launcheru.
+    /// Start through the imitation launcher.
     pub launcher: bool,
     pub id: Option<String>,
 }
@@ -326,7 +326,7 @@ impl Rig {
                 let launching = stopar_helper::launching(Path::new(HELPER), game.get_program(), &game_args);
                 let mut launching = wrap(launching);
                 launching.env("STOPAR_FAULT", options.fault);
-                let client = Client::start(launching).expect("helper se spustí");
+                let client = Client::start(launching).expect("the helper starts");
                 (client.launched.unwrap(), Some(client))
             }
             Via::Test | Via::Namespace => {
@@ -344,13 +344,13 @@ impl Rig {
         let addresses = wait_for_addresses(&report, &log);
         let pid = match (kind.platform, options.launcher) {
             (Platform::Native, _) => root,
-            // Wine vytváří procesy dvojitým forkem, proto celý náš strom se značkou.
+            // Wine creates processes with a double fork, hence our whole tree with the mark.
             _ => match process::pick_game(&marked(&id)) {
                 Pick::Game(pid) => pid,
-                other => panic!("hra nenalezena: {other:?}"),
+                other => panic!("game not found: {other:?}"),
             },
         };
-        let mem = Memory::open(pid).expect("testy smí k vlastnímu potomkovi");
+        let mem = Memory::open(pid).expect("tests may access their own descendant");
         Self { id, pid, root, addresses, mem, client }
     }
 
@@ -362,12 +362,12 @@ impl Rig {
         marked(&self.id)
     }
 
-    /// Helper pro zásahy: ten, který program spustil, nebo nový samostatný proces.
+    /// Helper for interventions: the one that started the program, or a new separate process.
     pub fn take_client(&mut self, fault: &str) -> Client {
         self.client.take().unwrap_or_else(|| {
             let mut command = stopar_helper::direct(Path::new(HELPER));
             command.env("STOPAR_FAULT", fault);
-            Client::start(command).expect("helper se spustí")
+            Client::start(command).expect("the helper starts")
         })
     }
 }
@@ -391,19 +391,23 @@ fn wait_for_addresses(report: &Path, log: &Path) -> HashMap<String, u64> {
                 .map(|(key, value)| (key.to_owned(), u64::from_str_radix(value, 16).unwrap()))
                 .collect();
         }
-        assert!(Instant::now() < deadline, "program se nespustil: {}", fs::read_to_string(log).unwrap_or_default());
+        assert!(
+            Instant::now() < deadline,
+            "the program did not start: {}",
+            fs::read_to_string(log).unwrap_or_default()
+        );
         sleep(Duration::from_millis(5));
     }
 }
 
-/// Ukončí vše, co po testech zbylo, a smaže dočasný adresář tohoto běhu.
+/// Ends everything left after the tests and deletes the temporary directory of this run.
 pub fn cleanup() {
-    // SAFETY: testy skončily, na žádného potomka už nikdo jiný nečeká.
+    // SAFETY: the tests are over, nobody else waits for any child.
     while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
     let own = std::process::id() as i32;
     for p in process::tree(&process::list(), own).iter().filter(|p| p.pid != own) {
-        eprintln!("zbylý proces {} ({}), ukončuji", p.pid, p.name);
-        // SAFETY: je to náš potomek.
+        eprintln!("leftover process {} ({}), ending it", p.pid, p.name);
+        // SAFETY: it is our descendant.
         unsafe { libc::kill(p.pid, libc::SIGKILL) };
     }
     if env::var_os("STOPAR_TEST_KEEP").is_none() {

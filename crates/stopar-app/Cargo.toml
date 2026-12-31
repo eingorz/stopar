@@ -1,6 +1,6 @@
 [package]
 name = "stopar-app"
-description = "Společné příkazy a stav relace, bez závislosti na UI"
+description = "Shared commands and session state, independent of the UI"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,5 +10,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
+stopar-core.workspace = true
 stopar-helper.workspace = true
 stopar-target.workspace = true
+
+[dev-dependencies]
+stopar-testprogs.workspace = true

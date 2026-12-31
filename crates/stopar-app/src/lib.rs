@@ -1,7 +1,19 @@
-//! Společné příkazy a stav relace. Volá je okno, Lua a později MCP, takže každá akce má původce,
-//! říká, co s hrou dělá, a zápisy jdou vrátit.
+//! Shared commands and session state. The window, Lua and later MCP call them, so every action has
+//! an origin, says what it does to the game, and writes can be undone.
+//!
+//! Scans run in the background: the command returns at once and [`Command::JobStatus`] or
+//! [`Command::WaitJob`] tells how far it is. The game is never stopped.
 
-use std::{fmt, path::PathBuf};
+mod scan;
+mod selection;
+
+pub use scan::{Config, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
+pub use selection::{Rule, Selection};
+pub use stopar_core as core;
+
+use scan::Scan;
+use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use stopar_core::{Compare, FloatMatch, InputError, Relation, ValueType};
 use stopar_helper::{Client, protocol::FailKind};
 use stopar_target::{Bits, Memory, Module, Process, anticheat, maps, modules, process};
 
@@ -19,19 +31,19 @@ pub enum Effect {
 
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// Procesy pod `root` (launcher), nebo všechny.
+    /// Processes below `root` (a launcher), or all of them.
     ListProcesses {
         root: Option<i32>,
     },
-    /// Známý anti-cheat v procesu. UI se ptá před připojením, aby mohlo varovat.
+    /// Known anti-cheat in a process. The UI asks before attaching, so that it can warn.
     DetectAntiCheat {
         pid: i32,
     },
-    /// Připojí se přímo. Když to kernel nedovolí, vrátí [`Error::NeedsHelper`].
+    /// Attaches directly. Returns [`Error::NeedsHelper`] if the kernel does not allow it.
     Attach {
         pid: i32,
     },
-    /// Připojí se přes helper, u `privileged` s dotazem na heslo.
+    /// Attaches through the helper; `privileged` asks for a password.
     AttachWithHelper {
         pid: i32,
         helper: PathBuf,
@@ -46,8 +58,66 @@ pub enum Command {
         addr: u64,
         bytes: Vec<u8>,
     },
-    /// Vrátí poslední zápis.
+    /// Reverts the last write.
     Undo,
+    /// Starts a new scan. Earlier results are replaced once it succeeds.
+    FirstScan {
+        value_type: ValueType,
+        compare: Compare,
+        float_match: FloatMatch,
+        /// Alignment of addresses, a power of two; by default it follows from the type.
+        step: Option<usize>,
+        selection: Selection,
+    },
+    /// Narrows the results down.
+    NextScan {
+        compare: Compare,
+        float_match: FloatMatch,
+    },
+    /// Returns to the results before the last scan or comparison of snapshots.
+    UndoScan,
+    /// Drops all results. Snapshots stay.
+    ClearScan,
+    /// Watches the results and marks and hides those that change on their own. The player should
+    /// not do anything that changes the wanted value meanwhile.
+    FindSelfChanging {
+        time: Duration,
+    },
+    /// Hides marked results or shows them again. A next scan always covers both.
+    HideSelfChanging(bool),
+    /// Removes the marks.
+    ForgetSelfChanging,
+    TakeSnapshot {
+        group: Group,
+        selection: Selection,
+    },
+    RemoveSnapshot {
+        id: u32,
+    },
+    /// Finds values that are the same within both groups of snapshots and differ between them.
+    CompareSnapshots {
+        value_type: ValueType,
+        step: Option<usize>,
+        relation: Relation,
+    },
+    /// Steps, counts, snapshots and disk space.
+    ScanInfo,
+    /// Rows sorted by address, without hidden ones.
+    Results {
+        offset: u64,
+        limit: usize,
+    },
+    JobStatus,
+    /// Waits for the running job, at most for `time`.
+    WaitJob {
+        time: Duration,
+    },
+    /// Stops the running job; results from before it stay.
+    CancelJob,
+    /// Most disk space results and snapshots may take.
+    SetDiskLimit {
+        bytes: u64,
+    },
 }
 
 impl Command {
@@ -66,6 +136,9 @@ pub enum Reply {
     Attached { bits: Bits },
     Modules(Vec<Module>),
     Bytes(Vec<u8>),
+    Scan(ScanInfo),
+    Results(Vec<ResultRow>),
+    Job(JobState),
     Done,
 }
 
@@ -73,12 +146,23 @@ pub enum Reply {
 pub enum Error {
     NotAttached,
     NothingToUndo,
-    /// Přímý přístup kernel odmítl.
+    /// The kernel denied direct access.
     NeedsHelper,
-    /// Paměť se od zápisu změnila, vrácení by přepsalo cizí hodnotu.
+    /// Memory has changed since the write; reverting would overwrite a value that is not ours.
     Changed {
         addr: u64,
     },
+    /// Another scan or snapshot is running.
+    Busy,
+    NoResults,
+    /// The step before was dropped to save disk space.
+    StepDropped,
+    NoSnapshot,
+    /// The selection contains no memory.
+    NothingSelected,
+    /// A bug in Stopar.
+    Internal,
+    Scan(stopar_core::Error),
     Target(stopar_target::Error),
     Helper(stopar_helper::Error),
 }
@@ -98,6 +182,18 @@ impl From<stopar_helper::Error> for Error {
     }
 }
 
+impl From<stopar_core::Error> for Error {
+    fn from(e: stopar_core::Error) -> Self {
+        Error::Scan(e)
+    }
+}
+
+impl From<InputError> for Error {
+    fn from(e: InputError) -> Self {
+        Error::Scan(e.into())
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -105,6 +201,13 @@ impl fmt::Display for Error {
             Error::NothingToUndo => write!(f, "nothing to undo"),
             Error::NeedsHelper => write!(f, "direct access denied, the helper is needed"),
             Error::Changed { addr } => write!(f, "memory at {addr:#x} has changed since the write"),
+            Error::Busy => write!(f, "a scan is running, wait for it or cancel it"),
+            Error::NoResults => write!(f, "there are no results yet, start with a first scan"),
+            Error::StepDropped => write!(f, "the earlier results were deleted to save disk space"),
+            Error::NoSnapshot => write!(f, "take at least one snapshot before the action and one after it"),
+            Error::NothingSelected => write!(f, "no memory matches the selected options"),
+            Error::Internal => write!(f, "the scan failed because of a bug in Stopar"),
+            Error::Scan(e) => write!(f, "{e}"),
             Error::Target(e) => write!(f, "{e}"),
             Error::Helper(e) => write!(f, "{e}"),
         }
@@ -121,15 +224,27 @@ pub struct HistoryEntry {
     pub after: Vec<u8>,
 }
 
-#[derive(Default)]
 pub struct Session {
-    memory: Option<Memory>,
+    // Dropped first, which stops a running scan.
+    scan: Scan,
+    memory: Option<Arc<Memory>>,
     helper: Option<Client>,
     history: Vec<HistoryEntry>,
 }
 
+impl Default for Session {
+    fn default() -> Self {
+        Self::new(Config::default())
+    }
+}
+
 impl Session {
+    pub fn new(config: Config) -> Self {
+        Self { scan: Scan::new(config), memory: None, helper: None, history: Vec::new() }
+    }
+
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
+        self.scan.settle();
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -169,6 +284,46 @@ impl Session {
                 self.history.pop();
                 Ok(Reply::Done)
             }
+            Command::FirstScan { value_type, compare, float_match, step, selection } => {
+                let memory = self.memory()?.clone();
+                done(self.scan.first(&memory, value_type, compare, float_match, step, selection))
+            }
+            Command::NextScan { compare, float_match } => {
+                let memory = self.memory()?.clone();
+                done(self.scan.next(&memory, compare, float_match))
+            }
+            Command::UndoScan => done(self.scan.undo()),
+            Command::ClearScan => done(self.scan.clear()),
+            Command::FindSelfChanging { time } => {
+                let memory = self.memory()?.clone();
+                done(self.scan.watch(&memory, time))
+            }
+            Command::HideSelfChanging(hide) => {
+                self.scan.hide_self_changing(hide);
+                Ok(Reply::Done)
+            }
+            Command::ForgetSelfChanging => done(self.scan.forget_self_changing()),
+            Command::TakeSnapshot { group, selection } => {
+                let memory = self.memory()?.clone();
+                done(self.scan.take_snapshot(&memory, group, selection))
+            }
+            Command::RemoveSnapshot { id } => done(self.scan.remove_snapshot(id)),
+            Command::CompareSnapshots { value_type, step, relation } => {
+                let memory = self.memory()?.clone();
+                done(self.scan.compare_snapshots(&memory, value_type, step, relation))
+            }
+            Command::ScanInfo => Ok(Reply::Scan(self.scan.info())),
+            Command::Results { offset, limit } => Ok(Reply::Results(self.scan.rows(self.memory()?, offset, limit))),
+            Command::JobStatus => Ok(Reply::Job(self.scan.state())),
+            Command::WaitJob { time } => Ok(Reply::Job(self.scan.wait(time))),
+            Command::CancelJob => {
+                self.scan.cancel();
+                Ok(Reply::Done)
+            }
+            Command::SetDiskLimit { bytes } => {
+                self.scan.set_disk_limit(bytes);
+                Ok(Reply::Done)
+            }
         }
     }
 
@@ -179,13 +334,18 @@ impl Session {
     fn attach(&mut self, memory: Memory, helper: Option<Client>) -> Result<Reply, Error> {
         let maps = maps::read(memory.pid())?;
         let bits = modules::target_bits(&memory, &maps)?;
+        self.scan.reset();
         self.history.clear();
-        self.memory = Some(memory);
+        self.memory = Some(Arc::new(memory));
         self.helper = helper;
         Ok(Reply::Attached { bits })
     }
 
-    fn memory(&self) -> Result<&Memory, Error> {
+    fn memory(&self) -> Result<&Arc<Memory>, Error> {
         self.memory.as_ref().ok_or(Error::NotAttached)
     }
+}
+
+fn done(result: Result<(), Error>) -> Result<Reply, Error> {
+    result.map(|()| Reply::Done)
 }
