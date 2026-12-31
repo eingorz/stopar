@@ -361,15 +361,23 @@ The menu, `isKeyPressed` and web pages work in all six environments of `cargo te
 
 ## Step 9 so far
 
-The owner of the project tried Forgive Me Father 2 in Proton on one computer (GNOME, Wayland, NVIDIA). These worked:
+The owner of the project tried two games in Proton on one computer (GNOME, Wayland, NVIDIA).
+
+In Forgive Me Father 2 these worked:
 
 - finding the ammunition, changing and freezing it
 - "find what writes"
 - the speedhack
 
-This is one game, one person and one computer, and nothing was measured.
+In Half-Life MMod (32-bit, proton-cachyos), the first real 32-bit game and the first real game with code put in by a script, these worked:
 
-**Not tried on a real game yet:** a script made from an instruction (`Ctrl I`), a pointer scan with a restart, saving a `.CT` table and opening it again, Lua, and tables made by Cheat Engine. There are no screenshots of a real game either. Where the lists above say that a real game was not verified, only these three points have been confirmed since.
+- finding the ammunition
+- "find what writes"
+- a script made from that instruction in `hl.dll` with "Create script", turned on and off; the game went on
+
+These are two games, one person and one computer, and nothing was measured.
+
+**Not confirmed on a real game yet:** a pointer scan with a restart, saving a `.CT` table and opening it again, Lua, and tables made by Cheat Engine. There are no screenshots of a real game either. Where the lists above say that a real game was not verified, only the points above have been confirmed since.
 
 ## Order of steps
 
@@ -381,14 +389,14 @@ This is one game, one person and one computer, and nothing was measured.
 6. **Done:** allocation through Wine for 32-bit programs, Auto Assembler, injection, speedhack.
 7. **Done:** Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
 8. **Done:** the menu of scripts, `isKeyPressed` and web pages; fixes from the reading of step 7. Windows of scripts come [after v1](#after-v1-lua-windows).
-9. A run through on Forgive Me Father 2, screenshots, README. [Begun](#step-9-so-far).
+9. A run through on real games, mainly Forgive Me Father 2, screenshots, README. [Begun](#step-9-so-far).
 
 ## Main risks
 
 | Risk | What to do about it |
 |---|---|
-| Rights with Proton do not work as expected | verified, direct access works, also for one real game; plain Wine needs the helper or `stopar run` |
-| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit, and with the speedhack on one real game; scripts on a real game in step 9 |
+| Rights with Proton do not work as expected | verified, direct access works, also for two real games; plain Wine needs the helper or `stopar run` |
+| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit, with the speedhack on one real game, and with one script on another, a 32-bit one |
 | A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
 | The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
 | Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 30 % |

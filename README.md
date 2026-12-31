@@ -5,8 +5,9 @@
 > that writes them and pointer paths that last over restarts, edit `.CT` tables, run
 > their Auto Assembler and Lua scripts, and make a game faster or slower. Windows made by
 > Lua scripts are not part of version 1. Most tests run on a small test program.
-> On one real game, one person has found, changed and frozen a value, found what writes it
-> and changed the speed; nothing else has been tried there.
+> On two real games, one person has found values and what writes them. On one of them they
+> also froze a value and changed the speed, on the other they used a script made from an
+> instruction; nothing else has been tried there.
 > There are no packages: you build it from source.
 
 Stopar is a native memory scanner and debugger for single-player games on
@@ -94,7 +95,7 @@ games and plain Wine need the [helper](packaging/README.md), which asks for a
 password.
 
 The window is tested under X11. On Wayland it has been used on one computer, with
-GNOME and an NVIDIA card, also with a real game; scaling, the clipboard, file dialogs and dropping a file
+GNOME and an NVIDIA card, also with two real games; scaling, the clipboard, file dialogs and dropping a file
 **have not been checked there** one by one. At start the window prints which of
 them it runs on.
 
@@ -197,11 +198,13 @@ It also checks these things on small programs built for the purpose, 64-bit and
 With the default `ptrace_scope=1`, a Proton program could be opened directly. A
 plain Wine or native program could not, unless Stopar started it.
 
-One real game has been tried, Forgive Me Father 2 through Proton, by one person on one
-computer (GNOME on Wayland, NVIDIA). Finding the ammunition, changing and freezing it,
-finding what writes it, and the speed control worked; nothing was measured. Scripts, the
+Two real games have been tried through Proton, by one person on one computer (GNOME on
+Wayland, NVIDIA). In Forgive Me Father 2, finding the ammunition, changing and freezing it,
+finding what writes it, and the speed control worked. In Half-Life MMod, a 32-bit game,
+finding the ammunition, finding what writes it, and a script made from that instruction
+worked: it was turned on and off, and the game went on. Nothing was measured. The
 pointer scan over a restart, saving and opening a table, Lua, and tables from Cheat Engine
-have **not been tried on a real game**. Of 215 scripts in 160 public tables, 171 can be read and
+have **not been confirmed on a real game**. Of 215 scripts in 160 public tables, 171 can be read and
 translated; most of the others need Lua. Of 442 public tables with Lua from 244 repositories, 133 (30 %)
 only use what Stopar has; many of the others work in part. None of them was run, and tables
 from forums are not in the sample. Tests that cannot run on a machine are listed as ignored,
@@ -271,7 +274,7 @@ Version 1 is planned in this order:
 6. ~~Auto Assembler scripts, code injection, speedhack~~
 7. ~~Lua scripts from tables, in a sandbox~~
 8. ~~A menu, held keys and web pages for those scripts~~
-9. A full run on a real Proton game (begun)
+9. A full run on real Proton games (begun)
 
 Windows of Lua scripts come after version 1: they would complete only 18 more of the 442
 tables. An MCP server for AI agents is planned after version 1 too. It would run locally,
