@@ -4,12 +4,13 @@
 //! asks the session for everything as [`Origin::Lua`](crate::Origin), so the session never waits for a script.
 
 pub(crate) mod host;
+pub(crate) mod link;
 pub(crate) mod search;
 
-use crate::{Answer, Error, worker::Message};
+use crate::{Answer, Config, Error, worker::Message};
 use host::Request;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fmt::Write as _,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
@@ -68,6 +69,44 @@ pub struct LuaMessage {
     pub open: Option<i32>,
 }
 
+/// Tells whether one key is held down.
+pub trait Keyboard: Send + Sync {
+    /// `None` when that cannot be found out here.
+    fn is_down(&self, key: u8) -> Option<bool>;
+    /// Whether the user is in the window of Stopar and not writing anything there.
+    fn is_free_in_stopar(&self) -> bool;
+}
+
+#[derive(Clone, Default)]
+pub struct SharedKeyboard(pub Option<Arc<dyn Keyboard>>);
+
+impl std::fmt::Debug for SharedKeyboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "keyboard: {}", self.0.is_some())
+    }
+}
+
+/// A web page a script wants to open. Only one waits at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaLink {
+    pub id: u32,
+    pub address: String,
+}
+
+/// An item of the script's own menu. Its text is cleaned, but still what the script wants it to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaMenuItem {
+    pub id: u32,
+    /// The items inside of it follow and are deeper.
+    pub depth: u8,
+    /// Empty for a line between others.
+    pub caption: String,
+    /// They choose it in the window of Stopar, unless Stopar uses them itself.
+    pub keys: Vec<u8>,
+    pub enabled: bool,
+    pub checked: bool,
+}
+
 /// Keys a script waits for, as Windows numbers them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaKeys {
@@ -87,6 +126,12 @@ pub struct LuaInfo {
     pub keys: Vec<LuaKeys>,
     /// Programs the table is made for, from `getAutoAttachList`.
     pub wanted: Vec<String>,
+    pub menu: Vec<LuaMenuItem>,
+    pub link: Option<LuaLink>,
+    /// Keys that scripts may ask about, because the user has seen them.
+    pub seen_keys: Vec<u8>,
+    /// Keys they have asked about besides. The next question shows them.
+    pub other_keys: Vec<u8>,
 }
 
 /// One script in the question before Lua runs.
@@ -125,6 +170,12 @@ pub(crate) struct Board {
     pub commands: HashSet<String>,
     /// What the user has seen before the scripts have started.
     pub uses: Uses,
+    pub menu: Vec<LuaMenuItem>,
+    pub link: Option<LuaLink>,
+    /// The user did not want to open a page, so this run does not ask again.
+    pub no_links: bool,
+    /// Keys that were asked about without being in the question. They stay until another table is opened.
+    pub other_keys: BTreeSet<u8>,
 }
 
 impl Board {
@@ -164,6 +215,10 @@ impl Board {
             messages: self.messages.clone(),
             keys: self.keys.clone(),
             wanted: self.wanted.clone(),
+            menu: self.menu.clone(),
+            link: self.link.clone(),
+            seen_keys: self.uses.keys.iter().copied().collect(),
+            other_keys: self.other_keys.difference(&self.uses.keys).copied().collect(),
         }
     }
 
@@ -176,6 +231,9 @@ impl Board {
         self.wanted.clear();
         self.watched.clear();
         self.commands.clear();
+        self.menu.clear();
+        self.link = None;
+        self.no_links = false;
     }
 }
 
@@ -278,12 +336,18 @@ pub(crate) struct Lua {
     pub covered: HashSet<String>,
     /// Lua has set the speed last, so it does not stay without it.
     pub speed: bool,
+    /// Keys in the last question that the user has allowed.
+    pub shown_keys: BTreeSet<u8>,
+    opener: PathBuf,
+    keyboard: SharedKeyboard,
 }
 
 impl Lua {
-    pub fn new(program: PathBuf) -> Self {
+    pub fn new(config: &Config) -> Self {
         let mut new = Self::default();
-        new.program = program;
+        new.program = config.lua.clone();
+        new.opener = config.opener.clone();
+        new.keyboard = config.keyboard.clone();
         new
     }
 
@@ -320,6 +384,7 @@ impl Lua {
         self.board = Arc::default();
         self.consented = false;
         self.covered.clear();
+        self.shown_keys.clear();
     }
 
     pub fn push(&self, request: Request) {
@@ -327,6 +392,22 @@ impl Lua {
             Some(run) => run.inbox.push(request),
             None => request.refuse(Error::LuaStopped),
         }
+    }
+
+    /// The user has decided about a page.
+    pub fn answer_link(&self, id: u32, open: bool) -> Result<(), Error> {
+        let link = {
+            let mut board = self.board();
+            let Some(link) = board.link.take_if(|l| l.id == id) else { return Ok(()) };
+            board.no_links |= !open;
+            link
+        };
+        if !open {
+            return Ok(());
+        }
+        let failed =
+            |e| Error::Lua(format!("the page cannot be opened, {} does not start: {e}", self.opener.display()));
+        link::open(&self.opener, &link.address).map_err(failed)
     }
 
     /// Starts the process. `table` is the script of the table, if it is to run.
@@ -358,6 +439,7 @@ impl Lua {
             switch: switch.clone(),
             board: self.board.clone(),
             queue,
+            keyboard: self.keyboard.clone(),
         };
         self.run = Some(Run { id, inbox, switch });
         host::spawn(setup, answer);
@@ -464,6 +546,8 @@ pub(crate) fn uses(scripts: &[LuaText], table: TableScripts) -> Uses {
         one.hidden.into_iter().filter(|n| !all.hidden.contains(n)).collect::<Vec<_>>().into_iter().for_each(|n| {
             all.hidden.push(n);
         });
+        all.keys.extend(one.keys);
+        all.other_keys |= one.other_keys;
         for missing in one.missing {
             if !all.missing.iter().any(|(name, ..)| *name == missing.0) {
                 all.missing.push(missing);
@@ -496,6 +580,8 @@ pub(crate) fn extend(uses: &mut Uses, more: Uses) {
         uses.abilities.entry(ability).or_default().extend(names);
     }
     uses.hidden.extend(more.hidden);
+    uses.keys.extend(more.keys);
+    uses.other_keys |= more.other_keys;
 }
 
 /// Why an entry with Lua cannot be used: the first function that does not exist here.
@@ -593,9 +679,9 @@ mod tests {
 
     #[test]
     fn an_entry_says_what_it_needs() {
-        let entry = script(true, "[ENABLE]\n{$lua}\nlocal m = createMenuItem(x)\n{$asm}\n[DISABLE]\n");
-        assert_eq!(reason(&entry, &HashSet::new()).as_deref(), Some("Needs createMenuItem, not supported"));
-        let own = script(false, "function createMenuItem() end");
+        let entry = script(true, "[ENABLE]\n{$lua}\nlocal m = createForm(x)\n{$asm}\n[DISABLE]\n");
+        assert_eq!(reason(&entry, &HashSet::new()).as_deref(), Some("Needs createForm, not supported"));
+        let own = script(false, "function createForm() end");
         assert_eq!(reason(&entry, &defined(&[own])), None);
     }
 

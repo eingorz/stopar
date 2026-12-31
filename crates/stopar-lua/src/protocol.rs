@@ -21,6 +21,12 @@ pub const MAX_PRINT: usize = 4096;
 pub const MAX_FOUND: usize = 10_000;
 pub const MAX_BUTTONS: usize = 6;
 pub const MAX_KEYS: usize = 5;
+/// Items a script can add to its menu, how deep they can lie in each other, and how long one can be.
+pub const MAX_ITEMS: usize = 100;
+pub const MAX_MENU_DEPTH: u8 = 4;
+pub const MAX_CAPTION: usize = 100;
+/// Longest address of a web page. The user has to be able to read all of it.
+pub const MAX_LINK: usize = 500;
 pub const MAX_HOTKEYS: usize = 100;
 pub const MAX_TIMERS: usize = 200;
 /// How deep scripts may start each other, for example by turning on an entry with Lua from Lua.
@@ -158,6 +164,10 @@ pub enum ToLua {
     Hotkey {
         id: u32,
     },
+    /// The user has chosen an item of the script's menu.
+    MenuItem {
+        id: u32,
+    },
     Reply {
         seq: u32,
         result: Result<Reply, Failure>,
@@ -242,6 +252,19 @@ pub enum Change {
     Active(bool),
     Script(String),
     Parent(Option<u32>),
+}
+
+/// An item in the menu of a script. Its children follow it with a greater depth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    pub id: u32,
+    pub depth: u8,
+    pub caption: String,
+    /// Keys that choose it in the window of Stopar.
+    pub keys: Vec<u8>,
+    pub enabled: bool,
+    pub checked: bool,
 }
 
 /// All that a script can ask for.
@@ -352,6 +375,18 @@ pub enum Call {
         text: String,
         buttons: Vec<u8>,
     },
+    /// All items of the script's menu, instead of the earlier ones.
+    Menu {
+        items: Vec<MenuItem>,
+    },
+    /// Whether the key is held down now.
+    KeyState {
+        key: u8,
+    },
+    /// The user is to decide whether this page opens. The script does not wait for it.
+    OpenLink {
+        address: String,
+    },
     /// `closeCE`: the script ends itself.
     End,
 }
@@ -457,6 +492,14 @@ impl Call {
             Call::Message { title, text, buttons } => {
                 title.as_deref().is_none_or(name) && text.len() <= MAX_PRINT && buttons.len() <= MAX_BUTTONS
             }
+            Call::Menu { items } => {
+                let one = |i: &MenuItem| {
+                    // A character has at most 4 bytes.
+                    i.caption.len() <= MAX_CAPTION * 4 && i.depth <= MAX_MENU_DEPTH && i.keys.len() <= MAX_KEYS
+                };
+                items.len() <= MAX_ITEMS && items.iter().all(one)
+            }
+            Call::OpenLink { address } => address.len() <= MAX_NAME,
             _ => true,
         };
         if fits { Ok(()) } else { Err("this is longer than Stopar allows") }

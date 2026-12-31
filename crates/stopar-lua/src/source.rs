@@ -1,9 +1,12 @@
 //! What can be said about Lua without running it: colors for its text, and what a script uses. Nothing here decides
 //! what a script may do; that is checked again for each of its calls.
 
-use crate::names::{Ability, Known, Missing, global, member, missing_member};
+use crate::{
+    keys,
+    names::{Ability, Known, Missing, global, member, missing_in_main_window, missing_member},
+};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     ops::Range,
 };
 
@@ -98,6 +101,10 @@ pub struct Uses {
     pub hidden: Vec<String>,
     /// Functions that do not work, with the first line.
     pub missing: Vec<(String, Missing, u32)>,
+    /// Keys that `isKeyPressed` may be asked about.
+    pub keys: BTreeSet<u8>,
+    /// It is also asked about keys that the text does not say.
+    pub other_keys: bool,
 }
 
 fn add(names: &mut Vec<String>, name: &str) {
@@ -143,6 +150,20 @@ impl Uses {
                 }
                 continue;
             }
+            if name == "isKeyPressed" && !defined.contains(name) {
+                self.keys_of(&(0..tokens.len()).map(part).collect::<Vec<_>>(), i);
+            }
+            // The parts of the main window that do not exist here.
+            let form = match name {
+                "getMainForm" if part(i + 1) == "(" && part(i + 2) == ")" => i + 3,
+                "MainForm" => i + 1,
+                _ => usize::MAX - 1,
+            };
+            if [".", ":"].contains(&part(form))
+                && let Some(why) = missing_in_main_window(part(form + 1))
+            {
+                self.miss(&format!("getMainForm().{}", part(form + 1)), why, line);
+            }
             // A field in a table constructor, `{ name = 1 }`, is not a use; an assignment to a global one is.
             if ["load", "loadstring", "_G", "_ENV"].contains(&name) {
                 add(&mut self.hidden, name);
@@ -159,6 +180,18 @@ impl Uses {
                 Some(Known::Missing(why)) => self.miss(name, why, line),
                 None => {}
             }
+        }
+    }
+
+    /// What `isKeyPressed` at this place is asked about. Names of keys anywhere in the text count too, because they
+    /// often come through a variable, and the user sees all of them.
+    fn keys_of(&mut self, tokens: &[&str], at: usize) {
+        self.keys.extend(tokens.iter().filter_map(|name| keys::number(name)));
+        let part = |i: usize| tokens.get(at + i).copied().unwrap_or("");
+        let literal = part(2).strip_prefix("0x").map_or(part(2).parse().ok(), |hex| u8::from_str_radix(hex, 16).ok());
+        match literal.or(keys::number(part(2))) {
+            Some(key) if part(1) == "(" && part(3) == ")" => drop(self.keys.insert(key)),
+            _ => self.other_keys = true,
         }
     }
 
@@ -243,15 +276,38 @@ mod tests {
     fn what_a_script_uses() {
         let found = uses(
             "-- autoAssemble\nlocal r = readInteger\nfunction createForm() end createForm()\nlist.Active = true\n\
-             print('writeFloat' .. speedhack_setSpeed)\nshellExecute('x') os.execute('x') os.time()",
+             print('writeFloat' .. speedhack_setSpeed)\nrunCommand('x') os.execute('x') os.time()",
         );
         assert_eq!(
             found.abilities.keys().copied().collect::<Vec<_>>(),
             [Ability::Read, Ability::Speed, Ability::Toggle]
         );
         let missing: Vec<_> = found.missing.iter().map(|(n, _, line)| (n.as_str(), *line)).collect();
-        assert_eq!(missing, [("shellExecute", 6), ("os.execute", 6)]);
+        assert_eq!(missing, [("runCommand", 6), ("os.execute", 6)]);
         assert!(found.may(Ability::Read) && !found.may(Ability::Code) && found.hidden.is_empty());
+    }
+
+    #[test]
+    fn keys_are_found_or_admitted() {
+        let keys = |text: &str| {
+            let found = uses(text);
+            (found.keys.into_iter().map(keys::text).collect::<Vec<_>>().join(" "), found.other_keys)
+        };
+        assert_eq!(keys("isKeyPressed(VK_F1) isKeyPressed(0x57) isKeyPressed(112)"), ("W F1".into(), false));
+        assert_eq!(keys("local k = VK_F2 if isKeyPressed(k) then end"), ("F2".into(), true));
+        assert_eq!(keys("local f = isKeyPressed f(x)"), (String::new(), true));
+        assert_eq!(keys("isKeyPressed(VK_A + 1)"), ("A".into(), true));
+        assert_eq!(keys("createHotkey(f, VK_F1)"), (String::new(), false));
+    }
+
+    #[test]
+    fn the_main_window_has_only_a_menu() {
+        let missing = |text: &str| uses(text).missing.into_iter().map(|(n, ..)| n).collect::<Vec<_>>();
+        assert!(missing("createMenuItem(getMainForm().Menu.Items) getMainForm().Panel4.Visible = false").is_empty());
+        assert_eq!(
+            missing("getMainForm().close() MainForm.OnClose = f"),
+            ["getMainForm().close", "getMainForm().OnClose"]
+        );
     }
 
     #[test]

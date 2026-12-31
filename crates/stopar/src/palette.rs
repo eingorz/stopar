@@ -42,6 +42,8 @@ struct Item {
 enum Does {
     GoTo,
     GoToCode,
+    /// An item of the script's menu.
+    LuaItem(u32),
     Act(fn(&mut Main, &mut Window, &mut Context<Main>)),
 }
 
@@ -250,8 +252,15 @@ impl Main {
         let Some(Modal::Palette(palette)) = &self.modal else { return };
         let text = palette.search.read(cx).value().trim().to_owned();
         let mut items: Vec<Item> = self.commands();
+        // Behind those of Stopar and with their origin, whatever they call themselves.
+        items.extend(self.lua_items().into_iter().map(|(id, path, _)| Item {
+            label: format!("Script: {path}").into(),
+            group: "From the script of the table",
+            keys: "",
+            does: Does::LuaItem(id),
+        }));
         items.retain(|i| matches(&i.label, &text).is_some() || matches(i.group, &text).is_some());
-        items.sort_by_key(|i| matches(&i.label, &text).is_none_or(|at| at > 0));
+        items.sort_by_key(|i| (matches!(i.does, Does::LuaItem(_)), matches(&i.label, &text).is_none_or(|at| at > 0)));
         if self.status.is_some() && looks_like_address(&text) {
             let item =
                 Item { label: format!("Go to address {text}").into(), group: "Memory", keys: "", does: Does::GoTo };
@@ -278,6 +287,7 @@ impl Main {
             before.focus(window, cx);
         }
         match item.does {
+            Does::LuaItem(id) => self.choose_lua_item(id, window, cx),
             Does::Act(act) => act(self, window, cx),
             Does::GoTo if self.view == View::Memory => self.go_to_typed(text, true, window, cx),
             Does::GoTo => self.go_to(text, window, cx),

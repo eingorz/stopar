@@ -2,6 +2,7 @@
 
 use crate::{
     Error,
+    lua::SharedKeyboard,
     places::{Place, Places},
     pointers::Found,
     selection::{Rule, Selection},
@@ -36,6 +37,10 @@ pub struct Config {
     pub helper: PathBuf,
     /// The program that runs Lua scripts from tables.
     pub lua: PathBuf,
+    /// Opens web pages, with the address as its only argument.
+    pub opener: PathBuf,
+    /// The keyboard as the window sees it. Without it, scripts cannot ask for keys.
+    pub keyboard: SharedKeyboard,
     /// How often frozen values are written.
     pub freeze_interval: Duration,
     /// Directory for pointer paths, which stay between runs of Stopar.
@@ -64,6 +69,8 @@ impl Default for Config {
             threads: thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
             helper: stopar_helper::INSTALLED_HELPER.into(),
             lua: "/usr/lib/stopar/stopar-lua".into(),
+            opener: "xdg-open".into(),
+            keyboard: SharedKeyboard::default(),
             freeze_interval: Duration::from_millis(50),
         }
     }

@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 use stopar_lua::{
+    keys,
     names::{self, Known},
     protocol::{self, *},
 };
@@ -193,6 +194,10 @@ impl Process {
             ToLua::Hotkey { id } => {
                 let hotkey = self.host("hotkey");
                 self.guarded(lua, |_| hotkey.call::<MultiValue>(id));
+            }
+            ToLua::MenuItem { id } => {
+                let menu = self.host("menu");
+                self.guarded(lua, |_| menu.call::<MultiValue>(id));
             }
             ToLua::Opened(opened) => {
                 let (name, pid) = (opened.as_ref().map(|o| o.name.clone()), opened.as_ref().map(|o| o.pid));
@@ -370,6 +375,18 @@ fn to_lua(lua: &Lua, reply: Reply) -> mlua::Result<(LuaValue, LuaValue)> {
     Ok((value, LuaValue::Nil))
 }
 
+/// The prelude gives all of the fields.
+fn menu_item(table: &Table) -> MenuItem {
+    MenuItem {
+        id: table.get("id").unwrap_or_default(),
+        depth: table.get("depth").unwrap_or_default(),
+        caption: table.get::<Text>("caption").map(|t| t.0).unwrap_or_default(),
+        keys: table.get("keys").unwrap_or_default(),
+        enabled: table.get("enabled").unwrap_or_default(),
+        checked: table.get("checked").unwrap_or_default(),
+    }
+}
+
 fn address(value: &LuaValue) -> At {
     match value {
         LuaValue::Integer(n) => At::Number(*n as u64),
@@ -474,6 +491,9 @@ fn native(lua: &Lua, process: &Shared) -> mlua::Result<Table> {
         text: text.0,
         buttons
     });
+    call!("menu", |items: Vec<Table>| Call::Menu { items: items.iter().map(menu_item).collect() });
+    call!("key_state", |key: u8| Call::KeyState { key });
+    call!("open_link", |address: Text| Call::OpenLink { address: address.0 });
     call!("close", || Call::End);
 
     let own = process.clone();
@@ -525,11 +545,22 @@ fn native(lua: &Lua, process: &Shared) -> mlua::Result<Table> {
             Ok(names::missing_member(&name.to_string_lossy()).map(|why| why.why()))
         })?,
     )?;
+    table.set("keys", lua.create_table_from(keys::all())?)?;
+    let in_window = |_: &Lua, name: mlua::LuaString| {
+        Ok(names::missing_in_main_window(&name.to_string_lossy()).map(|why| why.why()))
+    };
+    table.set("missing_in_window", lua.create_function(in_window)?)?;
     let unsupported = |_: &Lua, name: mlua::LuaString| Ok(names::is_unsupported(&name.to_string_lossy()));
     table.set("unsupported", lua.create_function(unsupported)?)?;
-    for (name, value) in
-        [("max_timers", MAX_TIMERS), ("max_keys", MAX_KEYS), ("max_print", MAX_PRINT), ("max_buttons", MAX_BUTTONS)]
-    {
+    for (name, value) in [
+        ("max_timers", MAX_TIMERS),
+        ("max_keys", MAX_KEYS),
+        ("max_print", MAX_PRINT),
+        ("max_buttons", MAX_BUTTONS),
+        ("max_items", MAX_ITEMS),
+        ("max_menu_depth", MAX_MENU_DEPTH.into()),
+        ("max_caption", MAX_CAPTION),
+    ] {
         table.set(name, value)?;
     }
     Ok(table)

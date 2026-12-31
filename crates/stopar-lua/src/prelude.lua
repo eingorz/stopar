@@ -238,7 +238,7 @@ local store = setmetatable({}, { __mode = "k" })
 
 -- What only changes the look is left out, and the output says so once. Anything else would be missed.
 local IGNORED = {}
-for key in ("color collapsed options async dontsave showashex showassigned dropdowndescriptiononly displayasdropdownlistitem"):gmatch("%S+") do
+for key in ("imageindex hint default radioitem groupindex color collapsed options async dontsave showashex showassigned dropdowndescriptiononly displayasdropdownlistitem"):gmatch("%S+") do
   IGNORED[key] = {}
 end
 
@@ -788,17 +788,7 @@ function createHotkey(f, ...)
   return hotkeys[id]
 end
 
-for i = 1, 24 do G["VK_F" .. i] = 0x6F + i end
-for i = 0, 9 do G["VK_NUMPAD" .. i], G["VK_" .. i] = 0x60 + i, 0x30 + i end
-for i = 65, 90 do G["VK_" .. char(i)] = i end
-for name, value in pairs {
-  LBUTTON = 1, RBUTTON = 2, CANCEL = 3, MBUTTON = 4, XBUTTON1 = 5, XBUTTON2 = 6, BACK = 8, TAB = 9, CLEAR = 12,
-  RETURN = 13, SHIFT = 16, CONTROL = 17, MENU = 18, PAUSE = 19, CAPITAL = 20, ESCAPE = 27, SPACE = 32, PRIOR = 33,
-  NEXT = 34, END = 35, HOME = 36, LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, SELECT = 41, PRINT = 42, EXECUTE = 43,
-  SNAPSHOT = 44, INSERT = 45, DELETE = 46, HELP = 47, LWIN = 91, RWIN = 92, APPS = 93, SLEEP = 95, MULTIPLY = 106,
-  ADD = 107, SEPARATOR = 108, SUBTRACT = 109, DECIMAL = 110, DIVIDE = 111, NUMLOCK = 144, SCROLL = 145, LSHIFT = 160,
-  RSHIFT = 161, LCONTROL = 162, RCONTROL = 163, LMENU = 164, RMENU = 165,
-} do G["VK_" .. name] = value end
+for name, value in pairs(native.keys) do G[name] = value end
 
 ----------------------------------------------------------------------------------------- messages and the rest
 
@@ -859,6 +849,197 @@ do
   end
 end
 function object_destroy(object) if object ~= nil then object.destroy() end end
+
+---------------------------------------------------------------------------------- keys held down, and web pages
+
+function isKeyPressed(key)
+  key = whole(key, "a key")
+  if key < 1 or key > 254 then fail(key .. " is not a key") end
+  return (ask("key_state", key))
+end
+
+function shellExecute(target, parameters, folder)
+  target = text(target, "the address")
+  for _, more in ipairs { parameters or "", folder or "" } do
+    if more ~= "" then fail("shellExecute: scripts cannot start programs, only ask to open a web page") end
+  end
+  ask("open_link", target)
+end
+ShellExecute = shellExecute
+
+------------------------------------------------------------------------------------------------- the script's menu
+
+local menu_root, menu_items, next_item = nil, {}, 0
+
+-- Tells Stopar about the whole menu. Items that were not added to it anywhere are only known here.
+local function show_menu(changed)
+  local top = changed
+  while store[top].parent do top = store[top].parent end
+  if top ~= menu_root then return end
+  local out = {}
+  menu_items = {}
+  local function walk(item, depth)
+    for _, child in ipairs(store[item].children) do
+      local data = store[child]
+      if data.visible then
+        if #out >= native.max_items then fail("a script can add at most " .. native.max_items .. " items to its menu") end
+        if depth > native.max_menu_depth then fail("the menu of a script is too deep") end
+        menu_items[data.id] = child
+        out[#out + 1] = {
+          id = data.id, depth = depth, caption = data.caption, keys = data.keys, enabled = data.enabled, checked = data.checked,
+        }
+        walk(child, depth + 1)
+      end
+    end
+  end
+  walk(menu_root, 0)
+  ask("menu", out)
+end
+
+-- Shortcuts as Delphi writes them: the key, and Shift, Ctrl and Alt as bits.
+local SHORT = { INS = 45, DEL = 46, ESC = 27, ENTER = 13, BKSP = 8, PGUP = 33, PGDN = 34 }
+function textToShortCut(value)
+  local bits, key = 0, 0
+  for word in text(value, "the shortcut"):upper():gmatch("[^+%s]+") do
+    if word == "CTRL" then bits = bits | 0x4000
+    elseif word == "SHIFT" then bits = bits | 0x2000
+    elseif word == "ALT" then bits = bits | 0x8000
+    else key = SHORT[word] or native.keys["VK_" .. word] or 0 end
+  end
+  return key == 0 and 0 or bits | key
+end
+
+local new_item = class("MenuItem", function(get, set, methods)
+  local function property(name, convert)
+    get[name] = function(self) return store[self][name] end
+    set[name] = function(self, value)
+      value = convert(value)
+      if store[self][name] == value then return end
+      store[self][name] = value
+      show_menu(self)
+    end
+  end
+  local function flag(value) return value and true or false end
+  property("caption", function(value)
+    value = text(value, "the caption")
+    if (utf8.len(value) or #value) > native.max_caption then
+      fail("a caption can have at most " .. native.max_caption .. " characters")
+    end
+    return value
+  end)
+  property("enabled", flag)
+  property("checked", flag)
+  property("visible", flag)
+  function get.autocheck(self) return store[self].autocheck end
+  function set.autocheck(self, value) store[self].autocheck = flag(value) end
+  function get.shortcut(self) return store[self].shortcut end
+  function set.shortcut(self, value)
+    if type(value) == "string" then value = textToShortCut(value) end
+    value = whole(value, "the shortcut")
+    local keys = {}
+    if value & 0x4000 ~= 0 then keys[#keys + 1] = 17 end
+    if value & 0x2000 ~= 0 then keys[#keys + 1] = 16 end
+    if value & 0x8000 ~= 0 then keys[#keys + 1] = 18 end
+    if value & 0xFF ~= 0 then keys[#keys + 1] = value & 0xFF else keys = {} end
+    store[self].shortcut, store[self].keys = value, keys
+    show_menu(self)
+  end
+  function get.onclick(self) return store[self].event end
+  function set.onclick(self, value) store[self].event = event(value) end
+  function get.name(self) return store[self].name or "" end
+  function set.name(self, value) store[self].name = text(value, "the name") end
+  function get.parent(self) return store[self].parent end
+  function get.count(self) return #store[self].children end
+  function get.item(self, i)
+    local child = store[self].children[whole(i, "the index") + 1]
+    if not child then fail("the menu has no item " .. i .. ", it only holds what scripts have added") end
+    return child
+  end
+  function get.items(self) return self end
+
+  local function detach(self)
+    local parent = store[self].parent
+    if not parent then return end
+    local all = store[parent].children
+    for i = #all, 1, -1 do
+      if all[i] == self then remove(all, i) end
+    end
+    store[self].parent = nil
+    show_menu(parent)
+  end
+  function methods.insert(self, index, item)
+    local data = store[item]
+    if not data or not data.children then fail("only items from createMenuItem can be in a menu") end
+    local above = self
+    while above do
+      if above == item then fail("an item cannot be inside of itself") end
+      above = store[above].parent
+    end
+    detach(item)
+    local all = store[self].children
+    insert(all, math.max(1, math.min(#all + 1, whole(index, "the index") + 1)), item)
+    data.parent = self
+    show_menu(self)
+  end
+  function methods.add(self, item) methods.insert(self, #store[self].children, item) end
+  function methods.clear(self)
+    for _, child in ipairs(store[self].children) do store[child].parent = nil end
+    store[self].children = {}
+    show_menu(self)
+  end
+  methods.destroy, methods.free = detach, detach
+  function methods.delete(self, index)
+    if index == nil then detach(self) else detach(get.item(self, index)) end
+  end
+  function methods.doclick(self)
+    local data = store[self]
+    if data.autocheck then set.checked(self, not data.checked) end
+    if data.event then data.event(self) end
+  end
+  methods.getcaption, methods.setcaption, methods.setonclick = get.caption, set.caption, set.onclick
+  methods.getcount, methods.getitem = get.count, get.item
+end)
+
+-- As in Cheat Engine, the item still has to be added somewhere.
+function createMenuItem()
+  next_item = next_item + 1
+  return new_item {
+    id = next_item, caption = "", children = {}, keys = {}, shortcut = 0, enabled = true, checked = false,
+    visible = true, autocheck = false,
+  }
+end
+menu_root = createMenuItem()
+
+-- What is left of the main window: a place for the script's own menu. Tables also hide panels of Cheat Engine, which
+-- are not here, and change its title; that is left out, once with a note.
+do
+  local said = {}
+  local why = native.missing_in_window("")
+  local function strict(name, get, set)
+    return setmetatable({}, {
+      __index = function(_, key)
+        local f = get[lower(tostring(key))]
+        if not f then fail(name .. "." .. tostring(key) .. ": " .. why) end
+        return f()
+      end,
+      __newindex = function(_, key)
+        local what = name .. "." .. tostring(key)
+        if not set[lower(tostring(key))] then fail(what .. ": " .. why) end
+        if not said[what] then print(what .. " is left out, a script does not change the window of Stopar") end
+        said[what] = true
+      end,
+      __metatable = false, __name = name,
+    })
+  end
+  local menu = strict("getMainForm().Menu", { items = function() return menu_root end }, {})
+  local get = { menu = function() return menu end, caption = function() return "Stopar" end }
+  for _, name in ipairs { "Panel4", "Panel5", "Splitter1" } do
+    local panel = strict("getMainForm()." .. name, { visible = function() return true end }, { visible = true })
+    get[lower(name)] = function() return panel end
+  end
+  MainForm = strict("getMainForm()", get, { caption = true })
+  function getMainForm() return MainForm end
+end
 
 ---------------------------------------------------------------------------------------------------- older names
 
@@ -945,6 +1126,11 @@ function host.hotkey(id)
   if now - data.last < data.delay then return end
   data.last = now
   if data.event then data.event(hotkey) end
+end
+
+function host.menu(id)
+  local item = menu_items[id]
+  if item and store[item].enabled then item.doClick() end
 end
 
 function host.opened(name, pid)

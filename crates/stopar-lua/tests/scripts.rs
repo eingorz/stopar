@@ -97,6 +97,7 @@ impl Host {
             Call::Assemble { .. } => Reply::Number(5),
             Call::Scan { .. } => Reply::Numbers(vec![0x401000, 0x402000]),
             Call::Message { .. } => Reply::Number(0),
+            Call::KeyState { key } => Reply::Bool(*key == 112),
             Call::Games => Reply::Programs(vec![(77, "game.exe".into())]),
             Call::SetSpeed { .. } => return Err(Failure::new("the user has not allowed that")),
             Call::EntryById { id } => Reply::Number(*id as u64),
@@ -246,7 +247,9 @@ fn objects_lists_and_older_names() {
 fn what_is_missing_says_so() {
     let mut host = Host::start();
     for (text, expected) in [
-        ("\n\ncreateMenuItem(nil)", "Table script, line 3: createMenuItem: Stopar has no menus from Lua"),
+        ("\n\ngetApplication()", {
+            "Table script, line 3: getApplication: a script cannot change the window of Stopar, only add items to its own menu"
+        }),
         (
             "local f = createForm() f.show()",
             "Table script, line 1: createForm: Stopar does not show windows from Lua yet",
@@ -254,12 +257,11 @@ fn what_is_missing_says_so() {
         ("UDF1.show()", "Table script, line 1: UDF1: Stopar does not show windows from Lua yet"),
         ("form_show(UDF1)", "Table script, line 1: form_show: Stopar does not show windows from Lua yet"),
         ("mono_findClass('a', 'b')", "Table script, line 1: mono_findClass: Stopar has no Mono functions"),
-        (
-            "shellExecute('x')",
-            "Table script, line 1: shellExecute: scripts have no access to the system and the network",
-        ),
+        ("runCommand('x')", "Table script, line 1: runCommand: scripts have no access to the system and the network"),
         ("io.open('/etc/passwd')", "Table script, line 1: io: scripts have no access to files"),
-        ("getMainForm().Caption = 'x'", "Table script, line 1: getMainForm: Stopar has no menus from Lua"),
+        ("getMainForm().close()", {
+            "Table script, line 1: getMainForm().close: a script cannot change the window of Stopar, only add items to its own menu"
+        }),
         ("getAddressList().getMemoryRecordByID(1).OnGetDisplayValue = print", {
             "Table script, line 1: MemoryRecord.OnGetDisplayValue: Stopar does not support it"
         }),
@@ -357,6 +359,76 @@ fn hotkeys_and_entries_call_back() {
     assert_eq!(host.run_within(None, toggle(true, false)), Ok(Value::Bool(true)));
     assert_eq!(host.run_within(None, toggle(false, true)), Ok(Value::Bool(true)));
     assert_eq!(host.printed, ["9\ttrue\tfalse", "9\tfalse\ttrue"]);
+}
+
+fn a_menu_of_the_script() {
+    let mut host = Host::start();
+    // As tables write it, down to the panels of Cheat Engine that they hide.
+    host.run(
+        "local parent = getMainForm().Menu.Items\n\
+         item = createMenuItem(parent) parent.add(item) item.Caption = 'Compact'\n\
+         sub = createMenuItem(item) sub.Caption = '&Sub' sub.ShortCut = textToShortCut('Ctrl+Shift+F1') item.add(sub)\n\
+         item.OnClick = function(sender) print('chosen', sender == item, item.Caption)\n\
+           getMainForm().Panel4.Visible = false getMainForm().Panel4.Visible = true item.Checked = not item.Checked end\n\
+         sub.OnClick = function() print('sub') end alone = createMenuItem(parent) alone.Caption = 'Nowhere'",
+    )
+    .unwrap();
+    let last = |host: &Host| match host.calls.iter().rev().find(|c| matches!(c, Call::Menu { .. })) {
+        Some(Call::Menu { items }) => items.clone(),
+        _ => panic!("no menu"),
+    };
+    let items = last(&host);
+    let short: Vec<_> = items.iter().map(|i| (i.depth, i.caption.as_str(), i.keys.clone(), i.checked)).collect();
+    assert_eq!(short, [(0, "Compact", vec![], false), (1, "&Sub", vec![17, 16, 112], false)]);
+    host.printed.clear();
+    host.lua.send(&ToLua::MenuItem { id: items[0].id }).unwrap();
+    host.lua.send(&ToLua::MenuItem { id: items[1].id }).unwrap();
+    // One that was never shown does nothing.
+    host.lua.send(&ToLua::MenuItem { id: 999 }).unwrap();
+    while !host.printed.iter().any(|l| l == "sub") {
+        host.step(0).unwrap();
+    }
+    let note = "getMainForm().Panel4.Visible is left out, a script does not change the window of Stopar";
+    assert_eq!(host.printed, ["chosen\ttrue\tCompact", note, "sub"]);
+    assert!(last(&host)[0].checked && host.problems.is_empty(), "{:?}", host.problems);
+    host.run("item.Enabled = false item.destroy()").unwrap();
+    assert!(last(&host).is_empty());
+
+    assert_eq!(host.prints("print(getMainForm().Caption, MainForm.Panel5.Visible, parent)"), "Stopar\ttrue\tnil");
+    for (text, expected) in [
+        ("item.Caption = string.rep('x', 101)", "at most 100 characters"),
+        ("item.add(item)", "only items from createMenuItem"),
+        ("sub.add(item)", "inside of itself"),
+        ("local m = getMainForm().Menu.Items for i = 1, 200 do m.add(createMenuItem(m)) end", "at most 100 items"),
+        (
+            "local m = getMainForm().Menu.Items m.clear() for i = 1, 9 do local n = createMenuItem(m) m.add(n) m = n end",
+            { "too deep" },
+        ),
+        ("return getMainForm().Menu.Items[7]", "only holds what scripts have added"),
+        ("getMainForm().Visible = false", "cannot change the window of Stopar"),
+        ("getMainForm().Menu.Items = nil", "cannot change the window of Stopar"),
+        ("getMainForm().OnClose = print", "cannot change the window of Stopar"),
+        ("getMainForm().btnMemoryView.doClick()", "cannot change the window of Stopar"),
+    ] {
+        let why = host.error(text);
+        assert!(why.contains(expected), "{text}: {why}");
+    }
+}
+
+fn keys_and_pages_are_only_asked_for() {
+    let mut host = Host::start();
+    assert_eq!(host.prints("print(isKeyPressed(VK_F1), isKeyPressed(0x57))"), "true\tfalse");
+    for text in ["isKeyPressed(0)", "isKeyPressed(255)", "isKeyPressed('x')", "isKeyPressed()"] {
+        assert!(host.error(text).contains("key"), "{text}");
+    }
+    host.run("shellExecute('https://example.org/') ShellExecute('https://example.org/', '', nil)").unwrap();
+    let link = Call::OpenLink { address: "https://example.org/".into() };
+    assert_eq!(host.calls.iter().filter(|c| **c == link).count(), 2);
+    let before = host.calls.len();
+    for text in ["shellExecute('https://example.org/', '--new')", "shellExecute('cmd', '/c dir', 'C:')"] {
+        assert!(host.error(text).contains("cannot start programs"), "{text}");
+    }
+    assert_eq!(host.calls.len(), before, "Stopar was asked");
 }
 
 /// Memory of the process, in bytes.
@@ -540,6 +612,8 @@ fn main() {
         ("events_of_timers", events_of_timers),
         ("hotkeys_and_entries_call_back", hotkeys_and_entries_call_back),
         ("memory_has_a_limit", memory_has_a_limit),
+        ("a_menu_of_the_script", a_menu_of_the_script),
+        ("keys_and_pages_are_only_asked_for", keys_and_pages_are_only_asked_for),
         ("deep_recursion_is_an_error", deep_recursion_is_an_error),
         ("endless_loops_end", endless_loops_end),
         ("one_call_of_c_code_can_be_ended_from_outside", one_call_of_c_code_can_be_ended_from_outside),

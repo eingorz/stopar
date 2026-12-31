@@ -74,6 +74,7 @@ pub enum MenuOf {
     PathModules,
     HexColumns,
     Watches,
+    LuaItems,
 }
 
 /// What fills the window.
@@ -261,7 +262,10 @@ impl Main {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut lua = LuaPane::default();
+        let wayland = cx.compositor_name().eq_ignore_ascii_case("wayland");
         let config = Config {
+            keyboard: lua.keyboard(wayland),
             helper: beside("stopar-helper", Config::default().helper),
             lua: beside("stopar-lua", Config::default().lua),
             disk_limit: settings.disk_limit_gb << 30,
@@ -272,6 +276,7 @@ impl Main {
         let (value, upto) = (input("Value to find"), input("and"));
         let filter = input("Filter by address, value or module");
         let subscriptions = vec![
+            cx.observe_window_activation(window, |this, window, _| this.tell_if_free(window)),
             cx.subscribe_in(&filter, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.apply_filter(cx);
@@ -306,7 +311,7 @@ impl Main {
             job: JobState::Idle,
             table: None,
             speed: SpeedInfo::off(),
-            lua: LuaPane::default(),
+            lua,
             rows: (0, Vec::new()),
             values: HashMap::new(),
             detail: None,
@@ -1077,6 +1082,7 @@ pub fn sentence(text: &str) -> String {
 
 impl Render for Main {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.tell_if_free(window);
         let title = self.title_bar(window, cx);
         let body = self.body(window, cx);
         let status = self.status_bar(window, cx);
@@ -1094,7 +1100,7 @@ impl Render for Main {
             .line_height(px(18.))
             // Not a shortcut, because it would take Enter from focused buttons.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                this.lua_key(&event.keystroke);
+                this.lua_key(&event.keystroke, window);
                 if event.keystroke.key == "enter" && this.focus.is_focused(window) {
                     this.confirm(&Confirm, window, cx);
                 }

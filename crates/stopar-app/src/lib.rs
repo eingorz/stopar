@@ -20,7 +20,10 @@ mod template;
 mod watch;
 mod worker;
 
-pub use lua::{LineKind, LuaInfo, LuaKeys, LuaLine, LuaMessage, LuaQuestion, LuaState, LuaText};
+pub use lua::{
+    Keyboard, LineKind, LuaInfo, LuaKeys, LuaLine, LuaLink, LuaMenuItem, LuaMessage, LuaQuestion, LuaState, LuaText,
+    SharedKeyboard,
+};
 pub use memory::{BytesView, CodeLine, CodeView, Operand};
 pub use places::Place;
 pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, PathsInfo, Suggestion};
@@ -31,6 +34,7 @@ pub use speed::{Heard, SPEEDS, SpeedInfo, SpeedState};
 pub use stopar_asm::{Bits as CodeBits, Flow, Paint, Problem as ScriptProblem, Uses as ScriptUses, paint};
 pub use stopar_core as core;
 pub use stopar_lua::{
+    keys as lua_keys,
     names::{Ability, Missing},
     source::{Token as LuaToken, Uses as LuaUses, is_known as is_lua_function, tokens as lua_tokens},
 };
@@ -459,6 +463,15 @@ pub enum Command {
     PressHotkey {
         id: u32,
     },
+    /// The user has chosen an item of the script's menu.
+    ChooseLuaItem {
+        id: u32,
+    },
+    /// Whether the page from [`LuaLink`] is to be opened. After a refusal, scripts do not ask again in this run.
+    AnswerLuaLink {
+        id: u32,
+        open: bool,
+    },
     JobStatus,
     /// Waits for the running job, at most for `time`.
     WaitJob {
@@ -492,7 +505,9 @@ impl Command {
             | Command::RunLua { .. }
             | Command::StopLua
             | Command::AnswerLua { .. }
-            | Command::PressHotkey { .. } => Effect::Inject,
+            | Command::PressHotkey { .. }
+            | Command::ChooseLuaItem { .. }
+            | Command::AnswerLuaLink { .. } => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
             _ => Effect::Read,
@@ -961,7 +976,7 @@ impl Session {
             scripts: Scripts::default(),
             allowed: Allowed::load(config.allowed_scripts.clone()),
             threads: config.threads,
-            lua: Lua::new(config.lua.clone()),
+            lua: Lua::new(&config),
             pointers: Pointers::new(config.paths.clone(), config.max_paths, config.path_memory),
             scan: Scan::new(config),
             speed: None,
@@ -1473,6 +1488,11 @@ impl Session {
                 self.lua.push(Request::Answered { id, button });
                 Ok(Reply::Done)
             }
+            Command::ChooseLuaItem { id } => {
+                self.lua.push(Request::MenuItem { id });
+                Ok(Reply::Done)
+            }
+            Command::AnswerLuaLink { id, open } => done(self.lua.answer_link(id, open)),
             Command::PressHotkey { id } => {
                 self.lua.push(Request::Hotkey { id });
                 Ok(Reply::Done)
@@ -1963,12 +1983,12 @@ impl Session {
     fn lua_question(&self) -> LuaQuestion {
         let scripts = lua::scripts(&self.table.table);
         let mark = allowed::mark_of_table(self.table.table.source());
-        LuaQuestion {
-            uses: lua::uses(&scripts, self.table_scripts()),
-            remembered: self.allowed.has_mark(&mark),
-            scripts,
-            mark,
-        }
+        let mut uses = lua::uses(&scripts, self.table_scripts());
+        // Keys that only a running script has named. A permission from before does not cover them.
+        let more = self.lua.board().other_keys.clone();
+        let is_new = !more.is_subset(&uses.keys) && !more.is_subset(&self.lua.shown_keys);
+        uses.keys.extend(more);
+        LuaQuestion { remembered: self.allowed.has_mark(&mark) && !is_new, uses, scripts, mark }
     }
 
     fn lua_opened(&self) -> Option<stopar_lua::protocol::Opened> {
@@ -1997,6 +2017,7 @@ impl Session {
         self.stop_lua();
         self.allowed.add_mark(question.mark, remember);
         self.lua.consented = true;
+        self.lua.shown_keys = question.uses.keys.clone();
         self.lua.covered = question.scripts.iter().map(|s| s.text.clone()).collect();
         self.start_lua(question.uses, answer);
     }

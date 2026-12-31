@@ -3,19 +3,26 @@
 
 use crate::{
     dialogs::Modal,
-    keys::{Combination, Grabber, Reach},
+    keys::{Combination, Grabber, Held, Reach},
     picker::dialog_foot,
     script::{MAX_COLORED, color, numbered},
     table::file_name,
     theme::*,
     widgets::*,
-    window::{Main, View, sentence},
+    window::{Main, MenuOf, View, sentence},
 };
 use gpui_kit::{prelude::*, *};
-use std::ops::Range;
+use std::{
+    ops::Range,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use stopar_app::{
-    Ability, Command, Key, LineKind, LuaInfo, LuaKeys, LuaMessage, LuaQuestion, LuaState, LuaToken, LuaUses, Origin,
-    Reply, is_lua_function, lua_tokens, paint,
+    Ability, Command, Key, LineKind, LuaInfo, LuaKeys, LuaLink, LuaMenuItem, LuaMessage, LuaQuestion, LuaState,
+    LuaToken, LuaUses, Origin, Reply, SharedKeyboard, is_lua_function, lua_keys, lua_tokens, paint,
 };
 
 /// Most lines of the output that are in sight below the address table.
@@ -29,9 +36,15 @@ pub struct LuaPane {
     hidden: bool,
     scroll: UniformListScrollHandle,
     grabber: Option<Grabber>,
+    /// Whether a key pressed now is meant for a script and not for a text field, see [`Main::is_free`].
+    free: Arc<AtomicBool>,
+    /// When the message or the link that is on the screen has appeared.
+    shown: Option<(u32, Instant)>,
     /// Keys that another program has taken, or that this keyboard does not have.
     taken: Vec<u32>,
     reach: Option<Reach>,
+    /// Where it can be seen whether a key is held down.
+    held: Option<Reach>,
 }
 
 /// The question before Lua of a table runs.
@@ -61,12 +74,22 @@ fn title(ability: Ability) -> &'static str {
         Ability::Repeat => "Runs repeatedly",
         Ability::Keys => "Reacts to keys",
         Ability::Messages => "Shows messages",
+        Ability::KeyState => "Checks whether keys are held down",
+        Ability::Menu => "Adds items to a menu of its own",
+        Ability::Links => "Asks to open web pages",
     }
 }
 
 /// The list on the left of the question: what scripts do, with the names that say so.
 fn uses_shown(uses: &LuaUses) -> Vec<(&'static str, Vec<String>)> {
-    let names = |a| uses.abilities.get(&a).cloned();
+    let names = |a| match a {
+        // The keys say more than the name of the function.
+        Ability::KeyState => uses.abilities.get(&a).map(|_| {
+            let other = uses.other_keys.then(|| "keys the text does not name, asked about later".to_owned());
+            uses.keys.iter().map(|key| lua_keys::text(*key)).chain(other).collect()
+        }),
+        a => uses.abilities.get(&a).cloned(),
+    };
     let mut out = Vec::new();
     // Code comes first, because nothing limits it.
     out.extend(names(Ability::Code).map(|n| (title(Ability::Code), n)));
@@ -122,7 +145,91 @@ fn button_name(button: u8) -> &'static str {
     NAMES.get(usize::from(button)).copied().unwrap_or("OK")
 }
 
+/// A question of Stopar about something a script wants cannot be agreed to sooner than this. Otherwise it could appear
+/// under a click that was meant for something else.
+const READ_FIRST: Duration = Duration::from_millis(1000);
+
+impl LuaPane {
+    pub fn keyboard(&mut self, wayland: bool) -> SharedKeyboard {
+        let held = Held::new(self.free.clone());
+        self.held = Some(match held.has_server() {
+            false => Reach::OnlyHere,
+            true if wayland => Reach::XWindows,
+            true => Reach::Everywhere,
+        });
+        SharedKeyboard(Some(Arc::new(held)))
+    }
+}
+
+/// An item of the script's menu as one line, with the items it lies in.
+fn item_path(menu: &[LuaMenuItem], at: usize) -> String {
+    let mut path = vec![menu[at].caption.as_str()];
+    let mut depth = menu[at].depth;
+    for item in menu[..at].iter().rev() {
+        if item.depth < depth {
+            path.push(&item.caption);
+            depth = item.depth;
+        }
+    }
+    path.reverse();
+    path.join(" / ")
+}
+
 impl Main {
+    /// Keys go to no text field and no dialog, so a script may see those it asked for.
+    pub fn is_free(&self, window: &Window) -> bool {
+        let lists = [
+            &self.results.focus,
+            &self.entries.focus,
+            &self.recent.focus,
+            &self.games.focus,
+            &self.paths.list.focus,
+            &self.memory.hits.list.focus,
+        ];
+        let nothing_else = self.modal.is_none() && self.menu.is_none() && self.editing.is_none();
+        window.is_window_active()
+            && nothing_else
+            && (self.focus.is_focused(window) || lists.iter().any(|f| f.is_focused(window)))
+    }
+
+    /// Called whenever the window is drawn or becomes active, which is whenever the focus changes.
+    pub fn tell_if_free(&self, window: &Window) {
+        self.lua.free.store(self.is_free(window), Ordering::Relaxed);
+    }
+
+    /// Items that can be chosen, for the menu and for the list of all commands.
+    pub fn lua_items(&self) -> Vec<(u32, String, Option<String>)> {
+        let menu = &self.lua.info.menu;
+        let is_parent = |i: usize| menu.get(i + 1).is_some_and(|next| next.depth > menu[i].depth);
+        let usable = |i: &usize| menu[*i].enabled && !menu[*i].caption.is_empty() && !is_parent(*i);
+        let one = |i: usize| (menu[i].id, item_path(menu, i), self.item_keys(&menu[i]).map(Combination::text));
+        (0..menu.len()).filter(usable).map(one).collect()
+    }
+
+    /// Keys of an item. Without Ctrl or Alt, letters stay letters.
+    fn item_keys(&self, item: &LuaMenuItem) -> Option<Combination> {
+        Combination::of(&item.keys).filter(|c| !c.is_writing())
+    }
+
+    pub fn choose_lua_item(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.run(Command::ChooseLuaItem { id }, window, cx, |_, _, _, _| {});
+    }
+
+    /// Rows of the menu: text, whether it is checked, and the item to choose.
+    pub fn lua_menu_rows(&self) -> Vec<(SharedString, bool, Option<u32>)> {
+        let menu = &self.lua.info.menu;
+        let row = |i: usize| {
+            let item = &menu[i];
+            let is_parent = menu.get(i + 1).is_some_and(|next| next.depth > item.depth);
+            let keys = self.item_keys(item).map(|c| format!("  ({})", c.text())).unwrap_or_default();
+            let caption = if item.caption.is_empty() { "–" } else { &item.caption };
+            let text = format!("{}{caption}{keys}", "    ".repeat(item.depth.into()));
+            let id = (item.enabled && !item.caption.is_empty() && !is_parent).then_some(item.id);
+            (text.into(), item.checked, id)
+        };
+        (0..menu.len()).map(row).collect()
+    }
+
     pub fn lua_runs(&self) -> bool {
         self.lua.info.state != LuaState::Off
     }
@@ -234,11 +341,20 @@ impl Main {
     }
 
     /// A key pressed in the window of Stopar.
-    pub fn lua_key(&mut self, pressed: &Keystroke) {
+    pub fn lua_key(&mut self, pressed: &Keystroke, window: &Window) {
+        let free = self.is_free(window);
+        let chosen = self.lua.info.menu.iter().find(|i| i.enabled && self.item_keys(i).is_some_and(|c| c.is(pressed)));
+        if let Some(item) = chosen {
+            self.worker.send(Origin::User, Command::ChooseLuaItem { id: item.id }, |_| {});
+        }
         for wanted in &self.lua.info.keys {
             // The X server has told about it already.
             let told = self.lua.reach == Some(Reach::Everywhere) && !self.lua.taken.contains(&wanted.id);
             let Some(combination) = Combination::of(&wanted.keys) else { continue };
+            // What is typed into a text field or a dialog is not for the script.
+            if combination.is_writing() && !free {
+                continue;
+            }
             if (!told || combination.is_writing()) && combination.is(pressed) {
                 self.worker.send(Origin::User, Command::PressHotkey { id: wanted.id }, |_| {});
             }
@@ -248,7 +364,8 @@ impl Main {
     /// The keys scripts wait for, and where they work.
     fn keys_text(&self) -> Option<String> {
         let keys = &self.lua.info.keys;
-        if keys.is_empty() {
+        let (seen, other) = (&self.lua.info.seen_keys, &self.lua.info.other_keys);
+        if !self.lua_runs() || keys.is_empty() && seen.is_empty() && other.is_empty() {
             return None;
         }
         let of = |k: &LuaKeys| Combination::of(&k.keys);
@@ -276,6 +393,22 @@ impl Main {
         }
         if !written.is_empty() {
             out.push(format!("{written} only in Stopar, because it would read what you write elsewhere"));
+        }
+        let names = |all: Vec<u8>| all.into_iter().map(lua_keys::text).collect::<Vec<_>>().join(", ");
+        let (written, held): (Vec<u8>, Vec<u8>) = seen.iter().partition(|k| lua_keys::is_writing(**k));
+        if !held.is_empty() {
+            let place = match self.lua.held {
+                Some(Reach::Everywhere) => "everywhere",
+                Some(Reach::XWindows) => "in games that run through X, not in Wayland windows",
+                _ => "nowhere, that needs X11 or XWayland",
+            };
+            out.push(format!("the script sees {} held down {place}", names(held)));
+        }
+        if !written.is_empty() {
+            out.push(format!("{} only with Ctrl or Alt, or in Stopar", names(written)));
+        }
+        if !other.is_empty() {
+            out.push(format!("it also asked about {}, run it again to allow that", names(other.clone())));
         }
         if keys.iter().any(|k| of(k).is_none()) {
             out.push("some keys of the script cannot be used here".into());
@@ -343,10 +476,13 @@ impl Main {
                 .build(cx.listener(|this, _, window, cx| this.ask_lua(None, window, cx)))
         };
         let mut out = Vec::new();
+        let menu = (!self.lua.info.menu.is_empty())
+            .then(|| self.menu_button("lua-menu", "Script menu", MenuOf::LuaItems, cx).into_any_element());
         if runs || !narrow {
             out.push(state.into_any_element());
         }
         out.push(button.into_any_element());
+        out.extend(menu);
         out
     }
 
@@ -442,8 +578,12 @@ impl Main {
 
     /// A message of a script. It lies in the corner, never takes the focus, and stays below all dialogs.
     pub fn lua_message(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if let Some(link) = self.lua.info.link.clone() {
+            return Some(self.link_view(link, cx));
+        }
         let message = self.lua.info.messages.last()?.clone();
         let more = self.lua.info.messages.len() - 1;
+        let can_agree = message.open.is_none() || self.was_read(message.id, cx);
         let table = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name).unwrap_or_default();
         let tab = self.tab();
         let buttons: Vec<(u8, &str)> = match message.open {
@@ -489,23 +629,24 @@ impl Main {
             .gap(px(6.))
             .children(message.title.clone().map(|title| div().font_weight(FontWeight::SEMIBOLD).child(title)))
             .children(message.text.split('\n').take(200).map(|text| div().min_h(px(18.)).child(text.to_owned())));
-        let foot = row()
-            .flex_wrap()
-            .justify_end()
-            .gap(px(8.))
-            .px(px(12.))
-            .pb(px(12.))
-            .when(more > 0, |this| {
-                let text = format!("{more} more");
-                this.child(div().text_color(rgb(TEXT_3)).child(text)).child(space())
-            })
-            .children(buttons.into_iter().map(|(button, name)| {
-                let message = message.clone();
-                Button::new(name_id(button), name)
-                    .small()
-                    .tab(tab)
-                    .build(cx.listener(move |this, _, window, cx| this.answer_lua(&message, Some(button), window, cx)))
-            }));
+        let foot =
+            row()
+                .flex_wrap()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(12.))
+                .pb(px(12.))
+                .when(more > 0, |this| {
+                    let text = format!("{more} more");
+                    this.child(div().text_color(rgb(TEXT_3)).child(text)).child(space())
+                })
+                .children(buttons.into_iter().map(|(button, name)| {
+                    let message = message.clone();
+                    let wait = message.open.is_some() && button == 0 && !can_agree;
+                    Button::new(name_id(button), name).small().tab(tab).enabled(!wait).build(
+                        cx.listener(move |this, _, window, cx| this.answer_lua(&message, Some(button), window, cx)),
+                    )
+                }));
         let card = column()
             .id("script-window")
             .role(Role::Group)
@@ -524,16 +665,98 @@ impl Main {
         Some(deferred(place).with_priority(5).into_any_element())
     }
 
+    /// Whether the question has been in sight long enough. If not, the window is drawn again once it has.
+    fn was_read(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
+        match self.lua.shown {
+            Some((shown, since)) if shown == id => since.elapsed() >= READ_FIRST,
+            _ => {
+                self.lua.shown = Some((id, Instant::now()));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(READ_FIRST + Duration::from_millis(20)).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+                false
+            }
+        }
+    }
+
+    fn answer_link(&mut self, id: u32, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.lua.info.link = None;
+        self.run(Command::AnswerLuaLink { id, open }, window, cx, |_, _, _, _| {});
+        cx.notify();
+    }
+
+    /// The question about a web page. It is one of Stopar, so it does not look like a window of a script.
+    fn link_view(&mut self, link: LuaLink, cx: &mut Context<Self>) -> AnyElement {
+        let can_agree = self.was_read(link.id, cx);
+        let (tab, id) = (self.tab(), link.id);
+        // The server is what matters, so it stands out in the whole address.
+        let start = link.address.find("://").map_or(0, |at| at + 3);
+        let end = link.address[start..].find(['/', '?', '#']).map_or(link.address.len(), |at| start + at);
+        let part = |text: &str, color: u32| div().text_color(rgb(color)).child(text.to_owned());
+        let host = part(&link.address[start..end], TEXT).font_weight(FontWeight::SEMIBOLD);
+        // Text without spaces does not wrap on its own.
+        let rest: Vec<char> = link.address[end..].chars().collect();
+        let rest = rest.chunks(46).map(|line| part(&line.iter().collect::<String>(), TEXT_2));
+        let address = column()
+            .id("link-address")
+            .max_h(px(220.))
+            .overflow_y_scroll()
+            .font_family(MONO)
+            .text_size(px(12.))
+            .child(div().flex().flex_wrap().child(part(&link.address[..start], TEXT_2)).child(host))
+            .children(rest);
+        let card =
+            column()
+                .id("link-question")
+                .role(Role::Group)
+                .aria_label("A script wants to open a web page")
+                .occlude()
+                .w(px(400.))
+                .p(px(12.))
+                .gap(px(10.))
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(LINE_STRONG))
+                .rounded(px(6.))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("A script of the table wants to open a web page"))
+                .child(address)
+                .child(div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(
+                    "It opens in your browser, outside of Stopar. If you refuse, this script will not ask again.",
+                ))
+                .child(
+                    row()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("open-link", "Open in the browser")
+                                .tab(tab)
+                                .enabled(can_agree)
+                                .build(cx.listener(move |this, _, window, cx| this.answer_link(id, true, window, cx))),
+                        )
+                        .child(
+                            Button::new("refuse-link", "Do not open")
+                                .primary()
+                                .tab(tab)
+                                .build(cx.listener(move |this, _, window, cx| this.answer_link(id, false, window, cx))),
+                        ),
+                );
+        let place = div().absolute().right(px(16.)).bottom(px(40.)).child(card);
+        deferred(place).with_priority(5).into_any_element()
+    }
+
     pub fn lua_consent_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(Modal::Lua(consent)) = &self.modal else { return div() };
         let (question, uses) = (&consent.question, &consent.question.uses);
         let file = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name);
         let small = |text: &'static str| div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text);
-        let names = |names: &[String]| {
+        let names = |names: &[String], all: bool| {
             const SHOWN: usize = 6;
-            let mut text = names.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(", ");
-            if names.len() > SHOWN {
-                text.push_str(&format!(" and {} more", names.len() - SHOWN));
+            let shown = if all { names.len() } else { SHOWN };
+            let mut text = names.iter().take(shown).cloned().collect::<Vec<_>>().join(", ");
+            if names.len() > shown {
+                text.push_str(&format!(" and {} more", names.len() - shown));
             }
             div().font_family(MONO).text_size(px(12.)).text_color(rgb(TEXT_3)).child(text)
         };
@@ -544,8 +767,10 @@ impl Main {
         let (blocked, unsupported) = (missing(true), missing(false));
         let possible = possible(uses);
         let shown_uses = uses_shown(uses);
+        // Each of them has to be in sight, because a script gets only those.
+        let title_of_keys = title(Ability::KeyState);
         // Long lists of names take two lines.
-        let of_use = |(_, names): &(_, Vec<String>)| if names.join(", ").len() > 36 { 65. } else { 47. };
+        let of_use = |(_, names): &(_, Vec<String>)| 29. + 18. * (names.join(", ").len() as f32 / 34.).ceil();
         let list_height = 50.
             + shown_uses.iter().map(of_use).sum::<f32>()
             + if possible.is_empty() { 0. } else { 55. + 22. * possible.len() as f32 }
@@ -574,7 +799,11 @@ impl Main {
                         this.child(div().text_size(px(12.)).text_color(rgb(CHANGED)).child(text))
                     }),
             )
-            .children(uses_shown(uses).iter().map(|(title, all)| column().gap(px(1.)).child(*title).child(names(all))))
+            .children(
+                uses_shown(uses)
+                    .iter()
+                    .map(|(title, all)| column().gap(px(1.)).child(*title).child(names(all, *title == title_of_keys))),
+            )
             .when(uses_shown(uses).is_empty() && possible.is_empty(), |this| {
                 this.child(div().text_color(rgb(TEXT_2)).child("Nothing in the game"))
             })
@@ -594,7 +823,10 @@ impl Main {
             })
             .when(!unsupported.is_empty(), |this| {
                 this.child(
-                    column().gap(px(4.)).child(small("Not supported, a script stops there")).child(names(&unsupported)),
+                    column()
+                        .gap(px(4.))
+                        .child(small("Not supported, a script stops there"))
+                        .child(names(&unsupported, false)),
                 )
             });
         // Always in sight, however long the list above is.
@@ -607,7 +839,7 @@ impl Main {
             .border_color(rgb(LINE))
             .child(small("Blocked"))
             .child(div().text_color(rgb(TEXT_2)).child("Files, network and system commands"))
-            .when(!blocked.is_empty(), |this| this.child(names(&blocked)));
+            .when(!blocked.is_empty(), |this| this.child(names(&blocked, false)));
         let left = column()
             .w(px(300.))
             .flex_shrink_0()

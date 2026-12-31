@@ -1,7 +1,9 @@
 //! The thread that talks to the process with Lua. It checks each call against what the user was told, turns it into
 //! commands of the session, and puts scripts of Auto Assembler together with what their Lua returns.
 
-use super::{Board, Inbox, LineKind, LuaKeys, LuaMessage, Pace, Switch, one_line};
+use super::{
+    Board, Inbox, LineKind, LuaKeys, LuaLink, LuaMenuItem, LuaMessage, Pace, SharedKeyboard, Switch, link, one_line,
+};
 use crate::{Answer, Command, Error, Live, Origin, Reply, Session, worker::Message};
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,6 +20,7 @@ use stopar_asm::{Expanded, Piece, Problem};
 use stopar_core::Kind;
 use stopar_lua::{
     client::Process,
+    keys,
     names::Ability,
     protocol::{
         self as lua, Activation, At, Call, Change, EntryInfo, Extent, Failure, FromLua, Opened, Program, ToLua,
@@ -52,6 +55,10 @@ pub(crate) enum Request {
     Hotkey {
         id: u32,
     },
+    /// The user has chosen an item of the script's menu.
+    MenuItem {
+        id: u32,
+    },
     Opened(Option<Opened>),
 }
 
@@ -73,6 +80,7 @@ pub(crate) struct Setup {
     pub switch: Switch,
     pub board: Arc<Mutex<Board>>,
     pub queue: Sender<Message>,
+    pub keyboard: SharedKeyboard,
 }
 
 pub(crate) fn spawn(setup: Setup, answer: Answer) {
@@ -116,6 +124,7 @@ struct Host {
     /// A script wants a game: the call that waits, the process, and since when.
     opening: Option<(u32, i32, Instant)>,
     pace: Pace,
+    keyboard: SharedKeyboard,
 }
 
 /// For scripts, a failure is a text.
@@ -157,6 +166,7 @@ impl Host {
             texts: 0,
             opening: None,
             pace: Pace::default(),
+            keyboard: setup.keyboard,
         };
         let started = host.lua.send(&ToLua::Start { forms: setup.forms, opened: setup.opened });
         let pid = host.lua.killer().pid();
@@ -280,6 +290,11 @@ impl Host {
             Request::Hotkey { id } => {
                 if self.board().keys.iter().any(|k| k.id == id) {
                     self.send(&ToLua::Hotkey { id })?;
+                }
+            }
+            Request::MenuItem { id } => {
+                if self.board().menu.iter().any(|i| i.id == id && i.enabled && !i.caption.is_empty()) {
+                    self.send(&ToLua::MenuItem { id })?;
                 }
             }
             Request::Opened(opened) => {
@@ -499,9 +514,59 @@ impl Host {
                 }
                 Err(Failure::new("too many messages wait for an answer"))
             }
+            Call::Menu { items } => {
+                self.board().menu = items.into_iter().map(shown_item).collect();
+                Ok(R::Nothing)
+            }
+            Call::KeyState { key } => self.key_state(key),
+            Call::OpenLink { address } => self.ask_link(seq, address),
             Call::End => return Err(Some("The script has ended itself.".into())),
         };
         Ok(Some(reply))
+    }
+
+    /// Whether one key is held down. Only keys the user was told about, and those of writing only where that tells
+    /// nothing about what is written.
+    fn key_state(&mut self, key: u8) -> Result<lua::Reply, Failure> {
+        let name = keys::text(key);
+        {
+            let mut board = self.board();
+            if !board.uses.keys.contains(&key) {
+                board.other_keys.insert(key);
+                return Err(Failure::new(format!(
+                    "isKeyPressed: the question before the scripts did not show the key {name}. Run them again to see it"
+                )));
+            }
+        }
+        let unknown =
+            || Failure::new(format!("isKeyPressed: the key {name} cannot be seen here, that needs X11 or XWayland"));
+        let Some(keyboard) = &self.keyboard.0 else { return Err(unknown()) };
+        if keys::is_writing(key) && !keyboard.is_free_in_stopar() {
+            // Ctrl, the left Alt and Super make a shortcut of it. The right Alt writes letters on many keyboards.
+            let shortcut = [0x11, 0xa4, 0x5b].into_iter().any(|m| keyboard.is_down(m) == Some(true));
+            if !shortcut {
+                return Ok(lua::Reply::Bool(false));
+            }
+        }
+        keyboard.is_down(key).map(lua::Reply::Bool).ok_or_else(unknown)
+    }
+
+    /// Puts a page before the user, one at a time and never again once they have refused one. The script goes on.
+    fn ask_link(&mut self, id: u32, address: String) -> Result<lua::Reply, Failure> {
+        link::check(&address).map_err(Failure::new)?;
+        let mut board = self.board();
+        if board.no_links {
+            board.say(
+                LineKind::Note,
+                "The script wants to open another page. You have refused one, so it cannot ask again.",
+            );
+        } else if board.link.is_some() {
+            board
+                .say(LineKind::Note, "The script wants to open more pages at once. Only the first one is asked about.");
+        } else {
+            board.link = Some(LuaLink { id, address });
+        }
+        Ok(lua::Reply::Nothing)
     }
 
     /// A command that only succeeds or fails.
@@ -830,6 +895,26 @@ fn cut(text: String) -> String {
     if text.len() <= lua::MAX_PRINT { text } else { text.chars().take(lua::MAX_PRINT / 4).collect::<String>() + "..." }
 }
 
+/// Text of an item without marks of Windows and without characters that would let it look like something else.
+fn shown_item(item: lua::MenuItem) -> LuaMenuItem {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    // `&` underlines the next letter in Windows, and `&&` is one of them.
+    let caption = item.caption.replace("&&", "\0").replace('&', "").replace('\0', "&");
+    let caption: String = caption.chars().filter(|c| !hidden(*c)).take(lua::MAX_CAPTION).collect();
+    let caption = if caption.trim() == "-" { String::new() } else { caption.trim().to_owned() };
+    LuaMenuItem {
+        caption,
+        id: item.id,
+        depth: item.depth,
+        keys: item.keys,
+        enabled: item.enabled,
+        checked: item.checked,
+    }
+}
+
 fn number(entry: Option<&Entry>) -> lua::Reply {
     entry.map_or(lua::Reply::Nothing, |e| lua::Reply::Number(e.key.number().into()))
 }
@@ -855,6 +940,9 @@ fn needed(call: &Call) -> Option<Ability> {
         Call::SetSpeed { .. } => Ability::Speed,
         Call::AddHotkey { .. } | Call::RemoveHotkey { .. } => Ability::Keys,
         Call::Message { .. } => Ability::Messages,
+        Call::Menu { .. } => Ability::Menu,
+        Call::KeyState { .. } => Ability::KeyState,
+        Call::OpenLink { .. } => Ability::Links,
     })
 }
 
@@ -871,6 +959,9 @@ fn not_shown(ability: Ability) -> &'static str {
         Ability::Process => "the question before the scripts did not say that they look for games",
         Ability::Repeat => "the question before the scripts did not say that they run repeatedly",
         Ability::Keys => "the question before the scripts did not say that they react to keys",
+        Ability::KeyState => "the question before the scripts did not say that they look at keys",
+        Ability::Menu => "the question before the scripts did not say that they have a menu",
+        Ability::Links => "the question before the scripts did not say that they open web pages",
         Ability::Messages => "the question before the scripts did not say that they show messages",
     }
 }
@@ -915,4 +1006,20 @@ fn kind_of(wanted: lua::Type) -> Option<ValueKind> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn items_cannot_look_like_something_else() {
+        let shown = |caption: &str| {
+            let caption = caption.to_owned();
+            shown_item(lua::MenuItem { id: 1, depth: 0, caption, keys: vec![], enabled: true, checked: false }).caption
+        };
+        assert_eq!((shown("&File"), shown("A && B"), shown(" x\ty\n ")), ("File".into(), "A & B".into(), "xy".into()));
+        assert_eq!((shown("-"), shown("\u{202e}gro\u{200b}")), (String::new(), "gro".into()));
+        assert_eq!(shown(&"é".repeat(500)).chars().count(), lua::MAX_CAPTION);
+    }
 }

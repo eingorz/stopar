@@ -11,15 +11,21 @@ use crate::{
 };
 use libtest_mimic::Failed;
 use std::{
+    collections::HashSet,
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::mpsc::channel,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::channel,
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
 use stopar_app::{
-    Ability, Command, Config, Error, Key, LineKind, Live, LuaInfo, LuaQuestion, LuaState, Origin, Reply, SpeedState,
-    Status, TableInfo, Worker,
+    Ability, Command, Config, Error, Key, Keyboard, LineKind, Live, LuaInfo, LuaQuestion, LuaState, Origin, Reply,
+    SharedKeyboard, SpeedState, Status, TableInfo, Worker,
 };
 use stopar_target::process;
 
@@ -525,6 +531,170 @@ pub fn writes_to_memory_of_scripts(kind: Kind) -> Outcome {
         || matches!(p.ask(Command::SpeedInfo), Ok(Reply::Speed(info)) if info.state == SpeedState::Off),
     )?;
     code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}
+
+/// A keyboard for tests. It notes what it was asked about.
+#[derive(Default)]
+struct Keys {
+    down: Mutex<HashSet<u8>>,
+    asked: Mutex<Vec<u8>>,
+    free: AtomicBool,
+}
+
+impl Keyboard for Keys {
+    fn is_down(&self, key: u8) -> Option<bool> {
+        self.asked.lock().unwrap().push(key);
+        // A key this keyboard does not have.
+        (key != 0x87).then(|| self.down.lock().unwrap().contains(&key))
+    }
+
+    fn is_free_in_stopar(&self) -> bool {
+        self.free.load(Ordering::Relaxed)
+    }
+}
+
+/// The script's own menu, keys that are held down, and web pages, each with what is refused.
+pub fn has_a_menu_keys_and_links(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let keys = Arc::new(Keys::default());
+    // Instead of the browser of whoever runs the tests.
+    let (opener, opened) = (tmp().join(&p.rig.id).join("opener"), tmp().join(&p.rig.id).join("opened"));
+    fs::write(&opener, format!("#!/bin/sh\nprintf '%s|%s\\n' \"$#\" \"$*\" >> '{}'\n", opened.display()))?;
+    fs::set_permissions(&opener, fs::Permissions::from_mode(0o700))?;
+    let config =
+        |id: &str| Config { keyboard: SharedKeyboard(Some(keys.clone())), opener: opener.clone(), ..lua_config(id) };
+    let id = format!("{}-keys", p.rig.id);
+    let Player { rig, worker, file } = p;
+    drop(worker);
+    let p = Player { worker: Worker::start(config(&id)), rig, file };
+    p.run(Command::Attach { pid: p.rig.pid })?;
+
+    // An item of the menu changes a value in the game.
+    let health = p.addr("health_int");
+    let lua = format!(
+        "local menu = getMainForm().Menu.Items\n\
+         local top = createMenuItem(menu) top.Caption = 'Cheats' menu.add(top)\n\
+         local item = createMenuItem(top) item.Caption = 'Full health' top.add(item)\n\
+         item.OnClick = function() writeInteger(0x{health:X}, 555) item.Checked = true print('healed') end\n\
+         local off = createMenuItem(top) off.Caption = 'Off' off.Enabled = false off.OnClick = function() print('bad') end\n\
+         top.add(off)"
+    );
+    p.play(&lua, &[])?;
+    let menu = p.info()?.menu;
+    let short: Vec<_> = menu.iter().map(|i| (i.depth, i.caption.as_str(), i.enabled, i.checked)).collect();
+    ensure!(
+        short == [(0, "Cheats", true, false), (1, "Full health", true, false), (1, "Off", false, false)],
+        "{menu:?}"
+    );
+    for item in [&menu[2], &menu[1]] {
+        p.run(Command::ChooseLuaItem { id: item.id })?;
+    }
+    let lines = p.printed("healed")?;
+    ensure!(!lines.iter().any(|l| l == "bad") && p.rig.mem.read_u32(health)? == 555, "{lines:?}");
+    ensure!(p.info()?.menu[1].checked, "{:?}", p.info()?.menu);
+    p.run(Command::StopLua)?;
+    ensure!(p.info()?.menu.is_empty(), "the menu is still there");
+
+    // Keys: only those from the question, and letters only where they are not part of writing.
+    let press = |all: &[u8]| *keys.down.lock().unwrap() = all.iter().copied().collect();
+    let asked = || std::mem::take(&mut *keys.asked.lock().unwrap());
+    let lua = "createHotkey(function() print(isKeyPressed(VK_F1), isKeyPressed(VK_W), isKeyPressed(VK_SHIFT)) end, VK_F2)\n\
+               createHotkey(function() local k = 0x5A print(pcall(isKeyPressed, k)) end, VK_F3)\n\
+               createHotkey(function() print(pcall(isKeyPressed, VK_F24)) end, VK_F4)";
+    p.play(lua, &[])?;
+    let uses = p.question()?.uses;
+    ensure!(uses.other_keys && uses.keys.contains(&0x57) && !uses.keys.contains(&0x5a), "{uses:?}");
+    let ids: Vec<u32> = p.info()?.keys.iter().map(|k| k.id).collect();
+    let answer = |hotkey: usize| -> Result<String, Failed> {
+        p.run(Command::ClearLuaOutput)?;
+        p.run(Command::PressHotkey { id: ids[hotkey] })?;
+        wait_until("the answer", || p.info().is_ok_and(|i| !i.lines.is_empty()))?;
+        Ok(p.info()?.lines[0].text.clone())
+    };
+    press(&[0x70, 0x57, 0x10, 0x5a]);
+    asked();
+    ensure!(answer(0)? == "true\tfalse\tfalse", "{:?}", p.info()?.lines);
+    let looked = asked();
+    ensure!(!looked.contains(&0x57) && !looked.contains(&0x10), "it looked at a key of writing: {looked:?}");
+    press(&[0x70, 0x57, 0x11]);
+    ensure!(answer(0)? == "true\ttrue\tfalse", "with Ctrl: {:?}", p.info()?.lines);
+    press(&[0x57, 0xa5]);
+    ensure!(answer(0)? == "false\tfalse\tfalse", "the right Alt writes letters: {:?}", p.info()?.lines);
+    keys.free.store(true, Ordering::Relaxed);
+    press(&[0x57, 0x10]);
+    ensure!(answer(0)? == "false\ttrue\ttrue", "in Stopar: {:?}", p.info()?.lines);
+    asked();
+    ensure!(answer(1)?.contains("did not show the key Z"), "{:?}", p.info()?.lines);
+    ensure!(asked().is_empty() && p.info()?.other_keys == [0x5a], "{:?}", p.info()?.other_keys);
+    ensure!(answer(2)?.contains("cannot be seen here"), "{:?}", p.info()?.lines);
+    // The next question shows the key, also when the table was allowed for good before.
+    let mark = p.question()?.mark;
+    ensure!(p.question()?.uses.keys.contains(&0x5a), "the question does not show it");
+    p.run(Command::RunLua { mark, remember: true })?;
+    p.printed("done")?;
+    ensure!(p.question()?.remembered, "it was allowed with this key");
+    press(&[0x5a]);
+    let id = p.info()?.keys[1].id;
+    p.run(Command::PressHotkey { id })?;
+    p.printed("true\ttrue")?;
+
+    // Pages: one at a time, opened by Stopar only after the user agrees, and never after a refusal.
+    let page = "https://example.org/a?b=c&d=$(x)#e";
+    let lua = format!(
+        "createHotkey(function() shellExecute('{page}') shellExecute('https://example.org/second') print('asked') end, VK_F2)\n\
+         createHotkey(function()\n\
+           for _, bad in ipairs {{ 'notepad.exe', 'file:///etc/passwd', 'https://a.example@b.example/' }} do\n\
+             print(pcall(shellExecute, bad))\n\
+           end\n\
+         end, VK_F3)"
+    );
+    let lua = lua.replace("$(x)", "x");
+    let page = page.replace("$(x)", "x");
+    p.play(&lua, &[])?;
+    let ids: Vec<u32> = p.info()?.keys.iter().map(|k| k.id).collect();
+    let ask_for = |hotkey: usize| -> Outcome {
+        p.run(Command::ClearLuaOutput)?;
+        p.run(Command::PressHotkey { id: ids[hotkey] })
+    };
+    ask_for(1)?;
+    wait_until("three refusals", || p.info().is_ok_and(|i| i.lines.len() == 3))?;
+    ensure!(
+        p.info()?.lines.iter().all(|l| l.text.starts_with("false")) && p.info()?.link.is_none(),
+        "{:?}",
+        p.info()?.lines
+    );
+    ask_for(0)?;
+    p.printed("asked")?;
+    let link = p.info()?.link.ok_or("no question about the page")?;
+    ensure!(link.address == page, "{link:?}");
+    ensure!(!opened.exists(), "it was opened without asking");
+    // An answer to another question does nothing.
+    p.run(Command::AnswerLuaLink { id: link.id + 1, open: true })?;
+    ensure!(p.info()?.link.is_some() && !opened.exists(), "a wrong answer was taken");
+    p.run(Command::AnswerLuaLink { id: link.id, open: true })?;
+    wait_until("the page", || opened.exists())?;
+    ask_for(0)?;
+    p.printed("asked")?;
+    let link = p.info()?.link.ok_or("it may ask again after a yes")?;
+    p.run(Command::AnswerLuaLink { id: link.id, open: false })?;
+    ask_for(0)?;
+    p.printed("asked")?;
+    ensure!(p.info()?.link.is_none(), "it asked again after a refusal");
+    sleep(Duration::from_millis(100));
+    let opened = fs::read_to_string(&opened)?;
+    ensure!(opened == format!("1|{page}\n"), "{opened:?}");
+    p.run(Command::StopLua)?;
+    // Nobody but the user answers.
+    for command in [Command::AnswerLuaLink { id: 1, open: true }, Command::ChooseLuaItem { id: 1 }] {
+        ensure!(command.effect() == stopar_app::Effect::Inject, "{command:?}");
+    }
+    // Without a keyboard to look at, the script learns why.
+    let other = Worker::start(Config { keyboard: SharedKeyboard::default(), ..config(&format!("{id}-none")) });
+    let p = Player { worker: other, rig: p.rig, file: p.file };
+    p.open("isKeyPressed(VK_F1)", &[])?;
+    p.allow()?;
+    p.fails_with("that needs X11 or XWayland")?;
     runs(&p.rig)
 }
 

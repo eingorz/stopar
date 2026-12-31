@@ -3,6 +3,7 @@
 //! known about [`names`] and the [`source`] of scripts.
 
 pub mod client;
+pub mod keys;
 pub mod names;
 pub mod protocol;
 pub mod source;

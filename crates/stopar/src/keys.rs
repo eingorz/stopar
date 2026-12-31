@@ -11,16 +11,19 @@
 use gpui_kit::Keystroke;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
-use stopar_app::LuaKeys;
+use stopar_app::{Keyboard, LuaKeys, lua_keys};
 use x11rb::{
     connection::Connection,
     protocol::{
         Event,
-        xproto::{Allow, ConnectionExt, GrabMode, ModMask, Window},
+        xproto::{Allow, ConnectionExt, GrabMode, KeyButMask, ModMask, Window},
     },
     rust_connection::RustConnection,
 };
@@ -67,8 +70,7 @@ impl Combination {
 
     /// Whether the key is part of ordinary writing. The number pad is not counted, tables use it for cheats.
     pub fn is_writing(self) -> bool {
-        let writes = matches!(self.key, 0x08 | 0x09 | 0x0d | 0x20 | 0x30..=0x39 | 0x41..=0x5a);
-        writes && !(self.control || self.alt || self.system)
+        lua_keys::is_writing(self.key) && !(self.control || self.alt || self.system)
     }
 
     pub fn text(self) -> String {
@@ -79,7 +81,7 @@ impl Combination {
                 out.push_str(name);
             }
         }
-        out + &key_name(self.key)
+        out + &lua_keys::text(self.key)
     }
 
     /// Whether a key pressed in the window of Stopar is this one. GPUI gives names instead of numbers.
@@ -105,50 +107,52 @@ impl Combination {
     }
 }
 
-fn key_name(key: u8) -> String {
-    match key {
-        0x30..=0x39 | 0x41..=0x5a => char::from(key).to_string(),
-        0x60..=0x69 => format!("Num {}", key - 0x60),
-        0x70..=0x87 => format!("F{}", key - 0x6f),
-        _ => NAMED.iter().find(|(k, ..)| *k == key).map_or("?", |(_, name, ..)| name).to_owned(),
-    }
-}
-
 fn gpui_name(key: u8) -> String {
     match key {
         0x60..=0x69 => char::from(b'0' + key - 0x60).to_string(),
-        0x30..=0x39 | 0x41..=0x5a | 0x70..=0x87 => key_name(key).to_lowercase(),
+        0x30..=0x39 | 0x41..=0x5a | 0x70..=0x87 => lua_keys::text(key).to_lowercase(),
         _ => NAMED.iter().find(|(k, ..)| *k == key).map_or("?", |(.., gpui)| gpui).to_owned(),
     }
 }
 
-/// Number in Windows, name, symbol in X, and name in GPUI.
-const NAMED: [(u8, &str, u32, &str); 25] = [
-    (0x08, "Backspace", 0xff08, "backspace"),
-    (0x09, "Tab", 0xff09, "tab"),
-    (0x0d, "Enter", 0xff0d, "enter"),
-    (0x13, "Pause", 0xff13, "pause"),
-    (0x1b, "Esc", 0xff1b, "escape"),
-    (0x20, "Space", 0x20, "space"),
-    (0x21, "Page Up", 0xff55, "pageup"),
-    (0x22, "Page Down", 0xff56, "pagedown"),
-    (0x23, "End", 0xff57, "end"),
-    (0x24, "Home", 0xff50, "home"),
-    (0x25, "Left", 0xff51, "left"),
-    (0x26, "Up", 0xff52, "up"),
-    (0x27, "Right", 0xff53, "right"),
-    (0x28, "Down", 0xff54, "down"),
-    (0x2c, "Print", 0xff61, "printscreen"),
-    (0x2d, "Insert", 0xff63, "insert"),
-    (0x2e, "Delete", 0xffff, "delete"),
-    (0x6a, "Num *", 0xffaa, "*"),
-    (0x6b, "Num +", 0xffab, "+"),
-    (0x6d, "Num -", 0xffad, "-"),
-    (0x6e, "Num .", 0xffae, "."),
-    (0x6f, "Num /", 0xffaf, "/"),
-    (0x90, "Num Lock", 0xff7f, "numlock"),
-    (0x91, "Scroll Lock", 0xff14, "scrolllock"),
-    (0x14, "Caps Lock", 0xffe5, "capslock"),
+/// Number in Windows, symbol in X, and name in GPUI.
+const NAMED: [(u8, u32, &str); 36] = [
+    (0x08, 0xff08, "backspace"),
+    (0x09, 0xff09, "tab"),
+    (0x0d, 0xff0d, "enter"),
+    (0x13, 0xff13, "pause"),
+    (0x14, 0xffe5, "capslock"),
+    (0x1b, 0xff1b, "escape"),
+    (0x20, 0x20, "space"),
+    (0x21, 0xff55, "pageup"),
+    (0x22, 0xff56, "pagedown"),
+    (0x23, 0xff57, "end"),
+    (0x24, 0xff50, "home"),
+    (0x25, 0xff51, "left"),
+    (0x26, 0xff52, "up"),
+    (0x27, 0xff53, "right"),
+    (0x28, 0xff54, "down"),
+    (0x2c, 0xff61, "printscreen"),
+    (0x2d, 0xff63, "insert"),
+    (0x2e, 0xffff, "delete"),
+    (0x6a, 0xffaa, "*"),
+    (0x6b, 0xffab, "+"),
+    (0x6d, 0xffad, "-"),
+    (0x6e, 0xffae, "."),
+    (0x6f, 0xffaf, "/"),
+    (0x90, 0xff7f, "numlock"),
+    (0x91, 0xff14, "scrolllock"),
+    (0xba, 0x3b, ";"),
+    (0xbb, 0x3d, "="),
+    (0xbc, 0x2c, ","),
+    (0xbd, 0x2d, "-"),
+    (0xbe, 0x2e, "."),
+    (0xbf, 0x2f, "/"),
+    (0xc0, 0x60, "`"),
+    (0xdb, 0x5b, "["),
+    (0xdc, 0x5c, "\\"),
+    (0xdd, 0x5d, "]"),
+    (0xde, 0x27, "'"),
 ];
 
 fn keysym(key: u8) -> Option<u32> {
@@ -158,8 +162,99 @@ fn keysym(key: u8) -> Option<u32> {
         0x41..=0x5a => u32::from(key) + 0x20,
         0x60..=0x69 => 0xffb0 + u32::from(key - 0x60),
         0x70..=0x87 => 0xffbe + u32::from(key - 0x70),
-        _ => NAMED.iter().find(|(k, ..)| *k == key)?.2,
+        _ => NAMED.iter().find(|(k, ..)| *k == key)?.1,
     })
+}
+
+/// Other keys that can be held, by their symbols in X.
+fn held_symbols(key: u8) -> Vec<u32> {
+    match key {
+        0x10 => vec![0xffe1, 0xffe2],
+        0x11 => vec![0xffe3, 0xffe4],
+        // On many keyboards the right one writes letters and has a symbol of its own.
+        0x12 => vec![0xffe9, 0xffea, 0xfe03],
+        0x5b => vec![0xffeb],
+        0x5c => vec![0xffec],
+        0xa0 => vec![0xffe1],
+        0xa1 => vec![0xffe2],
+        0xa2 => vec![0xffe3],
+        0xa3 => vec![0xffe4],
+        0xa4 => vec![0xffe9],
+        0xa5 => vec![0xffea, 0xfe03],
+        _ => keysym(key).into_iter().collect(),
+    }
+}
+
+/// Codes of the keys on a keyboard that give one of the symbols.
+fn codes_of(connection: &RustConnection, symbols: &[u32]) -> Option<Vec<u8>> {
+    let setup = connection.setup();
+    let (first, last) = (setup.min_keycode, setup.max_keycode);
+    let map = connection.get_keyboard_mapping(first, last - first + 1).ok()?.reply().ok()?;
+    let per = usize::from(map.keysyms_per_keycode).max(1);
+    // The digits of the number pad are on the second level.
+    let gives = |all: &[u32]| all.iter().take(2).any(|s| symbols.contains(s));
+    let codes = map.keysyms.chunks(per).enumerate().filter(|(_, all)| gives(all));
+    Some(codes.filter_map(|(i, _)| u8::try_from(usize::from(first) + i).ok()).collect())
+}
+
+/// Answers whether a key is held down. The X server only tells about all keys at once; what was not asked for is
+/// thrown away right here.
+pub struct Held {
+    connection: Option<RustConnection>,
+    root: Window,
+    codes: Mutex<HashMap<u8, (Instant, Vec<u8>)>>,
+    /// Set by the window.
+    free: Arc<AtomicBool>,
+}
+
+impl Held {
+    pub fn new(free: Arc<AtomicBool>) -> Self {
+        let connected = x11rb::connect(None).ok();
+        let root = connected.as_ref().and_then(|(c, screen)| Some(c.setup().roots.get(*screen)?.root));
+        let connection = connected.filter(|_| root.is_some()).map(|(connection, _)| connection);
+        Self { connection, root: root.unwrap_or_default(), codes: Mutex::default(), free }
+    }
+
+    pub fn has_server(&self) -> bool {
+        self.connection.is_some()
+    }
+
+    fn codes(&self, connection: &RustConnection, key: u8) -> Option<Vec<u8>> {
+        /// The user may switch to another layout.
+        const VALID: Duration = Duration::from_secs(2);
+        let mut known = self.codes.lock().unwrap();
+        if let Some((at, codes)) = known.get(&key)
+            && at.elapsed() < VALID
+        {
+            return Some(codes.clone());
+        }
+        let codes = codes_of(connection, &held_symbols(key))?;
+        known.insert(key, (Instant::now(), codes.clone()));
+        Some(codes)
+    }
+}
+
+impl Keyboard for Held {
+    fn is_down(&self, key: u8) -> Option<bool> {
+        let connection = self.connection.as_ref()?;
+        let button = match key {
+            1 => Some(KeyButMask::BUTTON1),
+            2 => Some(KeyButMask::BUTTON3),
+            4 => Some(KeyButMask::BUTTON2),
+            _ => None,
+        };
+        if let Some(button) = button {
+            let pointer = connection.query_pointer(self.root).ok()?.reply().ok()?;
+            return Some(pointer.mask.contains(button));
+        }
+        let codes = self.codes(connection, key).filter(|codes| !codes.is_empty())?;
+        let all = connection.query_keymap().ok()?.reply().ok()?.keys;
+        Some(codes.iter().any(|code| all[usize::from(code / 8)] & 1 << (code % 8) != 0))
+    }
+
+    fn is_free_in_stopar(&self) -> bool {
+        self.free.load(Ordering::Relaxed)
+    }
 }
 
 type Pressed = Box<dyn Fn(u32) + Send>;
@@ -239,13 +334,7 @@ impl Grabber {
 
     /// The key on this keyboard that gives the symbol.
     fn code(&self, sym: u32) -> Option<u8> {
-        let setup = self.connection.setup();
-        let (first, last) = (setup.min_keycode, setup.max_keycode);
-        let map = self.connection.get_keyboard_mapping(first, last - first + 1).ok()?.reply().ok()?;
-        let per = usize::from(map.keysyms_per_keycode).max(1);
-        // The digits of the number pad are on the second level.
-        let at = map.keysyms.chunks(per).position(|all| all.iter().take(2).any(|s| *s == sym))?;
-        u8::try_from(usize::from(first) + at).ok()
+        codes_of(&self.connection, &[sym])?.first().copied()
     }
 }
 

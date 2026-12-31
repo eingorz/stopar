@@ -335,6 +335,7 @@ impl Main {
                 let hits = &self.memory.hits;
                 (hits.all.iter().map(|w| crate::hits::title(w).into()).collect(), hits.position())
             }
+            MenuOf::LuaItems => (self.lua_menu_rows().into_iter().map(|(text, ..)| text).collect(), usize::MAX),
             MenuOf::Columns => (NUMBERS[..6].iter().map(|n| (*n).into()).collect(), usize::MAX),
             MenuOf::EntryType | MenuOf::EntryGroup => match &self.modal {
                 Some(Modal::Entry(entry)) if of == MenuOf::EntryType => {
@@ -358,6 +359,15 @@ impl Main {
     }
 
     fn choose(&mut self, of: MenuOf, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if of == MenuOf::LuaItems {
+            // The script may have changed its menu since it was opened.
+            let chosen = self.lua_menu_rows().get(index).and_then(|(.., id)| *id);
+            if let Some(id) = chosen {
+                self.choose_lua_item(id, window, cx);
+                self.close_menu(window, cx);
+            }
+            return;
+        }
         match of {
             MenuOf::How => self.how = How::all(self.first(), self.mode)[index],
             MenuOf::Type if self.mode == Mode::Bytes => self.pattern_name = PATTERNS[index],
@@ -372,6 +382,7 @@ impl Main {
             }
             MenuOf::HexColumns => self.memory.hex.columns = crate::hex::COLUMNS[index].0,
             MenuOf::Watches => self.memory.hits.show(index),
+            MenuOf::LuaItems => {}
             MenuOf::Columns => {
                 let name = NUMBERS[index];
                 match self.settings.columns.iter().position(|c| c == name) {
@@ -427,9 +438,19 @@ impl Main {
         let menu = self.menu.as_ref().filter(|m| m.of == of)?;
         let (items, now) = self.menu_items(of);
         let count = items.len();
+        if count == 0 {
+            return None;
+        }
+        let from_script = if of == MenuOf::LuaItems { self.lua_menu_rows() } else { Vec::new() };
         let first = menu.cursor.saturating_sub(SHOWN - 1);
         let rows = items.into_iter().enumerate().skip(first).take(SHOWN).map(|(i, text)| {
-            let on = if of == MenuOf::Columns { self.settings.columns.iter().any(|c| *c == *text) } else { i == now };
+            let of_script = from_script.get(i);
+            let on = match of_script {
+                Some((_, checked, _)) => *checked,
+                None if of == MenuOf::Columns => self.settings.columns.iter().any(|c| *c == *text),
+                None => i == now,
+            };
+            let usable = of_script.is_none_or(|(.., id)| id.is_some());
             row()
                 .id(("menu", i))
                 .role(Role::MenuItem)
@@ -446,7 +467,7 @@ impl Main {
                         .flex_shrink_0()
                         .when(on, |this| this.child(icon("check").size(px(12.)).text_color(rgb(ACCENT)))),
                 )
-                .child(line(text))
+                .child(line(text).when(!usable, |this| this.text_color(rgb(TEXT_3))))
                 .on_click(cx.listener(move |this, _, window, cx| this.choose(of, i, window, cx)))
         });
         let list = column()
@@ -496,6 +517,11 @@ impl Main {
                 });
                 let _ = this;
             }))
+            .when(of == MenuOf::LuaItems, |this| {
+                let table = self.table.as_ref().and_then(|t| t.path.as_deref()).map(crate::table::file_name);
+                let text = format!("From the script of {}", table.unwrap_or_else(|| "the table".into()));
+                this.child(div().px(px(8.)).py(px(4.)).text_size(px(12.)).text_color(rgb(TEXT_3)).child(line(text)))
+            })
             .children(rows);
         // Below the button, whatever its height.
         let place = deferred(anchored().snap_to_window_with_margin(px(8.)).child(div().pt(px(4.)).child(list)));

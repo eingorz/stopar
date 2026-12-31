@@ -18,11 +18,15 @@ pub enum Ability {
     Process,
     Repeat,
     Keys,
+    /// Asks whether keys are held down. Which ones is in the question too.
+    KeyState,
     Messages,
+    Menu,
+    Links,
 }
 
 impl Ability {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 15] = [
         Self::Read,
         Self::Write,
         Self::Code,
@@ -34,7 +38,10 @@ impl Ability {
         Self::Process,
         Self::Repeat,
         Self::Keys,
+        Self::KeyState,
         Self::Messages,
+        Self::Menu,
+        Self::Links,
     ];
 }
 
@@ -42,7 +49,8 @@ impl Ability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
     Windows,
-    Menus,
+    /// Parts of the window of Cheat Engine that have no counterpart here, or that a script must not change.
+    MainWindow,
     Mono,
     Files,
     System,
@@ -63,7 +71,7 @@ impl Missing {
     pub fn why(self) -> &'static str {
         match self {
             Missing::Windows => "Stopar does not show windows from Lua yet",
-            Missing::Menus => "Stopar has no menus from Lua",
+            Missing::MainWindow => "a script cannot change the window of Stopar, only add items to its own menu",
             Missing::Mono => "Stopar has no Mono functions",
             Missing::Files => "scripts have no access to files",
             Missing::System => "scripts have no access to the system and the network",
@@ -71,7 +79,7 @@ impl Missing {
             Missing::Debugger => "Stopar has no debugger for Lua",
             Missing::Kernel => "Stopar does not work in the kernel",
             Missing::EntryHotkeys => "Stopar does not know the keys of entries",
-            Missing::Keyboard => "scripts can neither read the keyboard nor press keys",
+            Missing::Keyboard => "scripts can neither press keys nor move the mouse",
             Missing::OwnMemory => "scripts have no access to the memory of Stopar",
             Missing::RunsCode => "Stopar does not call functions of the game",
             Missing::Disassembler => "Stopar has no disassembler for Lua",
@@ -122,6 +130,9 @@ const WORKING: &[(&str, &[Ability])] = &[
     ("createTimer", &[Repeat]), ("timer_setInterval", &[Repeat]), ("timer_onTimer", &[Repeat]), ("timer_setEnabled", &[Repeat]),
     ("timer_getInterval", &[]), ("timer_getEnabled", &[]),
     ("createHotkey", &[Keys]), ("generichotkey_setKeys", &[Keys]), ("generichotkey_onHotkey", &[Keys]),
+    ("isKeyPressed", &[KeyState]), ("textToShortCut", &[]),
+    ("getMainForm", &[]), ("MainForm", &[]), ("createMenuItem", &[Menu]),
+    ("shellExecute", &[Links]), ("ShellExecute", &[Links]),
     ("sleep", &[]), ("showMessage", &[Messages]), ("ShowMessage", &[Messages]), ("messageDialog", &[Messages]), ("print", &[]), ("printf", &[]),
     ("getCEVersion", &[]), ("getTickCount", &[]), ("beep", &[]), ("closeCE", &[]), ("processMessages", &[]),
     ("inMainThread", &[]), ("synchronize", &[]), ("queue", &[]), ("checkSynchronize", &[]),
@@ -158,9 +169,9 @@ const MEMBERS: &[(&str, &[Ability])] = &[
 
 const MISSING: &[(Missing, &str)] = &[
     (
-        Missing::Menus,
-        "createMenuItem createMainMenu createPopupMenu menuItem_add menuItem_onClick menu_getItems getMainForm \
-         getMemoryViewForm getSettingsForm getApplication getLuaEngine MainForm hideAllCEWindows unhideMainCEwindow",
+        Missing::MainWindow,
+        "createMainMenu createPopupMenu getMemoryViewForm getSettingsForm getApplication getLuaEngine hideAllCEWindows \
+         unhideMainCEwindow",
     ),
     (
         Missing::Windows,
@@ -187,7 +198,7 @@ const MISSING: &[(Missing, &str)] = &[
     ),
     (
         Missing::System,
-        "shellExecute ShellExecute runCommand createProcess getInternet connectToCEServer connectToPipe createPipe \
+        "runCommand createProcess getInternet connectToCEServer connectToPipe createPipe \
          openLuaServer isConnectedToCEServer getCEServerInterface getCEServerPath sendMessage findWindow getWindow \
          getWindowCaption getWindowClassName getWindowProcessID getWindowlist getForegroundWindow \
          getForegroundProcess hookWndProc unhookWndProc getUserRegistryEnvironmentVariable \
@@ -197,7 +208,7 @@ const MISSING: &[(Missing, &str)] = &[
     ),
     (
         Missing::Keyboard,
-        "isKeyPressed keyDown keyUp doKeyPress mouse_event getXBox360ControllerState setXBox360ControllerVibration \
+        "keyDown keyUp doKeyPress mouse_event getXBox360ControllerState setXBox360ControllerVibration \
          setGlobalKeyPollInterval setGlobalDelayBetweenHotkeyActivation getHotkeyHandlerThread",
     ),
     (
@@ -257,7 +268,7 @@ const MISSING: &[(Missing, &str)] = &[
          byteTableToExtended extendedToByteTable getRTTIClassName inSystemModule getOpenedProcessHandle setPointerSize \
          setAssemblerMode getCheatEngineFileVersion getFreezeTimer getUpdateTimer getUniqueAOB reinitializeDotNetSymbolhandler \
          waitForDotNet enableWindowsSymbols encodeFunction encodeFunctionEx decodeFunction resetLuaState \
-         convertKeyComboToString shortCutToText textToShortCut getGlobalVariable setGlobalVariable getCPUCount \
+         convertKeyComboToString shortCutToText getGlobalVariable setGlobalVariable getCPUCount \
          compareMemory getCommonModuleList createCheatComponent translate translateID darkMode",
     ),
 ];
@@ -286,9 +297,9 @@ const PREFIXES: &[(&str, Missing)] = &[
     ("component_", Missing::Windows),
     ("cheatcomponent_", Missing::Windows),
     ("canvas_", Missing::Windows),
-    ("menuitem_", Missing::Menus),
-    ("menuItem_", Missing::Menus),
-    ("menu_", Missing::Menus),
+    ("menuitem_", Missing::MainWindow),
+    ("menuItem_", Missing::MainWindow),
+    ("menu_", Missing::MainWindow),
     ("memoryrecordhotkey_", Missing::EntryHotkeys),
     ("memoryrecord_getHotkey", Missing::EntryHotkeys),
     ("memscan_", Missing::Rest),
@@ -302,6 +313,14 @@ const PREFIXES: &[(&str, Missing)] = &[
 ];
 
 const MONO: &[&str] = &["LaunchMonoDataCollector", "launchMonoDataCollector", "mono_initialize"];
+
+/// Members of the main window that work: its menu, and what only changes how Cheat Engine looks, which is left out.
+const MAIN_WINDOW: [&str; 5] = ["menu", "caption", "panel4", "panel5", "splitter1"];
+
+/// Why a member of the main window does not work, if it does not.
+pub fn missing_in_main_window(name: &str) -> Option<Missing> {
+    (!MAIN_WINDOW.iter().any(|n| name.eq_ignore_ascii_case(n))).then_some(Missing::MainWindow)
+}
 
 /// Properties of entries and of the table that have no meaning here, in small letters.
 const UNSUPPORTED: [&str; 17] = [
@@ -388,7 +407,7 @@ mod tests {
     #[test]
     fn reasons() {
         assert_eq!(global("readInteger"), Some(Known::Works(&[Read])));
-        assert_eq!(global("createMenuItem"), Some(Known::Missing(Missing::Menus)));
+        assert_eq!(global("createMainMenu"), Some(Known::Missing(Missing::MainWindow)));
         assert_eq!(global("form_show"), Some(Known::Missing(Missing::Windows)));
         assert_eq!(global("mono_findClass"), Some(Known::Missing(Missing::Mono)));
         assert_eq!(global("myFunction"), None);
