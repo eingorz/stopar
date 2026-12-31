@@ -6,6 +6,7 @@ mod checks;
 mod rig;
 mod root;
 mod scan;
+mod table;
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use rig::{Kind, Platform};
@@ -81,6 +82,10 @@ fn trials() -> Vec<Trial> {
         each("scan_follows_a_value", &None, scan::follows_a_value);
         each("scan_hides_self_changing_values", &None, scan::hides_self_changing);
         each("scan_compares_snapshot_groups", &None, scan::compares_snapshots);
+        each("table_find_freeze_save_and_open", &None, table::find_freeze_save_and_open);
+        each("table_pointers_groups_and_errors", &None, table::pointers_groups_and_errors);
+        each("table_killed_releases_frozen_values", &None, table::killed_releases_frozen_values);
+        each("worker_describes_and_attaches", &None, table::worker_describes_and_attaches);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);
         }

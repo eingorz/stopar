@@ -1,0 +1,278 @@
+//! The address table of the session: its file, edits that can be undone, and live values of entries.
+
+use crate::{
+    Error,
+    freeze::{Path as AddressPath, follow},
+    places::Places,
+};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use stopar_table::{
+    AddressError, Entry, EntryKind, Fields, Key, Lookup, Stamp, Table, ValueKind, is_relative, resolve,
+};
+
+/// How long a value is marked after it changes.
+const CHANGED_FOR: Duration = Duration::from_millis(1500);
+/// Versions of the table for undo. They share nothing, so their size is limited as well.
+const MAX_UNDO: usize = 100;
+const MAX_UNDO_BYTES: usize = 64 << 20;
+
+#[derive(Debug, Clone)]
+pub struct TableInfo {
+    /// `None` for a table that has not been saved yet.
+    pub path: Option<PathBuf>,
+    /// There are changes that are not in the file.
+    pub modified: bool,
+    /// Each entry before its children.
+    pub entries: Arc<Vec<Entry>>,
+    /// Entries that Stopar keeps in the file but cannot use yet.
+    pub unsupported: usize,
+    /// The table has a Lua script of its own.
+    pub has_lua: bool,
+    /// Changes with every edit.
+    pub version: u64,
+}
+
+/// Why Stopar cannot use the entry yet.
+pub fn unsupported(kind: &EntryKind) -> Option<String> {
+    match kind {
+        EntryKind::Group | EntryKind::Value(_) => None,
+        EntryKind::Script { lua: false } => Some("Auto Assembler is not supported yet".into()),
+        EntryKind::Script { lua: true } => Some("Auto Assembler and Lua are not supported yet".into()),
+        EntryKind::Unknown(name) => Some(format!("Type {name} is not supported")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Live {
+    /// Groups and entries that are not supported have no value, nor does anything without a process.
+    Nothing,
+    Value {
+        text: String,
+        /// It is different than a moment ago.
+        changed: bool,
+    },
+    /// What to tell the user, for example that a module is not loaded.
+    Problem(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryValue {
+    pub key: Key,
+    pub address: Option<u64>,
+    pub live: Live,
+    pub frozen: bool,
+}
+
+struct Seen {
+    bytes: Vec<u8>,
+    changed: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(crate) struct OpenTable {
+    pub table: Table,
+    path: Option<PathBuf>,
+    stamp: Option<Stamp>,
+    /// The table as it is in the file.
+    saved: Table,
+    undo: Vec<(u64, Table)>,
+    version: u64,
+    seen: HashMap<Key, Seen>,
+}
+
+impl OpenTable {
+    pub fn open(&mut self, path: &Path) -> Result<(), Error> {
+        let (source, stamp) = stopar_table::read(path)?;
+        let table = Table::parse(source)?;
+        let version = self.version + 1;
+        *self = Self {
+            saved: table.clone(),
+            table,
+            path: Some(path.to_owned()),
+            stamp: Some(stamp),
+            version,
+            ..Self::default()
+        };
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self { version: self.version + 1, ..Self::default() };
+    }
+
+    pub fn modified(&self) -> bool {
+        self.table.source() != self.saved.source()
+    }
+
+    pub fn save(&mut self, path: Option<&Path>, overwrite: bool) -> Result<(), Error> {
+        let target = path.or(self.path.as_deref()).ok_or(Error::NoFile)?.to_owned();
+        let same = self.path.as_ref() == Some(&target);
+        let expected = self.stamp.as_ref().filter(|_| same && !overwrite);
+        self.stamp = Some(stopar_table::write(&target, self.table.source(), expected)?);
+        self.path = Some(target);
+        self.saved = self.table.clone();
+        Ok(())
+    }
+
+    pub fn info(&self) -> TableInfo {
+        let entries = self.table.shared_entries();
+        TableInfo {
+            path: self.path.clone(),
+            modified: self.modified(),
+            unsupported: entries.iter().filter(|e| unsupported(&e.kind).is_some()).count(),
+            entries,
+            has_lua: self.table.has_lua(),
+            version: self.version,
+        }
+    }
+
+    /// Runs an edit. `time` orders it among writes to the game.
+    pub fn edit<T>(
+        &mut self,
+        time: u64,
+        edit: impl FnOnce(&mut Table) -> Result<T, stopar_table::Error>,
+    ) -> Result<T, Error> {
+        let before = self.table.clone();
+        let result = edit(&mut self.table);
+        if result.is_err() {
+            self.table = before;
+            return Ok(result?);
+        }
+        if before.source() != self.table.source() {
+            self.version += 1;
+            self.undo.push((time, before));
+            let mut bytes = 0;
+            let fits = |(_, t): &&(u64, Table)| {
+                bytes += t.source().len();
+                bytes <= MAX_UNDO_BYTES
+            };
+            let keep = self.undo.iter().rev().take(MAX_UNDO).take_while(fits).count().max(1);
+            self.undo.drain(..self.undo.len() - keep);
+        }
+        Ok(result?)
+    }
+
+    pub fn last_edit(&self) -> Option<u64> {
+        self.undo.last().map(|(time, _)| *time)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((_, table)) = self.undo.pop() else { return false };
+        self.table = table;
+        self.version += 1;
+        true
+    }
+
+    /// The way to the address of an entry. A relative address counts from the nearest parent that has one.
+    pub fn path_of(&self, key: Key) -> Option<AddressPath> {
+        let entries = self.table.entries();
+        let mut at = entries.iter().position(|e| e.key == key)?;
+        let mut path = AddressPath::new();
+        loop {
+            let entry = &entries[at];
+            if !entry.address.is_empty() {
+                path.push((entry.address.clone(), entry.offsets.clone()));
+                if !is_relative(&entry.address) {
+                    break;
+                }
+            } else if path.is_empty() {
+                return None;
+            }
+            match entry.parent {
+                Some(parent) => at = parent,
+                None => break,
+            }
+        }
+        path.reverse();
+        Some(path)
+    }
+
+    pub fn kind_of(&self, key: Key) -> Option<(ValueKind, &Entry)> {
+        let entry = self.table.entry(key)?;
+        if let EntryKind::Value(kind) = entry.kind { Some((kind, entry)) } else { None }
+    }
+
+    /// `read` returns nothing for memory that is not there.
+    pub fn values(
+        &mut self,
+        keys: &[Key],
+        places: &Places,
+        read: impl Fn(u64, usize) -> Option<Vec<u8>>,
+        frozen: &[Key],
+    ) -> Vec<EntryValue> {
+        let mut out = Vec::new();
+        for &key in keys {
+            let mut value = EntryValue { key, address: None, live: Live::Nothing, frozen: frozen.contains(&key) };
+            if let Some((kind, entry)) = self.kind_of(key) {
+                let style = entry.style;
+                let found = self.path_of(key).ok_or(AddressError::Empty).and_then(|path| follow(&path, places));
+                value.address = found.as_ref().ok().copied();
+                value.live = match found {
+                    Err(AddressError::Empty) => Live::Problem("No address".into()),
+                    // The name of a module or a symbol stays as it is.
+                    Err(e @ AddressError::UnknownName(_)) => Live::Problem(e.to_string()),
+                    Err(e) => Live::Problem(capitalized(&e.to_string())),
+                    Ok(addr) => match read(addr, kind.size()) {
+                        None => Live::Problem("Unreadable".into()),
+                        Some(bytes) => {
+                            Live::Value { text: kind.show(&bytes, style), changed: self.changed(key, bytes) }
+                        }
+                    },
+                };
+            }
+            out.push(value);
+        }
+        out
+    }
+
+    fn changed(&mut self, key: Key, bytes: Vec<u8>) -> bool {
+        let seen = self.seen.entry(key).or_insert_with(|| Seen { bytes: bytes.clone(), changed: None });
+        if seen.bytes != bytes {
+            *seen = Seen { bytes, changed: Some(Instant::now()) };
+        }
+        seen.changed.is_some_and(|at| at.elapsed() < CHANGED_FOR)
+    }
+
+    /// Forgets values of the previous process.
+    pub fn forget_values(&mut self) {
+        self.seen.clear();
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// For checking what the user typed when no process is attached.
+struct Nowhere;
+
+impl Lookup for Nowhere {
+    fn name(&self, _: &str) -> Option<u64> {
+        Some(1)
+    }
+
+    fn prefix(&self, _: &str) -> Option<(usize, u64)> {
+        None
+    }
+
+    fn pointer(&self, _: u64) -> Option<u64> {
+        Some(1)
+    }
+}
+
+/// Refuses an address that cannot work anywhere. One that only does not work now is fine.
+pub(crate) fn check(fields: &Fields) -> Result<(), AddressError> {
+    let offsets = fields.offsets.iter().map(|o| resolve(o, &[], Some(0), &Nowhere));
+    for result in std::iter::once(resolve(&fields.address, &[], Some(0), &Nowhere)).chain(offsets) {
+        if let Err(e @ (AddressError::Empty | AddressError::Syntax(_))) = result {
+            return Err(e);
+        }
+    }
+    Ok(())
+}

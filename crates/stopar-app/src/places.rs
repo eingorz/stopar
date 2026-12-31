@@ -1,0 +1,149 @@
+//! Modules of the attached process: names for addresses, and addresses for names.
+
+use std::{
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
+};
+use stopar_core::Region;
+use stopar_table::Lookup;
+use stopar_target::{Bits, Mapping, Memory, Module, ModuleKind, maps, modules};
+
+/// A name that is missing makes the list be read again, but not more often than this.
+const REFRESH: Duration = Duration::from_secs(2);
+
+/// Where an address lies.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Place {
+    /// Module and offset; such an address is the same after a restart of the game.
+    pub module: Option<(Arc<str>, u64)>,
+    /// For example `game.exe .data` or `heap 1F49C100000`.
+    pub region: String,
+}
+
+struct Known {
+    module: Module,
+    name: Arc<str>,
+    sections: Vec<(String, u64, u64)>,
+}
+
+/// Shared with the thread that freezes values.
+pub(crate) struct Places {
+    memory: Arc<Memory>,
+    bits: Bits,
+    /// Sorted by address.
+    known: RwLock<Vec<Known>>,
+    read: Mutex<Instant>,
+}
+
+impl Places {
+    pub fn new(memory: Arc<Memory>, bits: Bits, maps: &[Mapping]) -> Self {
+        let known = RwLock::new(read(&memory, maps));
+        Self { memory, bits, known, read: Mutex::new(Instant::now()) }
+    }
+
+    fn refresh(&self) -> bool {
+        // Only one thread at a time, the others go on with what is known.
+        let Ok(mut last) = self.read.try_lock() else { return false };
+        if last.elapsed() < REFRESH {
+            return false;
+        }
+        let found = maps::read(self.memory.pid()).map(|maps| read(&self.memory, &maps)).unwrap_or_default();
+        let changed = !found.is_empty();
+        if changed {
+            *self.known.write().unwrap() = found;
+        }
+        *last = Instant::now();
+        changed
+    }
+
+    /// Memory of all modules.
+    pub fn static_regions(&self) -> Vec<Region> {
+        let known = self.known.read().unwrap();
+        stopar_core::merge_regions(known.iter().map(|k| region(&k.module)).collect())
+    }
+
+    /// Modules whose name contains the text.
+    pub fn regions_named(&self, text: &str) -> Vec<Region> {
+        let text = text.to_ascii_lowercase();
+        let known = self.known.read().unwrap();
+        let named = known.iter().filter(|k| k.name.to_ascii_lowercase().contains(&text));
+        stopar_core::merge_regions(named.map(|k| region(&k.module)).collect())
+    }
+
+    pub fn module(&self, addr: u64) -> Option<(Arc<str>, u64)> {
+        let known = self.known.read().unwrap();
+        find(&known, addr).map(|k| (k.name.clone(), addr - k.module.base))
+    }
+
+    /// `maps` are passed in, so that many places need them only once.
+    pub fn place(&self, addr: u64, maps: &[Mapping]) -> Place {
+        let known = self.known.read().unwrap();
+        if let Some(k) = find(&known, addr) {
+            let offset = addr - k.module.base;
+            let section = k.sections.iter().find(|(_, start, size)| (*start..start + size).contains(&offset));
+            let region = match section {
+                Some((section, ..)) => format!("{} {section}", k.name),
+                None => k.name.to_string(),
+            };
+            return Place { module: Some((k.name.clone(), offset)), region };
+        }
+        let mapping = maps.get(maps.partition_point(|m| m.end <= addr)).filter(|m| m.contains(addr));
+        let region = match mapping {
+            None => String::new(),
+            Some(m) if m.path.starts_with("[stack") => "stack".into(),
+            Some(m) => match m.file_name() {
+                Some(name) => name.to_owned(),
+                None => format!("heap {:X}", m.start),
+            },
+        };
+        Place { module: None, region }
+    }
+}
+
+fn region(module: &Module) -> Region {
+    Region { start: module.base, end: module.base.saturating_add(module.size) }
+}
+
+fn read(memory: &Memory, maps: &[Mapping]) -> Vec<Known> {
+    let mut known: Vec<Known> = modules::list(memory, maps)
+        .into_iter()
+        .map(|module| Known {
+            name: module.name.as_str().into(),
+            sections: if module.kind == ModuleKind::Pe { modules::sections(memory, &module) } else { Vec::new() },
+            module,
+        })
+        .collect();
+    known.sort_by_key(|k| k.module.base);
+    known
+}
+
+fn find(known: &[Known], addr: u64) -> Option<&Known> {
+    let before = known.partition_point(|k| k.module.base <= addr);
+    known[..before].last().filter(|k| addr - k.module.base < k.module.size)
+}
+
+impl Lookup for Places {
+    fn name(&self, name: &str) -> Option<u64> {
+        let look = || {
+            let known = self.known.read().unwrap();
+            let hits = known.iter().map(|k| &k.module).filter(|m| m.name.eq_ignore_ascii_case(name));
+            // One known to the loader takes precedence, as in `modules::find`.
+            hits.min_by_key(|m| !m.in_loader).map(|m| m.base)
+        };
+        look().or_else(|| if self.refresh() { look() } else { None })
+    }
+
+    fn prefix(&self, text: &str) -> Option<(usize, u64)> {
+        let known = self.known.read().unwrap();
+        let starts = |m: &&Module| text.get(..m.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&m.name));
+        let longest = known.iter().map(|k| &k.module).filter(|m| !m.name.is_empty()).filter(starts);
+        longest.max_by_key(|m| (m.name.len(), m.in_loader)).map(|m| (m.name.len(), m.base))
+    }
+
+    fn pointer(&self, addr: u64) -> Option<u64> {
+        match self.bits {
+            Bits::B64 => self.memory.read_u64(addr).ok(),
+            Bits::B32 => self.memory.read_u32(addr).ok().map(u64::from),
+        }
+    }
+}

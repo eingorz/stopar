@@ -12,8 +12,11 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 stopar-core.workspace = true
 stopar-helper.workspace = true
+stopar-table.workspace = true
 stopar-target.workspace = true
 
 [dev-dependencies]

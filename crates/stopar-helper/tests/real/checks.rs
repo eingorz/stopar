@@ -2,7 +2,7 @@
 
 use crate::{
     rig::{self, HELPER, Kind, Options, Platform, Prefix, Rig, Via, tmp},
-    root, scan,
+    root, scan, table,
 };
 use libtest_mimic::Failed;
 use std::{
@@ -500,7 +500,7 @@ pub fn spawn_role(args: &[&str], id: &str) -> (Child, impl Iterator<Item = std::
     spawn_role_in(None, args, id)
 }
 
-fn spawn_role_in(
+pub fn spawn_role_in(
     prefix: Option<&Prefix>,
     args: &[&str],
     id: &str,
@@ -555,6 +555,7 @@ pub fn role(args: &[String]) {
             }
         }
         "scan" => scan::scan_forever(),
+        "freeze" => table::freeze_role(&args[1..]),
         "root" => root::role(&args[1..]),
         other => panic!("unknown role {other}"),
     }

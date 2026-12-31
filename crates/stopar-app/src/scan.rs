@@ -2,6 +2,7 @@
 
 use crate::{
     Error,
+    places::{Place, Places},
     selection::{Rule, Selection},
 };
 use std::{
@@ -18,7 +19,7 @@ use stopar_core::{
     Compare, Control, Disk, Engine, FloatMatch, Kind, Query, Region, Relation, ResultSet, Row, Snapshot, Source, Stats,
     Value, ValueType, merge_regions,
 };
-use stopar_target::{Memory, maps};
+use stopar_target::{Mapping, Memory, maps};
 
 /// Left free on the disk whatever the limit says.
 const DISK_RESERVE: u64 = 1 << 30;
@@ -32,6 +33,8 @@ pub struct Config {
     pub threads: usize,
     /// The helper for processes that can be accessed without a password.
     pub helper: PathBuf,
+    /// How often frozen values are written.
+    pub freeze_interval: Duration,
 }
 
 impl Default for Config {
@@ -44,6 +47,7 @@ impl Default for Config {
             // The other half of the processor stays free for the game.
             threads: thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)),
             helper: stopar_helper::INSTALLED_HELPER.into(),
+            freeze_interval: Duration::from_millis(50),
         }
     }
 }
@@ -76,10 +80,28 @@ pub struct ScanInfo {
     pub results: u64,
     pub self_changing: u64,
     pub hide_self_changing: bool,
+    /// Results in modules, which stay at the same place after a restart of the game.
+    pub in_modules: u64,
+    /// Set while a filter is on.
+    pub filter: Option<FilterInfo>,
+    /// Changes whenever the rows do.
+    pub version: u64,
+    /// Type of the last scan.
+    pub value_type: Option<ValueType>,
+    /// The last step compares snapshots.
+    pub comparison: bool,
     pub can_undo: bool,
     pub snapshots: Vec<SnapshotInfo>,
     pub disk_used: u64,
     pub disk_limit: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FilterInfo {
+    pub found: u64,
+    pub running: bool,
+    /// There may be more than were looked for.
+    pub limited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,7 +116,13 @@ pub struct ResultRow {
     /// Value right now, `None` if it cannot be read any more.
     pub current: Option<Value>,
     pub self_changing: bool,
+    pub place: Place,
+    /// Up to eight bytes in memory right now, for showing the address as other types.
+    pub bytes: Vec<u8>,
 }
+
+/// Most results a filter collects. Nobody reads through more, and they are kept in RAM.
+const FILTER_LIMIT: usize = 100_000;
 
 /// What to try when nothing was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +166,7 @@ struct Step {
     /// `None` once it had to make room for newer results.
     set: Option<ResultSet>,
     previous: Option<ResultSet>,
+    in_modules: u64,
     /// Results of comparing snapshots, which replace those of a scan until undone.
     comparison: bool,
 }
@@ -152,6 +181,28 @@ enum Done {
     Next(Step),
     Marked(ResultSet),
     Snapshot(Group, SystemTime, Snapshot),
+}
+
+/// Results that match a filter, collected in the background.
+struct Filter {
+    control: Arc<Control>,
+    thread: Option<JoinHandle<Vec<Row>>>,
+    rows: Vec<Row>,
+}
+
+impl Filter {
+    fn settle(&mut self) -> bool {
+        let Some(thread) = self.thread.take_if(|t| t.is_finished()) else { return false };
+        self.rows = thread.join().unwrap_or_default();
+        true
+    }
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
+        // It holds only its own references, so there is no need to wait.
+        self.control.cancel();
+    }
 }
 
 struct Job {
@@ -171,6 +222,11 @@ pub(crate) struct Scan {
     selection: Selection,
     job: Option<Job>,
     last: JobState,
+    filter: Option<Filter>,
+    /// Text and "static only", kept for the next results.
+    wanted: (String, bool),
+    places: Option<Arc<Places>>,
+    version: u64,
 }
 
 /// Memory of the running target, limited to what it can read itself.
@@ -188,8 +244,12 @@ impl<'a> Live<'a> {
         if maps.is_empty() {
             return Err(stopar_target::Error::Gone.into());
         }
+        Ok(Self::with(memory, &maps))
+    }
+
+    fn with(memory: &'a Memory, maps: &[Mapping]) -> Self {
         let everything = Selection { writable: Rule::Any, ..Selection::default() };
-        Ok(Self { memory, readable: merge_regions(everything.regions(&maps)) })
+        Self { memory, readable: merge_regions(everything.regions(maps)) }
     }
 
     fn value(&self, row: &Row, value_type: ValueType) -> Option<Value> {
@@ -255,24 +315,81 @@ impl Scan {
             selection: Selection::default(),
             job: None,
             last: JobState::Idle,
+            filter: None,
+            wanted: Default::default(),
+            places: None,
+            version: 0,
         }
     }
 
-    /// Forgets everything, for example when another process is attached.
-    pub fn reset(&mut self) {
+    /// Forgets everything when another process is attached.
+    pub fn reset(&mut self, places: Option<Arc<Places>>) {
         self.cancel();
         self.steps.clear();
         self.snapshots.clear();
         self.hide_self_changing = false;
         self.last = JobState::Idle;
+        self.places = places;
+        self.wanted = Default::default();
+        self.rows_changed();
+    }
+
+    /// Whatever was shown is out of date.
+    fn rows_changed(&mut self) {
+        self.version += 1;
+        self.start_filter();
+    }
+
+    pub fn filter(&mut self, text: &str, static_only: bool) {
+        self.wanted = (text.trim().to_owned(), static_only);
+        self.rows_changed();
+    }
+
+    fn start_filter(&mut self) {
+        self.filter = None;
+        let (text, static_only) = self.wanted.clone();
+        let (Some(set), Some(places)) = (self.current().cloned(), self.places.clone()) else { return };
+        if text.is_empty() && !static_only {
+            return;
+        }
+        let control = Arc::new(Control::default());
+        let (shared, hide) = (control.clone(), self.hide_self_changing);
+        let work = move || {
+            let everything = vec![Region { start: 0, end: u64::MAX }];
+            let regions = if static_only { places.static_regions() } else { everything };
+            // An address is typed with or without 0x, or as the offset in a module.
+            let digits = text.trim_start_matches("0x").to_ascii_uppercase();
+            let (name, offset) = match text.rsplit_once('+') {
+                Some((name, offset)) if !name.is_empty() => (name.trim(), offset.trim().to_ascii_uppercase()),
+                _ => (text.as_str(), String::new()),
+            };
+            let named = if text.is_empty() { Vec::new() } else { places.regions_named(name) };
+            let keep = |row: &Row| {
+                let hex = || format!("{:X}", row.addr);
+                let in_named = || {
+                    let next = named.partition_point(|r| r.end <= row.addr);
+                    named.get(next).is_some_and(|r| r.start <= row.addr)
+                        && (offset.is_empty()
+                            || places.module(row.addr).is_some_and(|(_, at)| format!("{at:X}").starts_with(&offset)))
+                };
+                text.is_empty() || hex().contains(&digits) || row.value.to_string().starts_with(&text) || in_named()
+            };
+            set.filter(&regions, hide, FILTER_LIMIT, &shared, keep).unwrap_or_default()
+        };
+        let thread = thread::Builder::new().name("filter".into()).spawn(work).ok();
+        self.filter = Some(Filter { control, thread, rows: Vec::new() });
     }
 
     /// Takes over the outcome of a finished job.
     pub fn settle(&mut self) {
+        if self.filter.as_mut().is_some_and(Filter::settle) {
+            self.version += 1;
+        }
         let Some(job) = self.job.take_if(|job| job.thread.is_finished()) else { return };
         self.last = match job.thread.join() {
             Ok(Ok((done, summary))) => {
                 self.accept(done);
+                self.rows_changed();
                 JobState::Finished(summary)
             }
             Ok(Err(e)) => JobState::Failed(Arc::new(e)),
@@ -353,6 +470,10 @@ impl Scan {
         Ok(())
     }
 
+    fn modules(&self) -> Vec<Region> {
+        self.places.as_ref().map(|p| p.static_regions()).unwrap_or_default()
+    }
+
     pub fn idle(&self) -> Result<(), Error> {
         if self.job.is_some() { Err(Error::Busy) } else { Ok(()) }
     }
@@ -410,8 +531,10 @@ impl Scan {
         self.idle()?;
         let query = Query::first(value_type, step, &compare, float_match)?;
         let regions = Self::regions(memory, &selection)?;
+        let modules = self.modules();
         self.start(memory, move |engine, live, control| {
             let (set, stats) = engine.first(live, regions, &query, control)?;
+            let in_modules = set.count_in(&modules);
             let mut summary = Summary { results: set.len(), stats, ..Default::default() };
             summary.hint = hint(value_type, step, &selection, &summary);
             let results = set.len();
@@ -422,6 +545,7 @@ impl Scan {
                     set: Some(set),
                     previous: None,
                     comparison: false,
+                    in_modules,
                 }),
                 summary,
             ))
@@ -435,13 +559,15 @@ impl Scan {
         let old = self.results()?;
         let query = Query::next(&old, &compare, float_match)?;
         let (step, selection) = (self.step, self.selection);
+        let modules = self.modules();
         self.start(memory, move |engine, live, control| {
             let (set, stats) = engine.next(live, &old, &query, control)?;
+            let in_modules = set.count_in(&modules);
             let mut summary = Summary { results: set.len(), stats, ..Default::default() };
             summary.hint = hint(old.value_type(), step, &selection, &summary);
             let results = set.len();
             let label = compare.to_string();
-            let step = Step { label, results, set: Some(set), previous: Some(old), comparison: false };
+            let step = Step { label, results, set: Some(set), previous: Some(old), comparison: false, in_modules };
             Ok((Done::Next(step), summary))
         })
     }
@@ -457,6 +583,7 @@ impl Scan {
         }
         self.steps.pop();
         self.last = JobState::Idle;
+        self.rows_changed();
         Ok(())
     }
 
@@ -465,6 +592,7 @@ impl Scan {
         self.steps.clear();
         self.hide_self_changing = false;
         self.last = JobState::Idle;
+        self.rows_changed();
         Ok(())
     }
 
@@ -480,12 +608,14 @@ impl Scan {
 
     pub fn hide_self_changing(&mut self, hide: bool) {
         self.hide_self_changing = hide;
+        self.rows_changed();
     }
 
     pub fn forget_self_changing(&mut self) -> Result<(), Error> {
         self.idle()?;
         let set = self.steps.last_mut().and_then(|s| s.set.as_mut()).ok_or(Error::NoResults)?;
         *set = set.without_marks();
+        self.rows_changed();
         Ok(())
     }
 
@@ -525,9 +655,11 @@ impl Scan {
             Relation::Higher => "Snapshots, higher after",
             Relation::Lower => "Snapshots, lower after",
         };
+        let modules = self.modules();
         self.start(memory, move |engine, _, control| {
             let found = engine.compare(&before, &after, value_type, step, relation, control)?;
             let results = found.after.len();
+            let in_modules = found.after.count_in(&modules);
             let summary = Summary { results, unstable: found.unstable, ..Default::default() };
             let step = Step {
                 label: label.into(),
@@ -535,6 +667,7 @@ impl Scan {
                 set: Some(found.after),
                 previous: Some(found.before),
                 comparison: true,
+                in_modules,
             };
             Ok((Done::Next(step), summary))
         })
@@ -548,6 +681,15 @@ impl Scan {
             results: last.map_or(0, |s| s.results),
             self_changing: self.current().map_or(0, ResultSet::self_changing),
             hide_self_changing: self.hide_self_changing,
+            in_modules: last.map_or(0, |s| s.in_modules),
+            filter: self.filter.as_ref().map(|f| FilterInfo {
+                found: f.rows.len() as u64,
+                running: f.thread.is_some(),
+                limited: f.rows.len() == FILTER_LIMIT,
+            }),
+            version: self.version,
+            value_type: self.current().map(ResultSet::value_type),
+            comparison: last.is_some_and(|s| s.comparison),
             can_undo: earlier.unwrap_or(last.is_some_and(|s| s.comparison)),
             snapshots: self.snapshots.iter().map(|s| s.info.clone()).collect(),
             disk_used: self.engine.disk.used(),
@@ -555,24 +697,51 @@ impl Scan {
         }
     }
 
+    /// For each address its values in all snapshots.
+    pub fn snapshot_values(&self, addresses: &[u64], kind: Kind) -> Vec<Vec<Option<String>>> {
+        let mut out = vec![Vec::new(); addresses.len()];
+        for taken in &self.snapshots {
+            for (row, bytes) in out.iter_mut().zip(taken.snapshot.read(addresses, kind.size())) {
+                row.push(bytes.map(|b| kind.decode(&b).to_string()));
+            }
+        }
+        out
+    }
+
     /// Rows with their values now. Only the visible ones are read.
-    pub fn rows(&self, memory: &Memory, offset: u64, limit: usize) -> Vec<ResultRow> {
+    pub fn rows(
+        &self,
+        memory: &Memory,
+        places: &Places,
+        maps: &[Mapping],
+        offset: u64,
+        limit: usize,
+    ) -> Vec<ResultRow> {
         let Some(set) = self.current() else { return Vec::new() };
         // The rows can be shown even when the program has ended.
-        let live = Live::new(memory).ok();
-        let rows = set.rows(self.hide_self_changing, offset, limit);
+        let live = Live::with(memory, maps);
+        let rows = match &self.filter {
+            Some(filter) => filter.rows.iter().skip(offset as usize).take(limit).cloned().collect(),
+            None => set.rows(self.hide_self_changing, offset, limit),
+        };
         let previous = self.steps.last().and_then(|s| s.previous.as_ref());
         let previous = previous.map_or_else(|| vec![None; rows.len()], |p| p.values_at(&rows));
-        let now = |row: &Row| live.as_ref()?.value(row, set.value_type());
         rows.into_iter()
             .zip(previous)
-            .map(|(row, previous)| ResultRow {
-                addr: row.addr,
-                kind: row.kind,
-                current: now(&row),
-                value: row.value,
-                previous,
-                self_changing: row.self_changing,
+            .map(|(row, previous)| {
+                let mut bytes = vec![0; 8];
+                let readable = live.read(row.addr, &mut bytes);
+                bytes.truncate(readable);
+                ResultRow {
+                    addr: row.addr,
+                    kind: row.kind,
+                    current: live.value(&row, set.value_type()),
+                    value: row.value,
+                    previous,
+                    self_changing: row.self_changing,
+                    place: places.place(row.addr, maps),
+                    bytes,
+                }
             })
             .collect()
     }
