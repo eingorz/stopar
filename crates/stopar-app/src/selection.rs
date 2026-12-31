@@ -47,7 +47,7 @@ impl Selection {
 }
 
 /// Mapped registers and buffers of a graphics card. Reading them may have side effects.
-fn is_device(m: &Mapping) -> bool {
+pub(crate) fn is_device(m: &Mapping) -> bool {
     m.path.starts_with("/dev/") && !m.path.starts_with("/dev/shm/") && !m.path.starts_with("/dev/zero")
 }
 

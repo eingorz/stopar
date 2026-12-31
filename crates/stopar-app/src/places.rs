@@ -89,6 +89,11 @@ impl Places {
         find(&known, addr).map(|k| (k.name.clone(), addr - k.module.base))
     }
 
+    /// Bitness of the module at the address.
+    pub fn bits_of(&self, addr: u64) -> Option<Bits> {
+        find(&self.known.read().unwrap(), addr).map(|k| k.module.bits)
+    }
+
     /// `maps` are passed in, so that many places need them only once.
     pub fn place(&self, addr: u64, maps: &[Mapping]) -> Place {
         let known = self.known.read().unwrap();

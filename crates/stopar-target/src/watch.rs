@@ -193,7 +193,7 @@ const DATA_HEAD: usize = 1024;
 const DATA_TAIL: usize = 1032;
 const PAGE: usize = 4096;
 /// Pages of data in each buffer, less where locked memory is limited.
-const PAGES: usize = 32;
+const PAGES: usize = 16;
 /// Hits after which the reader wakes up before its time.
 const WAKE_AFTER: usize = 50;
 /// Words of a hit: header, IP, TID, ID, kind of registers, registers, and the stack between its sizes.

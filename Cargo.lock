@@ -6852,6 +6852,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "stopar-asm",
  "stopar-core",
  "stopar-helper",
  "stopar-table",

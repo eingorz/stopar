@@ -5,43 +5,64 @@
 //! [`Command::WaitJob`] tells how far it is. The game is never stopped.
 
 mod freeze;
+mod memory;
 mod places;
 mod pointers;
 mod scan;
 mod selection;
 pub mod settings;
 mod table;
+mod watch;
 mod worker;
 
+pub use memory::{BytesView, CodeLine, CodeView, Operand};
 pub use places::Place;
 pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, PathsInfo, Suggestion};
 pub use scan::{Config, FilterInfo, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
 pub use selection::{Rule, Selection};
 pub use settings::Settings;
+pub use stopar_asm::Flow;
 pub use stopar_core as core;
 pub use stopar_table::{self as cheat_table, Entry, EntryKind, Fields, Key, Style, ValueKind};
+pub use stopar_target::watch::Access as Watching;
 pub use stopar_target::{Access, Bits, Details, Runtime, process::Role};
 pub use table::{EntryValue, Live, TableInfo, unsupported};
+pub use watch::{LastOffset, WatchInfo, WatchRow, WatchState};
 pub use worker::Worker;
 
 use freeze::Freezer;
+use memory::{Mapped, Notes, Seen};
 use places::Places;
 use pointers::{Game, Pointers};
 use scan::Scan;
 use std::{
+    collections::HashMap,
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
 use stopar_core::{Compare, FloatMatch, InputError, Kind, Relation, ValueType};
-use stopar_helper::{Client, protocol::FailKind};
+use stopar_helper::{
+    Client,
+    protocol::{FailKind, MAX_PATCH},
+};
 use stopar_table::AddressError;
-use stopar_target::{Mapping, Memory, Module, Process, anticheat, maps, modules, process};
+use stopar_target::{Mapping, Memory, Module, Process, anticheat, maps, modules, process, watch::Refused};
 use table::OpenTable;
+use watch::Watches;
+
+/// Most bytes of code that can be changed at once.
+pub const MAX_CODE: usize = MAX_PATCH;
 
 /// The memory map of a game can have thousands of lines, so visible values share one for a while.
 const MAPS_FOR: Duration = Duration::from_millis(250);
+/// Names of the address table for the disassembly. Finding them follows pointers, so not each time.
+const LABELS_FOR: Duration = Duration::from_secs(1);
+/// Most entries of the table whose addresses are looked up as names.
+const MAX_NAMES: usize = 2000;
+/// How long to wait for threads of the game to leave code that is to be changed.
+const LEAVE_CODE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -88,10 +109,47 @@ pub enum Command {
         addr: u64,
         len: usize,
     },
+    /// Writes bytes. Where the game has code, the helper does it while the game stands still, at most
+    /// [`MAX_CODE`] bytes at once; they are taken back when Stopar ends.
     WriteMemory {
         addr: u64,
         bytes: Vec<u8>,
     },
+    /// Instructions around an address: so many before the one that starts there, and after it.
+    Disassemble {
+        addr: u64,
+        before: usize,
+        after: usize,
+    },
+    /// Instructions that bytes would be at an address, without writing them.
+    PreviewCode {
+        addr: u64,
+        bytes: Vec<u8>,
+    },
+    /// Bytes for display; what cannot be read is marked.
+    ViewMemory {
+        addr: u64,
+        len: usize,
+    },
+    /// Finds instructions that write to the address, or that work with it at all. Of a long value, the first
+    /// 8 bytes are watched. The processor can watch four aligned places at once.
+    Watch {
+        addr: u64,
+        len: usize,
+        access: Watching,
+        /// What the value is, for example the name of its entry.
+        name: String,
+    },
+    /// Stops counting. What was found stays.
+    StopWatch {
+        id: u32,
+    },
+    /// Stops and throws away what was found.
+    ForgetWatch {
+        id: u32,
+    },
+    /// All searches with the instructions they have found.
+    Watches,
     /// Writes a value as typed.
     WriteValue {
         addr: u64,
@@ -314,6 +372,10 @@ pub enum Reply {
     },
     Modules(Vec<Module>),
     Bytes(Vec<u8>),
+    Code(CodeView),
+    Memory(BytesView),
+    Watching(u32),
+    Watches(Vec<WatchInfo>),
     Scan(ScanInfo),
     Results(Vec<ResultRow>),
     Job(JobState),
@@ -397,6 +459,22 @@ pub enum Error {
     OtherProgram,
     Address(AddressError),
     Table(stopar_table::Error),
+    /// Bytes there are changed already; that has to be undone first.
+    AlreadyPatched {
+        addr: u64,
+    },
+    /// More code than can be changed at once.
+    TooMuchCode,
+    /// A value in code cannot be kept by writing it again and again.
+    FrozenCode,
+    /// The program that changes code is missing.
+    NoHelper(PathBuf),
+    /// Stopar itself uses the watchpoints of the processor.
+    NoWatchpoint {
+        used: usize,
+        wanted: usize,
+    },
+    Watch(Refused),
     /// A bug in Stopar.
     Internal,
     Scan(stopar_core::Error),
@@ -416,6 +494,12 @@ impl From<stopar_target::Error> for Error {
 impl From<stopar_helper::Error> for Error {
     fn from(e: stopar_helper::Error) -> Self {
         if e.is(FailKind::Permission) { Error::NeedsHelper } else { Error::Helper(e) }
+    }
+}
+
+impl From<Refused> for Error {
+    fn from(e: Refused) -> Self {
+        Error::Watch(e)
     }
 }
 
@@ -469,6 +553,29 @@ impl fmt::Display for Error {
             Error::OtherProgram => write!(f, "the paths belong to another program"),
             Error::Address(e) => write!(f, "{e}"),
             Error::Table(e) => write!(f, "{e}"),
+            Error::AlreadyPatched { addr } => {
+                write!(f, "code at {addr:X} is already changed, take that back with Ctrl Z first")
+            }
+            Error::TooMuchCode => write!(f, "at most {MAX_CODE} bytes of code can be changed at once"),
+            Error::FrozenCode => {
+                write!(f, "this address is in the code of the game, so it can be changed but not frozen")
+            }
+            Error::NoHelper(path) => write!(
+                f,
+                "changing code needs the program stopar-helper, which is not at {}. Build it with \
+                 cargo build --release",
+                path.display()
+            ),
+            Error::NoWatchpoint { used: 0, wanted } => write!(
+                f,
+                "a value at this address needs {wanted} watchpoints because it is not aligned, and the processor \
+                 has only 4"
+            ),
+            Error::NoWatchpoint { used, .. } => write!(
+                f,
+                "the processor has 4 watchpoints and {used} of them are used by other searches, stop one of them first"
+            ),
+            Error::Watch(e) => write!(f, "{e}"),
             Error::Internal => write!(f, "this failed because of a bug in Stopar"),
             Error::Scan(e) => write!(f, "{e}"),
             Error::Target(e) => write!(f, "{e}"),
@@ -485,11 +592,14 @@ pub struct HistoryEntry {
     pub addr: u64,
     pub before: Vec<u8>,
     pub after: Vec<u8>,
+    /// Code changed by the helper, under this number.
+    pub patch: Option<u32>,
 }
 
 pub struct Session {
     // Dropped first, which stops a running scan.
     scan: Scan,
+    watches: Watches,
     pointers: Pointers,
     helper_path: PathBuf,
     target: Option<Target>,
@@ -500,6 +610,8 @@ pub struct Session {
     clock: u64,
     table: OpenTable,
     freeze_interval: Duration,
+    seen: Seen,
+    labels: Option<(Instant, u64, HashMap<u64, String>)>,
 }
 
 struct Target {
@@ -510,6 +622,20 @@ struct Target {
     details: Arc<Details>,
     bits: Bits,
     maps: (Instant, Arc<Vec<Mapping>>),
+}
+
+/// The target as a view of its memory needs it.
+struct Opened {
+    memory: Arc<Memory>,
+    places: Arc<Places>,
+    maps: Arc<Vec<Mapping>>,
+    bits: Bits,
+}
+
+impl Opened {
+    fn view(&self) -> Mapped<'_> {
+        Mapped { memory: &self.memory, maps: &self.maps, places: &self.places, bits: self.bits }
+    }
 }
 
 impl Target {
@@ -582,6 +708,9 @@ impl Session {
             written: Vec::new(),
             clock: 0,
             table: OpenTable::default(),
+            watches: Watches::default(),
+            seen: Seen::default(),
+            labels: None,
         }
     }
 
@@ -623,10 +752,46 @@ impl Session {
                 Ok(Reply::Modules(modules::list(memory, &maps::read(memory.pid())?)))
             }
             Command::ReadMemory { addr, len } => Ok(Reply::Bytes(self.memory()?.read_vec(addr, len)?)),
-            Command::WriteMemory { addr, bytes } => self.write(origin, addr, bytes),
+            Command::WriteMemory { addr, bytes } => {
+                if self.is_code(addr, bytes.len(), true)? {
+                    return self.write_code(origin, addr, bytes);
+                }
+                self.write(origin, addr, bytes)
+            }
             Command::WriteValue { addr, kind, text } => {
                 let now = self.read_value(addr, kind)?;
-                self.write(origin, addr, kind.parse(&text, Style::default(), &now)?)
+                self.write_value(origin, addr, kind.parse(&text, Style::default(), &now)?)
+            }
+            Command::Disassemble { addr, before, after } => {
+                let notes = self.notes();
+                Ok(Reply::Code(self.mapped()?.view().code(addr, before, after, &notes)))
+            }
+            Command::PreviewCode { addr, bytes } => {
+                let lines = self.mapped()?.view().preview(addr, &bytes);
+                Ok(Reply::Code(CodeView { lines, at: 0 }))
+            }
+            Command::ViewMemory { addr, len } => {
+                let mapped = self.mapped()?;
+                let view = self.seen.view(&mapped.view(), addr, len);
+                Ok(Reply::Memory(view))
+            }
+            Command::Watch { addr, len, access, name } => {
+                let memory = self.memory()?.clone();
+                self.watches.start(&memory, addr, len, access, name).map(Reply::Watching)
+            }
+            Command::StopWatch { id } => {
+                self.watches.stop(id);
+                Ok(Reply::Done)
+            }
+            Command::ForgetWatch { id } => {
+                self.watches.forget(id);
+                Ok(Reply::Done)
+            }
+            Command::Watches if self.watches.is_empty() => Ok(Reply::Watches(Vec::new())),
+            Command::Watches => {
+                let notes = Notes { labels: self.labels(), ..Notes::default() };
+                let mapped = self.mapped()?;
+                Ok(Reply::Watches(self.watches.info(&mapped.view(), &notes)))
             }
             Command::Undo => self.undo(false).map(|_| Reply::Done),
             Command::UndoAnyway => self.undo(true).map(Reply::Undone),
@@ -720,7 +885,7 @@ impl Session {
                 let style = entry.style;
                 let addr = self.entry_address(key)?;
                 let now = self.read_value(addr, kind)?;
-                self.write(origin, addr, kind.parse(&text, style, &now)?)
+                self.write_value(origin, addr, kind.parse(&text, style, &now)?)
             }
             Command::Freeze { key, on: false } => {
                 if let Some(target) = &self.target {
@@ -730,7 +895,11 @@ impl Session {
             }
             Command::Freeze { key, on: true } => {
                 let (kind, _) = self.table.kind_of(key).ok_or(stopar_table::Error::NoEntry)?;
-                let bytes = self.read_value(self.entry_address(key)?, kind)?;
+                let addr = self.entry_address(key)?;
+                if self.is_code(addr, kind.size(), false)? {
+                    return Err(Error::FrozenCode);
+                }
+                let bytes = self.read_value(addr, kind)?;
                 let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
                 target.freezer.freeze(key, path, kind, bytes);
@@ -849,8 +1018,10 @@ impl Session {
         let bits = modules::target_bits(&memory, &maps)?;
         let details = Process::read(memory.pid()).as_ref().and_then(Details::of);
         let details = Arc::new(details.ok_or(stopar_target::Error::Gone)?);
+        self.watches.clear();
         self.history.clear();
         self.written.clear();
+        (self.seen, self.labels) = (Seen::default(), None);
         self.table.forget_values();
         let memory = Arc::new(memory);
         let places = Arc::new(Places::new(memory.clone(), bits, &maps));
@@ -890,15 +1061,134 @@ impl Session {
             target.memory.write(addr, &bytes)?;
             Ok(before)
         })?;
-        self.history.push(HistoryEntry { origin, addr, before, after: bytes });
+        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch: None });
+        Ok(Reply::Done)
+    }
+
+    fn remember(&mut self, entry: HistoryEntry) {
+        self.history.push(entry);
         let now = self.tick();
         self.written.push(now);
+    }
+
+    /// Whether the bytes are code. A value may also lie in memory that is both code and data, which some
+    /// games use for everything.
+    fn is_code(&mut self, addr: u64, len: usize, all: bool) -> Result<bool, Error> {
+        let maps = self.target.as_mut().ok_or(Error::NotAttached)?.maps();
+        let end = addr.saturating_add(len as u64);
+        let code = |m: &Mapping| m.exec && (all || !m.write);
+        Ok(maps.iter().any(|m| m.start < end && addr < m.end && code(m)))
+    }
+
+    fn write_value(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
+        if self.is_code(addr, bytes.len(), false)? {
+            return self.write_code(origin, addr, bytes);
+        }
+        self.write(origin, addr, bytes)
+    }
+
+    /// The helper stops all threads, checks that none stands in the middle and that the bytes are the expected
+    /// ones, and takes the change back when Stopar ends, even after a crash.
+    fn write_code(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
+        if origin != Origin::User {
+            return Err(Error::UserOnly);
+        }
+        if bytes.is_empty() {
+            return Ok(Reply::Done);
+        }
+        if bytes.len() > MAX_CODE {
+            return Err(Error::TooMuchCode);
+        }
+        let range = addr..addr.saturating_add(bytes.len() as u64);
+        if self.patched().iter().any(|p| p.start < range.end && range.start < p.end) {
+            return Err(Error::AlreadyPatched { addr });
+        }
+        let before = self.memory()?.read_vec(addr, bytes.len())?;
+        if before == bytes {
+            return Ok(Reply::Done);
+        }
+        let pid = self.memory()?.pid();
+        if self.helper.is_none() {
+            if !self.helper_path.is_file() {
+                return Err(Error::NoHelper(self.helper_path.clone()));
+            }
+            self.helper = Some(open_with_helper(&self.helper_path, pid, false)?.1);
+        }
+        let client = self.helper.as_mut().ok_or(Error::Internal)?;
+        let deadline = Instant::now() + LEAVE_CODE;
+        let result = loop {
+            match client.patch(addr, &before, &bytes, &[]) {
+                Err(e) if e.is(FailKind::Busy) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                result => break result,
+            }
+        };
+        let patch = Some(result.map_err(|e| self.helper_failed(e))?);
+        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch });
         Ok(Reply::Done)
+    }
+
+    /// After its crash everything the helper changed is as before, so there is nothing to undo.
+    fn helper_failed(&mut self, e: stopar_helper::Error) -> Error {
+        if !matches!(e, stopar_helper::Error::Failed { .. }) {
+            self.helper = None;
+            let mut keep = self.history.iter().map(|h| h.patch.is_none());
+            self.written.retain(|_| keep.next().unwrap_or(true));
+            self.history.retain(|h| h.patch.is_none());
+        }
+        e.into()
+    }
+
+    fn patched(&self) -> Vec<std::ops::Range<u64>> {
+        let changed = self.history.iter().filter(|h| h.patch.is_some());
+        changed.map(|h| h.addr..h.addr.saturating_add(h.after.len() as u64)).collect()
+    }
+
+    fn mapped(&mut self) -> Result<Opened, Error> {
+        let target = self.target.as_mut().ok_or(Error::NotAttached)?;
+        let maps = target.maps();
+        Ok(Opened { memory: target.memory.clone(), places: target.places.clone(), maps, bits: target.bits })
+    }
+
+    /// Names of the address table by address.
+    fn labels(&mut self) -> HashMap<u64, String> {
+        let version = self.table.info().version;
+        if let Some((read, of, labels)) = &self.labels
+            && *of == version
+            && read.elapsed() < LABELS_FOR
+        {
+            return labels.clone();
+        }
+        let labels: HashMap<u64, String> = self.names().into_iter().rev().collect();
+        self.labels = Some((Instant::now(), version, labels.clone()));
+        labels
+    }
+
+    fn names(&self) -> Vec<(u64, String)> {
+        let Some(target) = &self.target else { return Vec::new() };
+        let entries = self.table.table.entries().iter().filter(|e| matches!(e.kind, EntryKind::Value(_)));
+        let named = |e: &Entry| {
+            let addr = freeze::follow(&self.table.path_of(e.key)?, &target.places).ok()?;
+            Some((addr, e.description.clone()))
+        };
+        entries.take(MAX_NAMES).filter_map(named).collect()
+    }
+
+    fn notes(&mut self) -> Notes {
+        Notes { labels: self.labels(), hits: self.watches.notes(), patched: self.patched() }
     }
 
     fn undo(&mut self, anyway: bool) -> Result<Undone, Error> {
         let entry = self.history.last().ok_or(Error::NothingToUndo)?;
         let addr = entry.addr;
+        if let Some(patch) = entry.patch {
+            let client = self.helper.as_mut().ok_or(Error::Internal)?;
+            client.revert(patch).map_err(|e| self.helper_failed(e))?;
+            self.history.pop();
+            self.written.pop();
+            return Ok(Undone::Write { addr });
+        }
         let target = self.target()?;
         target.freezer.change(addr, &entry.before, || {
             if !anyway && target.memory.read_vec(addr, entry.after.len())? != entry.after {
@@ -972,6 +1262,7 @@ impl Session {
 
     fn inspect(&mut self, addr: u64, kind: ValueKind) -> Result<Inspected, Error> {
         const AROUND: i64 = 4;
+        let names = self.names();
         let target = self.target.as_mut().ok_or(Error::NotAttached)?;
         let maps = target.maps();
         let mut values = Vec::new();
@@ -989,16 +1280,11 @@ impl Session {
             ValueKind::Number(kind) => ValueKind::Number(kind),
             _ => ValueKind::Number(Kind::Bytes4),
         };
-        let names = self.table.table.entries().iter().filter(|e| matches!(e.kind, EntryKind::Value(_)));
-        let names: Vec<(u64, &str)> = names
-            .take(2000)
-            .filter_map(|e| Some((freeze::follow(&self.table.path_of(e.key)?, &target.places).ok()?, &*e.description)))
-            .collect();
         let near = |i: i64| {
             let distance = i * step.size() as i64;
             let at = addr.checked_add_signed(distance)?;
             let value = target.read(&maps, at, step.size()).map(|b| step.show(&b, Style::default()));
-            let name = names.iter().find(|(a, _)| *a == at).map(|(_, name)| (*name).to_owned());
+            let name = names.iter().find(|(a, _)| *a == at).map(|(_, name)| name.clone());
             Some((distance, value, name))
         };
         let nearby = (-AROUND..=AROUND).filter_map(near).collect();

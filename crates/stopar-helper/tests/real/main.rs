@@ -8,6 +8,7 @@ mod rig;
 mod root;
 mod scan;
 mod table;
+mod watch;
 
 use libtest_mimic::{Arguments, Failed, Trial};
 use rig::{Kind, Platform};
@@ -16,7 +17,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
     thread,
 };
-use stopar_target::watch;
+use stopar_target::watch as watchpoint;
 
 type Check = fn(Kind) -> Result<(), Failed>;
 
@@ -53,7 +54,7 @@ fn trials() -> Vec<Trial> {
     let namespace =
         || Command::new("unshare").args(["--user", "--map-current-user", "true"]).stderr(Stdio::null()).status();
     let unshare = (!namespace().is_ok_and(|s| s.success())).then(|| "user namespaces are not available".to_owned());
-    let perf = watch::check().err().map(|e| format!("no watchpoints: {e}"));
+    let perf = watchpoint::check().err().map(|e| format!("no watchpoints: {e}"));
     let password = env::var_os("STOPAR_TEST_PKEXEC").is_none();
     let password = password.then(|| "needs a password, STOPAR_TEST_PKEXEC=1".to_owned());
 
@@ -87,6 +88,13 @@ fn trials() -> Vec<Trial> {
         each("table_killed_releases_frozen_values", &None, table::killed_releases_frozen_values);
         each("pointers_last_after_restarts", &None, pointers::last_after_restarts);
         each("worker_describes_and_attaches", &None, table::worker_describes_and_attaches);
+        each("watch_finds_instructions", &perf, watch::finds_instructions);
+        each("watch_survives_a_flood", &perf, watch::survives_a_flood);
+        each("watch_killed_leaves_nothing", &perf, watch::killed_leaves_nothing);
+        each("watch_ends_with_the_game", &perf, watch::ends_with_the_game);
+        each("watch_narrows_the_pointer_scan", &perf, watch::narrows_the_pointer_scan);
+        each("memory_shows_code_and_bytes", &None, watch::shows_memory);
+        each("memory_changes_code", if proton { &None } else { &unshare }, watch::changes_code);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);
         }

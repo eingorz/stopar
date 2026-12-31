@@ -113,9 +113,8 @@ struct Hit {
 }
 
 fn hit(before: &[u8], registers: &[(usize, u64)]) -> Hit {
-    let mut all = Registers::default();
     // Elsewhere, so that nothing fits by chance.
-    all.general = [0x5500_0000_0000; 16];
+    let mut all = Registers { general: [0x5500_0000_0000; 16], flags: 0 };
     registers.iter().for_each(|(i, value)| all.general[*i] = *value);
     Hit { before: before.into(), after: vec![0x90; 16], registers: all, stack: vec![], writes: true, bits: Bits::B64 }
 }

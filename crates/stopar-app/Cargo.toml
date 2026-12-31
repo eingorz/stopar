@@ -14,6 +14,7 @@ workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+stopar-asm.workspace = true
 stopar-core.workspace = true
 stopar-helper.workspace = true
 stopar-table.workspace = true

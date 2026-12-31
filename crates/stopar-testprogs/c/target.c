@@ -88,6 +88,36 @@ __asm__(
 extern void apply_damage(volatile int *hp, int amount);
 extern char hook_site[];
 
+/* Known accesses for watchpoints. Each instruction has a name, and each thread runs it a known number of
+ * times and then ends at once. */
+enum { WRITES = 30, READS = 20, ADDS = 10, COPIES = 3, POKERS = 3 };
+#define SITE(name) ".globl " SYM(name) "\n" SYM(name) ":\n"
+extern char poke_write[], poke_read[], poke_add[], poke_copy[], poke_call[];
+static volatile int g_poked[16] __attribute__((aligned(64)));
+static int g_source[16];
+static volatile int g_pokers;
+static void nothing(void) {}
+static void (*volatile g_call)(void) = nothing;
+
+__attribute__((noinline, noclone)) static void poke(volatile int *at) {
+    int i, value;
+    for (i = 0; i < WRITES; i++) __asm__ volatile(SITE(poke_write) "movl %1, (%0)\n" : : "r"(at), "r"(i) : "memory");
+    for (i = 0; i < READS; i++) __asm__ volatile(SITE(poke_read) "movl (%1), %0\n" : "=r"(value) : "r"(at) : "memory");
+    for (i = 0; i < ADDS; i++) __asm__ volatile(SITE(poke_add) "lock addl $1, (%0)\n" : : "r"(at) : "memory", "cc");
+    for (i = 0; i < COPIES; i++) {
+        void *to = (void *)(at - 4), *from = g_source;
+        size_t count = sizeof(g_source) / 2;
+        __asm__ volatile(SITE(poke_copy) "rep movsb\n" : "+D"(to), "+S"(from), "+c"(count) : : "memory");
+    }
+}
+
+THREAD(poke_thread) {
+    (void)arg;
+    poke(&g_poked[4]);
+    __sync_fetch_and_add(&g_pokers, 1);
+    return 0;
+}
+
 struct inner { char pad[0x2c]; int hp; };
 struct outer { char pad[0x18]; struct inner *inner; };
 
@@ -100,6 +130,9 @@ static volatile u64 g_scratch = 0x1122334455667788ULL;
 static struct outer *volatile g_chain;
 static volatile int g_hot_hp;
 static volatile u64 g_hot_ticks;
+/* The busy thread works with g_hot_hp only once in so many rounds, otherwise with g_hot_other. */
+static volatile int g_hot_every = 1;
+static volatile int g_hot_other;
 /* A Sleep that ended too early: a sign of a badly restored syscall. */
 static volatile u64 g_early_sleeps;
 static volatile u64 g_sleeps;
@@ -117,7 +150,7 @@ static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' 
 static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
 static volatile int g_action;
 static volatile int g_actions;
-enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4 };
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5 };
 static char **g_argv;
 
 /* Four pages, the last one read-only. An int crosses the border of the first two pages and
@@ -233,6 +266,15 @@ static void act(void) {
             player->health_int -= 13;
             *g_shown_health = player->health;
         }
+    } else if (action == POKE) {
+        int i;
+        poke(&g_poked[4]);
+        __asm__ volatile(SITE(poke_call) "call *%0\n" : : "m"(g_call) : "memory", "cc", "ax", "cx", "dx"
+#ifdef __x86_64__
+            , "r8", "r9", "r10", "r11"
+#endif
+        );
+        for (i = 0; i < POKERS; i++) SPAWN(poke_thread);
     } else if (action == FREE_MEMORY && g_doomed) {
         free_pages(g_doomed, PAGE);
         g_doomed = NULL;
@@ -268,9 +310,12 @@ static void fill(char *start, size_t size) {
 }
 
 THREAD(hot_thread) {
+    int round = 0;
     (void)arg;
     for (;;) {
-        apply_damage(&g_hot_hp, 1);
+        int now = ++round >= g_hot_every;
+        apply_damage(now ? &g_hot_hp : &g_hot_other, 1);
+        if (now) round = 0;
         g_hot_ticks++;
     }
     return 0;
@@ -338,6 +383,10 @@ int main(int argc, char **argv) {
            addr(&g_byte), addr(&g_short), addr(&g_long), addr(&g_double), addr(&g_health), addr(&g_health_int),
            addr(g_name), addr(g_wide_name), addr(g_bytes), addr(&g_action), addr(&g_actions), addr(g_arena),
            addr(g_doomed));
+    fprintf(report, "hot_hp=%llx hot_every=%llx poked=%llx pokers=%llx call=%llx poke_write=%llx poke_read=%llx poke_add=%llx "
+           "poke_copy=%llx poke_call=%llx ",
+           addr(&g_hot_hp), addr(&g_hot_every), addr(&g_poked[4]), addr(&g_pokers), addr(&g_call), addr(poke_write), addr(poke_read),
+           addr(poke_add), addr(poke_copy), addr(poke_call));
     fprintf(report, "player_health=%llx shown_health=%llx world=%llx engine=%llx object=%llx .\n",
            addr(world ? &g_world->level->player->health : NULL), addr(g_shown_health), addr(&g_world),
            addr(&g_engine), addr(graph ? &g_objects[(size_t)graph * 700].data[4] : NULL));
