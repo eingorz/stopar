@@ -86,12 +86,35 @@ pub fn allocate(target: &Target, gate: u64, function: u64, size: u64) -> Result<
 /// An address where a thread goes on that was replaced: where it is stored, the new one and the old one.
 type Waiting = (u64, u32, u32);
 
+/// Threads that wait in Wine may still be set to go on in the gate, if an earlier helper has crashed before it put
+/// their addresses back. Each entry of the gate holds the right one.
+fn take_back(mem: &Memory, gate: u64, threads: &[(i32, libc::user_regs_struct)]) -> Result<()> {
+    for saved in threads.iter().filter_map(|(_, regs)| stacks::waits_in_wine32(mem, regs)) {
+        if let Some(back) = goes_back_to(mem, gate, saved.eip.into()) {
+            mem.write(saved.eip_at, &back.to_le_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Where an entry of the gate leads in the end. `None` if this is no entry.
+fn goes_back_to(mem: &Memory, gate: u64, entry: u64) -> Option<u32> {
+    let offset = entry.checked_sub(gate + ENTRIES)?;
+    if !offset.is_multiple_of(ENTRY) || offset / ENTRY >= MAX_ENTRIES as u64 {
+        return None;
+    }
+    // push back; jmp gate
+    let code: [u8; ENTRY as usize] = mem.read_array(entry).ok()?;
+    (code[0] == 0x68 && code[5] == 0xe9).then(|| u32::from_le_bytes([code[1], code[2], code[3], code[4]]))
+}
+
 fn send_threads(target: &Target, gate: u64, function: u64, size: u64) -> Result<Vec<Waiting>> {
     let mem = &target.mem;
     let page = gate..gate + 0x1000;
     let deadline = Instant::now() + TIMEOUT;
     loop {
         let stopped = target.stop()?;
+        take_back(mem, gate, &stopped.registers())?;
         // A thread sent there before may still be on its way back.
         if stopped.uses(mem, &[], std::slice::from_ref(&page)) {
             drop(stopped);
@@ -174,4 +197,25 @@ fn write_gate(mem: &Memory, gate: u64, function: u64, size: u64, back: &[u32]) -
     mem.write(gate + STATE, &[0; STATE_SIZE])?;
     mem.write(gate + MARK.0, &MARK.1)?;
     Ok(mem.write(gate, &code)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entries_of_the_gate_know_the_way_back() {
+        // Entries are written for a gate below 4 GB; only their distance matters here.
+        let page = vec![0u8; 0x3000];
+        let gate = (page.as_ptr() as u64).next_multiple_of(0x1000);
+        let mem = Memory::open(std::process::id() as i32).unwrap();
+        write_gate(&mem, gate, 0x7bc0_1000, 0x10_0000, &[0x40_1234, 0x40_5678]).unwrap();
+        let entry = |i: u64| gate + ENTRIES + i * ENTRY;
+        assert_eq!(goes_back_to(&mem, gate, entry(0)), Some(0x40_1234));
+        assert_eq!(goes_back_to(&mem, gate, entry(1)), Some(0x40_5678));
+        for other in [entry(2), entry(0) + 1, gate, gate - 0x10, entry(MAX_ENTRIES as u64), 0, u64::MAX] {
+            assert_eq!(goes_back_to(&mem, gate, other), None, "{other:x}");
+        }
+        std::hint::black_box(&page);
+    }
 }

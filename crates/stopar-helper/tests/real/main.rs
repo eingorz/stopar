@@ -137,7 +137,8 @@ fn trials() -> Vec<Trial> {
         }
         let wine32 = kind.platform == Platform::Wine && kind.bits == 32;
         for stage in checks::STAGES.into_iter().chain(checks::WINE_STAGES.into_iter().filter(|_| wine32)) {
-            let reason = kind.missing().or(faults.clone());
+            let other = checks::WINE_STAGES.contains(&stage).then(|| unshare.clone()).flatten();
+            let reason = kind.missing().or(faults.clone()).or(other);
             add(
                 format!("{}::kill_during::{stage}", kind.name()),
                 reason,
@@ -145,7 +146,7 @@ fn trials() -> Vec<Trial> {
             );
         }
         for stage in checks::WINE_STAGES.into_iter().filter(|_| wine32) {
-            let reason = kind.missing().or(faults.clone());
+            let reason = kind.missing().or(faults.clone()).or(unshare.clone());
             let run = Box::new(move || checks::kill_during_sleep(kind, stage));
             add(format!("{}::kill_in_sleep_during::{stage}", kind.name()), reason, run);
         }

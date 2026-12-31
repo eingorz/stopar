@@ -7,11 +7,12 @@ use crate::{
     wine,
 };
 use std::{
+    iter,
     ops::Range,
     time::{Duration, Instant},
 };
 use stopar_helper::protocol::FailKind;
-use stopar_target::{Bits, maps, modules::CodeSpace};
+use stopar_target::{Bits, Mapping, Memory, maps, modules::CodeSpace};
 
 const PAGE: u64 = 0x1000;
 /// Most memory for one target.
@@ -42,7 +43,7 @@ impl Space {
         if total + size > MAX_TOTAL {
             return fail(FailKind::NoSpace, "too much memory is allocated in the game already");
         }
-        if let Some(addr) = self.take_from_pool(size) {
+        if let Some(addr) = self.take_empty(&target.mem, size)? {
             return Ok(addr);
         }
         let Target { process, mem } = target;
@@ -78,8 +79,23 @@ impl Space {
         self.gate = Some(gate);
         let block = size.max(WINE_BLOCK);
         let start = wine::allocate(target, gate, function, block)?;
+        // The address was read from memory that the game can change, and code is going to be written there.
+        let taken = self.mapped.iter().chain(&self.pool).cloned().chain(iter::once(gate..gate + PAGE));
+        if !is_new_block(&maps::read_in(&process.dir)?, start, block, taken) {
+            return fail(FailKind::Other, format!("Wine has returned memory at {start:#x} that cannot be used"));
+        }
         self.pool.push(start..start + block);
-        self.take_from_pool(size).map_or_else(|| fail(FailKind::NoSpace, "no free memory below 4 GB"), Ok)
+        self.take_empty(mem, size)?.map_or_else(|| fail(FailKind::NoSpace, "no free memory below 4 GB"), Ok)
+    }
+
+    /// Memory from the blocks, without what an earlier use has left there.
+    fn take_empty(&mut self, mem: &Memory, size: u64) -> Result<Option<u64>> {
+        let Some(addr) = self.take_from_pool(size) else { return Ok(None) };
+        if let Err(e) = mem.write(addr, &vec![0; size as usize]) {
+            self.used.retain(|u| u.start != addr);
+            return Err(e.into());
+        }
+        Ok(Some(addr))
     }
 
     /// The first gap in the blocks from Wine. It starts at a page nobody else uses.
@@ -117,6 +133,24 @@ impl Space {
     }
 }
 
+/// Whether a block that Wine is said to have allocated can be one: below 4 GB, at the start of a unit of Wine,
+/// all of it memory of no file that can be written and run, and nothing that is in use already.
+fn is_new_block(maps: &[Mapping], start: u64, size: u64, taken: impl IntoIterator<Item = Range<u64>>) -> bool {
+    const UNIT: u64 = 0x1_0000;
+    let Some(end) = start.checked_add(size).filter(|end| *end <= 1 << 32) else { return false };
+    if start == 0 || !start.is_multiple_of(UNIT) || taken.into_iter().any(|t| t.start < end && start < t.end) {
+        return false;
+    }
+    let mut at = start;
+    for m in maps.iter().filter(|m| m.end > start && m.start < end) {
+        if m.start > at || !(m.read && m.write && m.exec) || m.shared || m.is_file() {
+            return false;
+        }
+        at = m.end;
+    }
+    at >= end
+}
+
 fn wait_until_left(target: &Target, range: &Range<u64>) -> Result<Stopped> {
     let deadline = Instant::now() + LEAVE_TIMEOUT;
     loop {
@@ -136,6 +170,38 @@ fn wait_until_left(target: &Target, range: &Range<u64>) -> Result<Stopped> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_that_is_used_again_is_empty() {
+        let block = vec![0x5au8; 0x4000];
+        let start = (block.as_ptr() as u64).next_multiple_of(PAGE);
+        let mem = Memory::open(std::process::id() as i32).unwrap();
+        let mut space = Space { pool: iter::once(start..start + 0x2000).collect(), ..Space::default() };
+        let taken = space.take_empty(&mem, 0x1000).unwrap().unwrap();
+        assert_eq!((taken, mem.read_vec(start, 0x1000).unwrap()), (start, vec![0; 0x1000]));
+        assert_eq!(mem.read_vec(start + 0x1000, 1).unwrap(), [0x5a], "memory of somebody else was changed");
+        // What cannot be written is not given out, and is free for the next attempt.
+        let mut gone = Space { pool: iter::once(0x1000..0x3000).collect(), ..Space::default() };
+        assert!(gone.take_empty(&mem, 0x1000).is_err() && gone.used.is_empty());
+        std::hint::black_box(&block);
+    }
+
+    #[test]
+    fn only_a_new_block_from_wine_is_used() {
+        let maps = maps::parse(
+            "100000-180000 rwxp 0 0:0 0\n180000-200000 rwxp 0 0:0 0\n300000-400000 rw-p 0 0:0 0\n\
+             500000-600000 rwxp 0 0:0 7 /g.exe\n700000-740000 rwxp 0 0:0 0\nfff00000-100100000 rwxp 0 0:0 0\n",
+        );
+        let new = |start, size, taken: Range<u64>| is_new_block(&maps, start, size, iter::once(taken));
+        assert!(new(0x10_0000, 0x10_0000, 0x20_0000..0x30_0000));
+        assert!(new(0xfff0_0000, 0x10_0000, 0..0));
+        for start in
+            [0, 0x10_1000, 0x11_0000, 0x30_0000, 0x50_0000, 0x70_0000, 0x80_0000, 0xffff_0000, u64::MAX - 0xffff]
+        {
+            assert!(!new(start, 0x10_0000, 0..0), "{start:x}");
+        }
+        assert!(!new(0x10_0000, 0x10_0000, 0x1f_f000..0x20_0000), "in use");
+    }
 
     #[test]
     fn freed_parts_of_a_block_are_used_again() {

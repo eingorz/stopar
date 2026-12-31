@@ -106,8 +106,11 @@ impl CodeSpace {
             return Ok(Self { bits, module_ends: Vec::new(), wine_allocate: None });
         };
         let modules = list(mem, maps);
-        let ntdll = modules.iter().find(|m| m.name.eq_ignore_ascii_case("ntdll.dll") && m.bits == Bits::B32);
-        let wine_allocate = ntdll.and_then(|m| export(mem, m, "NtAllocateVirtualMemory"));
+        // Any file can have this name, so only the one that the loader knows counts.
+        let ntdll = |m: &&Module| m.in_loader && m.bits == Bits::B32 && m.name.eq_ignore_ascii_case("ntdll.dll");
+        let ntdll = modules.iter().find(ntdll);
+        let wine_allocate = ntdll.and_then(|m| code_export(mem, maps, m, "NtAllocateVirtualMemory"));
+        let wine_allocate = wine_allocate.filter(|function| *function < 1 << 32);
         Ok(Self { bits, module_ends: permanent_module_ends(&modules, image), wine_allocate })
     }
 
@@ -201,7 +204,13 @@ fn pe_header(mem: &Memory, base: u64) -> Option<PeHeader> {
     Some(PeHeader { size: mem.read_u32(pe.checked_add(24 + 56)?).ok()?.into(), bits })
 }
 
-/// Address of a function that a PE module exports under a name. One that only leads to another module is not found.
+/// [`export`] whose address is in memory that can run, for a function that is to be called or replaced.
+pub fn code_export(mem: &Memory, maps: &[Mapping], module: &Module, name: &str) -> Option<u64> {
+    export(mem, module, name).filter(|function| maps.iter().any(|m| m.exec && m.contains(*function)))
+}
+
+/// Address of a function that a PE module exports under a name. One that only leads to another module is not found,
+/// and neither is one outside of the module.
 pub fn export(mem: &Memory, module: &Module, name: &str) -> Option<u64> {
     const MAX_NAMES: u32 = 1 << 16;
     if module.kind != ModuleKind::Pe {
@@ -212,7 +221,7 @@ pub fn export(mem: &Memory, module: &Module, name: &str) -> Option<u64> {
     let directory = pe.checked_add(if module.bits == Bits::B32 { 24 + 96 } else { 24 + 112 })?;
     let (start, size) = (mem.read_u32(directory).ok()?, mem.read_u32(directory.checked_add(4)?).ok()?);
     let field = |offset: u32| mem.read_u32(at(start.checked_add(offset)?)?).ok();
-    let count = field(24)?.min(MAX_NAMES);
+    let (function_count, count) = (field(20)?, field(24)?.min(MAX_NAMES));
     let (functions, names, ordinals) = (field(28)?, field(32)?, field(36)?);
     let names = mem.read_vec(at(names)?, count as usize * 4).ok()?;
     let names = names.as_chunks::<4>().0;
@@ -233,10 +242,14 @@ pub fn export(mem: &Memory, module: &Module, name: &str) -> Option<u64> {
             std::cmp::Ordering::Greater => high = middle,
             std::cmp::Ordering::Equal => {
                 let ordinal = mem.read_u16(at(ordinals.checked_add(middle as u32 * 2)?)?).ok()?;
+                if u32::from(ordinal) >= function_count {
+                    return None;
+                }
                 let function = functions.checked_add(u32::from(ordinal) * 4)?;
                 let function = mem.read_u32(at(function)?).ok()?;
                 let forwarded = (start..start.saturating_add(size)).contains(&function);
-                return (!forwarded && function != 0).then(|| at(function))?;
+                let inside = function != 0 && u64::from(function) < module.size;
+                return (!forwarded && inside).then(|| at(function))?;
             }
         }
     }
@@ -543,6 +556,47 @@ mod tests {
         let vdso = maps.iter().find(|m| m.path == "[vdso]").unwrap();
         assert_eq!(elf_functions(&mem, vdso.start, Bits::B64, |n| n == "__vdso_gettimeofday").len(), 1);
         assert!(elf_functions(&mem, vdso.start + 0x10, Bits::B64, |_| true).is_empty());
+    }
+
+    #[test]
+    fn exports_outside_of_the_module_are_not_found() {
+        let base = 0x1000u64;
+        // A table with one function, whose place and number are given.
+        let function = |place: u32, ordinal: u16| {
+            let numbers = |values: &[u32]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            let directory = numbers(&[1, 1, 0x340, 0x348, 0x350]);
+            memory(
+                "exports",
+                &[
+                    (base, b"MZ"),
+                    (base + 0x3c, &[0x80]),
+                    (base + 0x80, b"PE\0\0"),
+                    (base + 0x80 + 24, &0x10bu16.to_le_bytes()),
+                    (base + 0x80 + 24 + 96, &numbers(&[0x300, 0x40])),
+                    (base + 0x300 + 20, &directory),
+                    (base + 0x340, &numbers(&[place])),
+                    (base + 0x348, &numbers(&[0x360])),
+                    (base + 0x350, &ordinal.to_le_bytes()),
+                    (base + 0x360, b"Function\0"),
+                ],
+            )
+        };
+        let module = Module {
+            name: "a.dll".into(),
+            path: String::new(),
+            base,
+            size: 0x2000,
+            kind: ModuleKind::Pe,
+            bits: Bits::B32,
+            in_loader: true,
+        };
+        let maps = parse("1000-2000 r--p 0 0:0 0\n2000-3000 r-xp 0 0:0 0\n");
+        let find = |mem: &Memory| (export(mem, &module, "Function"), code_export(mem, &maps, &module, "Function"));
+        assert_eq!(find(&function(0x1800, 0)), (Some(0x2800), Some(0x2800)));
+        assert_eq!(find(&function(0x800, 0)), (Some(0x1800), None), "not in memory that can run");
+        for (place, ordinal) in [(0x2000, 0), (u32::MAX, 0), (0, 0), (0x1800, 1), (0x1800, u16::MAX)] {
+            assert_eq!(find(&function(place, ordinal)), (None, None), "{place:x} {ordinal}");
+        }
     }
 
     #[test]

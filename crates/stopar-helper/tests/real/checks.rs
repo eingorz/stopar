@@ -411,13 +411,16 @@ pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
     kill_during_with(kind, stage, &["--hot"])
 }
 
-/// The same when all threads wait in Wine.
+/// The same when all threads wait in Wine, one of them forever.
 pub fn kill_during_sleep(kind: Kind, stage: &str) -> Outcome {
-    kill_during_with(kind, stage, &[])
+    kill_during_with(kind, stage, &["--forever"])
 }
 
 fn kill_during_with(kind: Kind, stage: &str, args: &[&str]) -> Outcome {
-    let mut rig = Rig::start(kind, kind.via(), Options { args, fault: stage, ..Default::default() });
+    // Where another helper has to go on after the crash, it needs access as well.
+    let another = WINE_STAGES.contains(&stage);
+    let via = if another { Via::Namespace } else { kind.via() };
+    let mut rig = Rig::start(kind, via, Options { args, fault: stage, ..Default::default() });
     let before = code(&rig)?;
     let mut client = rig.take_client(stage);
     let opened = client.open(rig.pid);
@@ -427,6 +430,17 @@ fn kill_during_with(kind: Kind, stage: &str, args: &[&str]) -> Outcome {
         Ok(_) => return Err(format!("{stage}: the helper did not crash").into()),
     }
     code_unchanged(&rig, &before)?;
+    // The next helper must not be held up by what the first one has left in threads that wait.
+    let mut next = Client::start(stopar_helper::direct(Path::new(HELPER)))?;
+    match next.open(rig.pid) {
+        Ok(mem) => {
+            let hook = install(&mut next, &mem, rig.addr("hook_site"), kind.bits, false)?;
+            hook_works(&rig, &hook)?;
+            next.revert(hook.patch)?;
+        }
+        Err(e) if !another && e.is(FailKind::Permission) => {}
+        Err(e) => return Err(format!("the next helper: {e}").into()),
+    }
     hp_falls(&rig)?;
     runs(&rig)
 }

@@ -277,7 +277,7 @@ fn find(memory: &Memory, maps: &[Mapping], bits: Bits, runtime: Runtime) -> Resu
                 m.kind == ModuleKind::Pe && m.bits == bits && m.in_loader && m.name.eq_ignore_ascii_case(module)
             };
             let module = modules.iter().find(loaded);
-            if let Some(addr) = module.and_then(|m| modules::export(memory, m, name)) {
+            if let Some(addr) = module.and_then(|m| modules::code_export(memory, maps, m, name)) {
                 sites.push((hook, name.to_owned(), addr));
             }
         }

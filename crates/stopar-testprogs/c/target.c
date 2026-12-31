@@ -4,6 +4,7 @@
  *   --fill=MB  also a block of memory with a mix of values, for measurements
  *   --world    also a player whose health is behind pointers, at other addresses in each run
  *   --crowd=N  also N threads that only sleep
+ *   --forever  also a thread that waits for something that never happens
  *   --time     also threads that ask for the time in all ways, and one that waits with a limit
  *   --silent   never asks for the time once it runs
  *   --graph=N  also N thousand objects with pointers to each other, for measurements */
@@ -446,10 +447,20 @@ THREAD(idle_thread) {
     return 0;
 }
 
+THREAD(waiting_thread) {
+    (void)arg;
+#ifdef _WIN32
+    WaitForSingleObject(CreateEventA(NULL, TRUE, FALSE, NULL), INFINITE);
+#else
+    for (;;) pause();
+#endif
+    return 0;
+}
+
 static unsigned long long addr(const volatile void *p) { return (unsigned long long)(size_t)p; }
 
 int main(int argc, char **argv) {
-    int i, hot = 0, times = 0, silent = 0, fill_mb = 0, world = 0, graph = 0, crowd = 0;
+    int i, hot = 0, times = 0, silent = 0, forever = 0, fill_mb = 0, world = 0, graph = 0, crowd = 0;
     u64 life = 120, start;
     FILE *report = stdout;
     g_argv = argv;
@@ -459,6 +470,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--world")) world = 1;
         if (!strcmp(argv[i], "--time")) times = 1;
         if (!strcmp(argv[i], "--silent")) silent = 1;
+        if (!strcmp(argv[i], "--forever")) forever = 1;
         if (!strncmp(argv[i], "--crowd=", 8)) crowd = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--graph=", 8)) graph = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--fill=", 7)) fill_mb = atoi(argv[i] + 7);
@@ -484,6 +496,7 @@ int main(int argc, char **argv) {
     start = now_us();
     if (!silent) SPAWN(sleep_thread);
     if (hot) SPAWN(hot_thread);
+    if (forever) SPAWN(waiting_thread);
     if (times) {
 #ifdef _WIN32
         g_time_get_time = (void *)GetProcAddress(LoadLibraryA("winmm.dll"), "timeGetTime");
