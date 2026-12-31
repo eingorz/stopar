@@ -2,7 +2,7 @@
 
 `screens/*.html` are static mockups, `png/` holds their pictures at 1440×900 and 1100×700. `./shots.sh` regenerates everything including the banner (Python, Firefox, ImageMagick; it takes the Lucide icons from the cargo cache after the spike is built). The data is made up. The UI is in English.
 
-Screens 01 to 07 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: parts that do not work yet (Speed) are not shown at all, and dialogs for entries, access and anti-cheat were added in the same style.
+Screens 01 to 07 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: dialogs for entries, access and anti-cheat were added in the same style.
 
 | Screen | What it shows |
 |---|---|
@@ -17,6 +17,8 @@ Screens 01 to 07 exist in the program, see [docs/screens](../docs/screens). Wher
 The pointer guide differs from its design in these points: a form with settings before the first scan, a list of addresses with the number of paths that lead to them while the value is looked for again, and numbers in the circles of steps that are not done. "Points to" is empty while the game does not run, "Stable" shows a dash before the first restart. After two restarts the main button is "Use the best path", before that it is the restart. With paths longer than five offsets there are more, narrower columns.
 
 The memory view differs from its design in these points: the panel with the script is there only when a script is open. Without one, the list of instructions takes the space and registers lie at the bottom, with the way to pointer paths under them. "Assemble" opens a dialog. A script that is on says so next to its button, and mistakes are underlined and listed below the text. In a narrow window, "Edit bytes" has only its shortcut. The red dot marks instructions found by a search, because there are no breakpoints that stop the game. There are no `xmm` registers, because the kernel does not report them. New are buttons for back and forward, "Edit bytes", `rip`, amber marks at changed code, and a menu when there are more searches. Numbers have no leading zeros (`[rsp+8]`), and sizes of indirect calls are written.
+
+The speed in the title bar looks as in 01 while it is the real one. Any other speed makes the button amber, and while it is being turned off, the button says how long that takes. Its dialog is not in the designs: it hangs under the button, the window behind it stays bright, and it stays open, so that the effect of a speed can be seen in the values. In windows narrower than 1000 px, the word "Speed" and the number of the process are left out.
 
 The question before a script (08) is made for Auto Assembler for now: it is about one script and not about the whole table, the default is to keep it off, and nothing is listed as blocked, because nothing limits code that is added to the game.
 

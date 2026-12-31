@@ -2,10 +2,10 @@
 
 > [!IMPORTANT]
 > **Early development.** Stopar can find, change and freeze values, find the code
-> that writes them and pointer paths that last over restarts, edit `.CT` tables and
-> run their Auto Assembler scripts. Lua and the speedhack do not exist yet. It has only
-> been tried on a small test program, not on a real game, and there are no packages: you
-> build it from source.
+> that writes them and pointer paths that last over restarts, edit `.CT` tables, run
+> their Auto Assembler scripts, and make a game faster or slower. Lua does not exist yet.
+> It has only been tried on a small test program, not on a real game, and there are no
+> packages: you build it from source.
 
 Stopar is a native memory scanner and debugger for single-player games on
 Linux: find a value such as health, change or freeze it, and find the code that
@@ -34,6 +34,11 @@ code, and the health no longer falls.*
 
 *Screenshot. A script from somebody else is shown before it runs for the first time.*
 
+![The speed of the game at 0.25: the dialog under its button in the title bar, with quick choices, a field for another speed, and what the game does with it](docs/screens/09-speed.png)
+
+*Screenshot, with the test program in Proton at a quarter of its speed. Time in the game
+never jumps and never goes back, not even when Stopar crashes.*
+
 ![Pointer paths: a guide on the left with the steps that are done, paths sorted by stability on the right, and the selected path step by step below](docs/screens/03-pointer-scan.png)
 
 *Screenshot, after two restarts of the test program in Proton. Games put a value at
@@ -55,7 +60,7 @@ in [docs/screens](docs/screens).
 
 ## Build and run
 
-You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101, a C compiler,
+You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101, GCC,
 `pkg-config` and the development files of `fontconfig`, `libxcb`, `libxkbcommon` and
 `libxkbcommon-x11`. On Arch these are the packages `gcc`, `pkgconf`, `fontconfig`,
 `libxcb`, `libxkbcommon` and `libxkbcommon-x11`; other distributions have not been
@@ -72,14 +77,14 @@ The first build takes a few minutes. Proton games can be opened directly. Native
 games and plain Wine need the [helper](packaging/README.md), which asks for a
 password.
 
-The window has been tested under X11 only. **It has not been verified on Wayland
-yet**, although it uses Wayland when it is available; at start it prints which of
+The window is tested under X11. On Wayland it has been used on one computer, with
+GNOME and an NVIDIA card; scaling, the clipboard, file dialogs and dropping a file
+**have not been checked there** one by one. At start the window prints which of
 them it runs on.
 
 ## Status and roadmap
 
-Steps 1 to 5 and the first part of step 6 are done, except for a check of the window
-on Wayland.
+Steps 1 to 6 are done.
 
 What works:
 
@@ -114,6 +119,11 @@ What works:
   the original bytes come back together, also after a crash of Stopar. The
   [supported part](SPEC.md#auto-assembler) of the language is listed; anything else is
   an error with its line.
+- **Speed of the game:** from 0.1× to 10×, with `Alt S`, `Alt +`, `Alt -`, and `Alt 0` for
+  the real pace. It works for games that ask Windows or Linux for the time; if a game does
+  not, Stopar says so after three seconds. Waits follow the speed too, so they do not get
+  stuck. "Turn off" lets time return to the real one without a jump and then puts the
+  original code back. [How it works](SPEC.md#speedhack).
 - **`.CT` files:** an edit changes only the bytes of that value. Lua and
   anything unknown stay in the file. A table without edits is saved byte for byte.
 - **Results:** live values as several types side by side, a filter, and a list that
@@ -143,6 +153,9 @@ It also checks these things on small programs built for the purpose, 64-bit and
 - the assembler: 181,000 instructions translated back from their text, and damaged scripts
 - scripts turned on and off under a running thread, two at once, with mistakes, and with
   `kill -9` of Stopar and its helper at random moments
+- the speed of the game by every clock at 0.25×, 0.5×, 2×, 5× and back at 1×; time that
+  never goes back while many threads read it and change the speed; and `kill -9` of Stopar
+  and its helper, after which the program goes on at its real pace
 - a simple code hook, and restoring the original bytes
 - the program keeps running after Stopar's processes are killed mid-operation
 - the helper gives up root and refuses protected processes (native and Wine, the
@@ -215,7 +228,7 @@ Version 1 is planned in this order:
 3. ~~Main window, address table, freezing values, `.CT` files~~
 4. ~~Pointer scan, checks of paths after a restart~~
 5. ~~Disassembler, hex view, "find what writes" and "find what accesses"~~
-6. ~~Auto Assembler scripts, code injection~~, speedhack
+6. ~~Auto Assembler scripts, code injection, speedhack~~
 7. Lua scripts from tables, in a sandbox
 8. Basic windows created by those scripts
 9. A full run on a real Proton game
@@ -229,7 +242,7 @@ The full plan is in [SPEC.md](SPEC.md).
 
 ```mermaid
 flowchart TD
-    %% Lua and speedhack are planned.
+    %% Lua is planned.
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
@@ -244,13 +257,12 @@ flowchart TD
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-Lua and the speedhack are planned. The window uses, and
-scripts will use, the same commands. Each write is recorded with the original
-bytes, so that it can be undone.
+Lua is planned. The window uses, and scripts will use, the same commands. Each write is
+recorded with the original bytes, so that it can be undone.
 
 ## Safety and limits
 
-Rules for version 1; those about Lua and the speedhack are plans:
+Rules for version 1; those about Lua are plans:
 
 - **Made for single-player.** Stopar will not bypass, disable or hide from
   anti-cheat, and there is no Windows kernel driver. If a process has a known
@@ -265,8 +277,10 @@ Rules for version 1; those about Lua and the speedhack are plans:
   programs that protect themselves, such as `ssh-agent`.
 - **The password path is verified on one machine only:** through the real `pkexec`
   with a 64-bit native and a 32-bit Wine program. An
-  [installed helper](packaging/README.md) with its policy has not been tested, and
-  nobody independent has checked the fixes made after a review.
+  [installed helper](packaging/README.md) with its policy has not been tested.
+- **The helper was reviewed, its newest changes were not.** The changes for Auto Assembler
+  were checked by an independent reading, and what it found is fixed. Nobody has checked
+  these fixes and the changes for the speedhack again.
 - **Table scripts are untrusted.** Stopar shows a script from a table before it is
   turned on for the first time, and again after any change of it. Code that a script
   adds to the game can do anything your account can, so turn on only scripts from
@@ -276,8 +290,13 @@ Rules for version 1; those about Lua and the speedhack are plans:
   that is not aligned takes more of them. They do not exist in many virtual machines,
   and a system with `perf_event_paranoid` above 2 forbids them; Stopar says so and does
   not change the setting. Writes that the kernel makes for the game are not seen.
-- **Some games are out of reach.** The speedhack will not affect games that read
-  the CPU's time counter directly or take their time from a server.
+- **The speed control stays in the game when Stopar disappears.** After a crash of Stopar,
+  the game goes back to its real pace within three seconds, but the code stays until the
+  game ends: without it, a game that is ahead would see time go back. A new Stopar can
+  take it out.
+- **Some games are out of reach.** The speed does not change for games that read the CPU's
+  time counter directly or take their time from a server, and sound keeps its pace. Native
+  games with the C library built in are refused.
 
 ## Licence
 
