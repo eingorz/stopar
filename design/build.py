@@ -120,7 +120,7 @@ def address_table():
         ("", 1, "script", "No reload", "", "Auto Assembler", "enabled", "t2"),
         ("", 1, "bad", "No recoil", "", "Auto Assembler", "Pattern not found in FMF2", "err"),
         ("", 0, False, "Save slot name", "??", "String[32]", "Unreadable", "err"),
-        ("", 0, "bad", "Weapon menu", "", "Lua script", "Lua is not supported", "chg"),
+        ("", 0, "bad", "Weapon menu", "", "Lua script", "Needs createForm, not supported", "chg"),
     ]
     out = []
     for c, d, st, name, a, ty, v, vc in rows:
@@ -135,7 +135,7 @@ def address_table():
         out.append((c, [box, f'<span {pad}><span style="padding-left:22px">{name}</span></span>', aa, f'<span class="t2">{ty}</span>', ">" + val]))
     t = table("14px minmax(150px,1fr) 170px 110px minmax(180px,.7fr)", ["", "Description", "Address", "Type", ">Value"], out)
     return (f'<section class="panel addrs"><div class="ph"><h2>Address table</h2><span class="t2">forgive-me-father-2.CT</span>'
-            f'<span class="btn sm ghost chg">1 entry not supported</span><span class="sp"></span><span class="btn sm ghost">{icon("plus")}Add</span>'
+            f'<span class="btn sm ghost chg">1 entry not supported</span><span class="t2 wide">Lua running</span><span class="btn sm ghost wide">{icon("square")}Stop</span><span class="sp"></span><span class="btn sm ghost">{icon("plus")}Add</span>'
             f'<span class="btn sm ghost">{icon("code")}Script</span><span class="btn sm">Save{kbd("Ctrl S")}</span></div><div class="body">{t}</div></section>')
 
 def obj_bytes():
@@ -406,3 +406,22 @@ def snapshots():
            f'<span class="btn sm">Add to table</span></div><div class="body">{t}</div></section>')
     return title() + f'<main class="grid">{form}{res}{inspector()}{address_table()}</main>' + status([("Ctrl 1", "Snapshot before"), ("Ctrl 2", "Snapshot after"), ("Enter", "Compare")], "<span>5 snapshots, 1.9 GB on disk</span>")
 page("07-snapshots", snapshots(), MAIN_CSS + ".scanform .field>label{white-space:nowrap}@media(max-height:760px){.grid{grid-template-rows:398px minmax(0,1fr)}}")
+
+# ---------------------------------------------------------------- souhlas s Lua z tabulky
+
+def consent():
+    K = lambda x: f'<span class="acc">{x}</span>'
+    code = [f'{K("getAutoAttachList")}().add("{GAME}")', f'local list = {K("getAddressList")}()', "", f'local t = {K("createTimer")}(nil)', "t.Interval = 200", "t.OnTimer = function()",
+            '  local hp = list.getMemoryRecordByDescription("Health")', f'  if {K("readFloat")}(hp.CurrentAddress) &lt; 20 then', f'    {K("writeFloat")}(hp.CurrentAddress, 100)', "  end", "end"]
+    sc = "".join(f'<div><span class="t3 ln">{i+1}</span>{l}</div>' for i, l in enumerate(code))
+    uses = [("Reads and writes game memory", "readFloat, writeFloat"), ("Adds code to the game", "autoAssemble"), ("Runs repeatedly", "createTimer"), ("Attaches to a process", "getAutoAttachList")]
+    us = "".join(f'<div class="use"><span>{a}</span><span class="mono t3">{b}</span></div>' for a, b in uses)
+    return f'''<div class="scrim"></div><div class="dlg ask"><div class="ph big"><h2>Run Lua scripts from this table?</h2><span class="sp"></span><span class="mono t2">forgive-me-father-2.CT</span></div>
+<div class="cols"><div class="uses"><div class="lab">What the scripts use</div>{us}
+<div class="lab" style="margin-top:14px">Blocked</div><div class="t2">Files, network and system commands</div></div>
+<div class="src"><div class="row lab"><span>Table script</span><span class="sp"></span><span class="t3">1 of 2</span>{icon("chevron-right","t3")}</div><div class="mono code">{sc}</div></div></div>
+<div class="warn row">{icon("triangle-alert","chg")}<span>Code added to the game is not blocked. It can do anything your account can, so run only tables you trust.</span></div>
+<div class="pf row"><span class="chk">{cb()}Remember until the file changes</span><span class="sp"></span><span class="btn">Run scripts</span><span class="btn pri">Open without Lua{kbd("Enter")}</span></div></div>'''
+page("08-lua-consent", main_body().replace("Lua running", "Lua not running").replace(f'<span class="btn sm ghost wide">{icon("square")}Stop</span>', "") + consent(), MAIN_CSS + '''.ask{width:820px;top:120px}.ph.big{height:46px;padding-right:14px}
+.cols{display:grid;grid-template-columns:300px minmax(0,1fr)}.uses{padding:12px;border-right:1px solid var(--line)}.use{display:grid;gap:1px;padding:6px 0}.src{padding:12px 0 12px 12px;min-width:0}.src .lab{padding-right:12px}
+.code{white-space:pre;line-height:19px;overflow:hidden}.ln{display:inline-block;width:18px;text-align:right;margin-right:12px}.warn{border-top:1px solid var(--line);padding:10px 12px}''')

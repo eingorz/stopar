@@ -2,8 +2,8 @@
 
 Nativní linuxový memory scanner a debugger pro singleplayer hry, nativní i přes Wine/Proton. Rust, licence MIT. Vzhled je v [design/](design/README.md).
 
-**Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
-**Později:** Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
+**Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack, malá podmnožina Lua pro skripty v tabulkách. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
+**Později:** Lua okna, Mono funkce a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
 **Nikdy:** DBVM, windowsový kernel driver, obcházení anti-cheatu. Proces se známým anti-cheatem Stopar neotevře.
 
 **Priority z průzkumu stížností:** nástroj se musí spustit, najít hodnotu pod Protonem a nikdy nezmrazit hru. Nativní Cheat Engine pro Linux už existuje (uzavřený trial), Stopar se proto liší otevřeným kódem, podporou `.CT` a Protonem v základu.
@@ -28,6 +28,7 @@ Doporučuji `gpui-kit` 1.2.0 (longbridge, dříve gpui-component), který přip�
 | `stopar-asm` | disassembler (`iced-x86`, MIT), parser a překlad Auto Assembleru |
 | `stopar-table` | `.CT`, bezztrátové úpravy |
 | `stopar-inject` | alokace v cíli, hooky, speedhack payloady |
+| `stopar-lua` | samostatný proces pro skripty z tabulek, bez přístupu k systému |
 | `stopar-helper` | malý privilegovaný proces s úzkým protokolem |
 | `stopar` | UI v GPUI |
 
@@ -73,9 +74,32 @@ Hook zdrojů času vrací `základ + (skutečný − základ) × rychlost`. Při
 
 XML s kořenem `CheatTable`: vnořené `CheatEntry`, `AssemblerScript`, `LuaScript`, `Structures`, `UserdefinedSymbols`, `CheatCodes`, `Comments`. Offsety jsou hex; poslední uvedený se aplikuje první, což odpovídá veřejné tabulce AssaultHook.
 
-Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. Lua ve v1 zachováme, ale nespustíme.
+Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. **Nepodporované části:** po načtení se ukáže souhrn, například „10 z 11 položek funguje, 1 volá `createForm`". Každá dotčená položka má vlastní důvod a nejde zapnout. Nic se nepřeskočí potichu a uložením se nic neztratí.
 
-**Nepodporované části:** po načtení se ukáže souhrn, například „9 z 11 položek funguje, 2 potřebují Lua". Každá dotčená položka má vlastní důvod a nejde zapnout. Nic se nepřeskočí potichu a uložením se nic neztratí.
+## Lua ve v1
+
+Spouští se tabulkový `LuaScript` a bloky `{$lua}` ve skriptech. Seznam vychází z funkcí, které volá 100 veřejných tabulek s Lua:
+
+| Oblast | Funkce |
+|---|---|
+| Paměť | `read*` a `write*` pro `Integer`, `SmallInteger`, `Qword`, `Float`, `Double`, `Bytes`, `String`, `Pointer` |
+| Adresy | `getAddress`, `getAddressSafe`, `AOBScan`, `AOBScanUnique`, `registerSymbol`, `unregisterSymbol`, `errorOnLookupFailure` |
+| Proces | `openProcess`, `getOpenedProcessID`, `getProcesslist`, `getAutoAttachList`, `targetIs64Bit` |
+| Tabulka | `getAddressList`, hledání záznamu podle popisu a ID; `Active`, `Value`, `Address`, `CurrentAddress`, `Type`, `OnActivate`, `OnDeactivate` |
+| Akce | `autoAssemble`, `speedhack_setSpeed`, `createTimer`, `createHotkey`, `sleep`, `showMessage`, `messageDialog`, `print`, `getCEVersion` |
+| Starší názvy | `addresslist_*`, `memoryrecord_*`, `timer_*`, `strings_*`, `stringlist_*`, `object_destroy` pro stejné operace |
+
+**Nepodporované volání** skončí chybou s názvem funkce, řádkem a dotčenou položkou, například „`createForm` (řádek 12): Stopar neumí okna z Lua". Zastaví se jen daný skript. Známá jména ohlásíme už po načtení tabulky.
+
+**Pokrytí je omezené.** Podle hrubé statické kontroly by z těch 100 tabulek proběhlo beze zbytku asi 18, protože 64 pracuje s okny. Vzorek je malý a zkreslený (24 repozitářů, vybraných podle `LuaScript`). Ostatním může fungovat zbytek tabulky.
+
+**Knihovna:** `mlua` 0.12 (MIT) s přibalenou Lua 5.3 (MIT). Cheat Engine má v repozitáři Lua 5.3.0 a knihovny `lua53-64.dll`; verzi v nejnovějším uzavřeném vydání jsem neověřil. Luau má vlastní sandbox, ale nemá 64bit integer čísla a bitové operátory z 5.3, které skripty s adresami potřebují. `piccolo` nemá vydání od června 2024.
+
+**Bezpečnost:** Lua z tabulky je cizí kód.
+- Nic se nespustí bez souhlasu. Dotaz ukáže kód a co skript používá. Souhlas platí pro přesný obsah souboru, po změně se ptáme znovu. Výchozí volba je otevřít tabulku bez Lua.
+- Skript běží v samostatném procesu bez souborů, sítě a spouštění programů (`seccomp`, Landlock). K dispozici je `string`, `table`, `math`, `utf8`, `coroutine` a z `os` jen `clock`, `time`, `date`. Chybí `io`, `debug`, `package`, `dofile` a načítání bytecode.
+- Skript jde kdykoli zastavit. Nejdřív přes hook v Lua, a když nereaguje, ukončením procesu. Paměť je omezená. Zastavení zruší i timery a hotkeys.
+- **Co sandbox neomezí:** zápis do paměti hry a Auto Assembler. Skript tak může hru shodit nebo do ní vložit kód, který běží s právy uživatele, včetně přístupu k souborům a síti. Dotaz to říká přímo; tabulky je potřeba otevírat jen od lidí, kterým uživatel věří.
 
 ## Testovací programy
 
@@ -89,7 +113,8 @@ Malý program se známými hodnotami: HP jako int a float, pointer chain, kolís
 4. Pointer scan, hledání base address, porovnání po restartu.
 5. Disassembler, hex view, find what writes/accesses.
 6. Auto Assembler, injection, speedhack.
-7. Průchod na Forgive Me Father 2, screenshoty, README.
+7. Lua: proces se sandboxem, souhlas, funkce ze seznamu; testy úniku a zastavení nekonečné smyčky.
+8. Průchod na Forgive Me Father 2, screenshoty, README.
 
 ## Hlavní rizika
 
@@ -98,15 +123,7 @@ Malý program se známými hodnotami: HP jako int a float, pointer chain, kolís
 | Práva u Protonu nefungují podle očekávání | ověřit v kroku 1, jinak helper pro všechny |
 | Injection rozbije Wine proces | testy na 64 i 32bit, vrácení původních bajtů |
 | Dialekt Auto Assembleru je široký | v1 podporuje vypsanou podmnožinu, jinak jasná chyba |
+| Lua pokryje málo tabulek | jasná chyba, okna jako první rozšíření po v1 |
+| Cizí skript přes hru obejde sandbox | varování v dotazu, výchozí volba bez Lua |
 | GPUI změní API | přesné verze, UI oddělené od jádra |
 | Snapshoty zaberou moc místa | jen zapisovatelná paměť, komprese, limit |
-
-## K rozhodnutí: Lua ve v1
-
-V rozboru 151 veřejných tabulek z GitHubu používá Lua 42 %, vlastní Lua formulář 7 %. **Schválený rozsah v1 Lua neobsahuje**, takže část tabulek nebude fungovat celá.
-
-**Možná malá podmnožina:** bloky `{$lua}` ve skriptech a tabulkový `LuaScript`, s funkcemi pro čtení a zápis paměti, `getAddress`, `AOBScan`, práci s položkami tabulky, `autoAssemble`, časovače a hotkeys. Bez formulářů, Mono, debuggeru, souborů, sítě a spouštění programů. Kandidát je `mlua` (MIT), stav jsem neověřoval.
-
-**Rizika:** cizí skript běží s přístupem k paměti hry, takže potřebuje sandbox, limit času a souhlas před spuštěním. API Cheat Enginu je velké a podmnožina nepokryje všechny tabulky; kolik z těch 42 % by spustila, nevíme.
-
-**Doporučení:** nechat v1 beze změny. Po kroku 6 změřit na vzorku tabulek, které funkce chybějí nejčastěji, a podle toho rozhodnout.
