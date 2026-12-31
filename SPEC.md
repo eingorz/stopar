@@ -3,7 +3,7 @@
 Nativní linuxový memory scanner a debugger pro singleplayer hry, nativní i přes Wine/Proton. Rust, licence MIT. Vzhled je v [design/](design/README.md).
 
 **Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack, malá podmnožina Lua pro skripty v tabulkách. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
-**Později:** Lua okna, Mono funkce a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
+**Později:** MCP server pro AI agenty (hned po v1), Lua okna, Mono funkce a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
 **Nikdy:** DBVM, windowsový kernel driver, obcházení anti-cheatu. Proces se známým anti-cheatem Stopar neotevře.
 
 **Priority z průzkumu stížností:** nástroj se musí spustit, najít hodnotu pod Protonem a nikdy nezmrazit hru. Nativní Cheat Engine pro Linux už existuje (uzavřený trial), Stopar se proto liší otevřeným kódem, podporou `.CT` a Protonem v základu.
@@ -24,6 +24,7 @@ Doporučuji `gpui-kit` 1.2.0 (longbridge, dříve gpui-component), který přip�
 | Crate | Obsah |
 |---|---|
 | `stopar-core` | sken, snapshoty, pointer scan, typy hodnot; bez UI a bez syscallů |
+| `stopar-app` | společné příkazy a stav relace, bez závislosti na UI |
 | `stopar-target` | procesy, mapy paměti, čtení a zápis, breakpointy, moduly PE a ELF |
 | `stopar-asm` | disassembler (`iced-x86`, MIT), parser a překlad Auto Assembleru |
 | `stopar-table` | `.CT`, bezztrátové úpravy |
@@ -31,6 +32,8 @@ Doporučuji `gpui-kit` 1.2.0 (longbridge, dříve gpui-component), který přip�
 | `stopar-lua` | samostatný proces pro skripty z tabulek, bez přístupu k systému |
 | `stopar-helper` | malý privilegovaný proces s úzkým protokolem |
 | `stopar` | UI v GPUI |
+
+**Jedna sada příkazů:** připojení, sken, výsledky, tabulka, disassembler i skripty jsou příkazy v `stopar-app`. Volá je okno, Lua a později MCP, takže logika je napsaná jednou. Každý příkaz nese původce (uživatel, Lua, později agent) a říká, jestli jen čte, zapisuje, nebo vkládá kód. Zápisy se ukládají do historie s původními bajty, aby šly vrátit.
 
 Sken běží paralelně po blocích na pozadí, výsledky leží v `mmap` souborech a UI čte jen viditelné řádky. Keystone (GPL-2.0) nepoužijeme; Auto Assembler skládá instrukce přes `iced-x86`, textový parser je vlastní.
 
@@ -101,13 +104,21 @@ Spouští se tabulkový `LuaScript` a bloky `{$lua}` ve skriptech. Seznam vychá
 - Skript jde kdykoli zastavit. Nejdřív přes hook v Lua, a když nereaguje, ukončením procesu. Paměť je omezená. Zastavení zruší i timery a hotkeys.
 - **Co sandbox neomezí:** zápis do paměti hry a Auto Assembler. Skript tak může hru shodit nebo do ní vložit kód, který běží s právy uživatele, včetně přístupu k souborům a síti. Dotaz to říká přímo; tabulky je potřeba otevírat jen od lidí, kterým uživatel věří.
 
+## Po v1: MCP server
+
+V1 pro něj připraví jen společné příkazy. Neobsahuje MCP server ani jeho závislosti.
+
+- Běží jen lokálně a vidí jen proces, který uživatel vybral v okně.
+- Standardně jen čte. Každý zápis a injection potvrzuje uživatel v okně.
+- Akce agenta jsou v historii a zápisy jdou vrátit. U injection se vrátí původní bajty, ne to, co vložený kód mezitím ve hře udělal.
+
 ## Testovací programy
 
 Malý program se známými hodnotami: HP jako int a float, pointer chain, kolísající hodnota, funkce s damage a měření času. Varianty: Linux 64bit, Windows 64bit a 32bit. Obě PE varianty tu sestaví `winegcc` bez instalace dalších balíčků (sestavení ověřeno, běh ne). Wine testy mají vlastní dočasný `WINEPREFIX`. Tabulky `.CT` potřebujeme také uložené přímo z Cheat Enginu.
 
 ## Pořadí kroků
 
-1. Testovací programy, `stopar-target`, přímý přístup a helper. **Nejdřív ověřit práva, `perf` watchpoint a injection pod Wine, 64 i 32bit.**
+1. Testovací programy, základ `stopar-app`, `stopar-target`, přímý přístup a helper. **Nejdřív ověřit práva, `perf` watchpoint a injection pod Wine, 64 i 32bit.**
 2. Sken, filtr kolísání, skupiny snapshotů.
 3. UI: výběr procesu, sken, výsledky, tabulka, freeze; `.CT`.
 4. Pointer scan, hledání base address, porovnání po restartu.
