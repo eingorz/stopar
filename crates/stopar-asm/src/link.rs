@@ -8,16 +8,19 @@ use crate::{
     encode::{self, Operand, Reach},
     expr::{Expr, Names},
     first,
-    parse::{Argument, Command, MAX_PROBLEMS, Pattern, Problem, Script, Section, Statement, Where},
+    parse::{Argument, Command, MAX_PROBLEMS, Pattern, Problem, Script, Section, Statement, Value, Where},
 };
 use iced_x86::{FlowControl, Instruction, Mnemonic};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
+    sync::Arc,
 };
 
 /// Most bytes one part of a script may write.
 const MAX_OUTPUT: usize = 8 << 20;
+/// Most separate places one part of a script may write to.
+const MAX_CHUNKS: usize = 4096;
 /// Jumps get longer until all of them reach; after this many rounds all of them get long.
 const MAX_ROUNDS: usize = 16;
 /// Characters of modules and of functions in them, which are no labels unless declared.
@@ -88,7 +91,7 @@ pub struct Linked {
 /// A part of a script with its patterns found.
 #[derive(Debug, Clone)]
 pub struct Resolved {
-    section: Section,
+    section: Arc<Section>,
     known: Known,
     pub allocs: Vec<Alloc>,
 }
@@ -138,6 +141,8 @@ pub struct Uses {
     pub allocated: Vec<String>,
     pub patterns: Vec<String>,
     pub registered: Vec<String>,
+    /// Places that belong to the game or to another script.
+    pub changed: Vec<String>,
 }
 
 impl Script {
@@ -152,6 +157,21 @@ impl Script {
             };
             if !list.contains(name) {
                 list.push(name.clone());
+            }
+        }
+        for (i, (_, statement)) in self.enable.code.iter().enumerate() {
+            let Statement::At(at) = statement else { continue };
+            let own = at.as_name().is_some_and(|(name, number)| {
+                let lower = name.to_ascii_lowercase();
+                let label = self.enable.labels.contains(&lower);
+                // One that is not declared is a label too, unless nothing is before it.
+                label
+                    || out.allocated.contains(&lower)
+                    || !number && i > 0 && !out.patterns.contains(&lower) && !name.contains(EXTERNAL)
+            });
+            let text = at.to_string();
+            if !own && !out.changed.contains(&text) {
+                out.changed.push(text);
             }
         }
         out
@@ -171,7 +191,7 @@ impl Script {
             match command {
                 Command::Scan { name, place, pattern } => {
                     if section.labels.contains(name) {
-                        problems.push(Problem { line: *line, text: format!("{name} is a label as well") });
+                        problems.push(Problem { line: *line, text: format!("the name {name} is a label as well") });
                         continue;
                     }
                     let area = match place {
@@ -184,6 +204,9 @@ impl Script {
                     let found = area.and_then(|area| match game.scan(&area, pattern)?.as_slice() {
                         [] => Err(match area {
                             Area::Everywhere => "the pattern was not found".into(),
+                            Area::Module(module) if module.eq_ignore_ascii_case("$process") => {
+                                "the pattern was not found in the game".into()
+                            }
                             Area::Module(module) => format!("the pattern was not found in {module}"),
                             Area::Between(from, to) => format!("the pattern was not found from {from:X} to {to:X}"),
                         }),
@@ -211,13 +234,13 @@ impl Script {
             let near = near.as_ref().map(|near| near.value(&Scope::new(&known, game))).transpose();
             let Some(near) = check(&mut problems, *line, near) else { continue };
             if allocs.iter().any(|a: &Alloc| a.name == *name) || section.labels.contains(name) {
-                problems.push(Problem { line: *line, text: format!("{name} is there twice") });
+                problems.push(Problem { line: *line, text: format!("the name {name} is there twice") });
                 continue;
             }
             allocs.push(Alloc { name: name.clone(), size: *size, near, global: *global });
         }
         if problems.is_empty() {
-            Ok(Resolved { section: section.clone(), known, allocs })
+            Ok(Resolved { section: Arc::new(section.clone()), known, allocs })
         } else {
             Err(finish(problems))
         }
@@ -340,7 +363,7 @@ impl Resolved {
             match command {
                 Command::Register(name) => match known.get(name).copied().or_else(|| game.name(name)) {
                     Some(addr) => out.registered.push((name.clone(), addr)),
-                    None => problems.push(Problem { line: *line, text: format!("{name} has no address") }),
+                    None => problems.push(Problem { line: *line, text: format!("the name {name} has no address") }),
                 },
                 Command::Unregister(name) => out.unregistered.push(name.clone()),
                 Command::Dealloc(name) => out.deallocated.push(name.clone()),
@@ -390,7 +413,7 @@ impl Resolved {
             }
             let Some(here) = at else {
                 if let Some(name) = names[i].as_ref().filter(|n| !self.section.labels.contains(*n)) {
-                    let text = format!("{name} is not known, another script may have to be turned on first");
+                    let text = format!("the name {name} is not known, another script may have to be turned on first");
                     problems.push(Problem { line: *line, text });
                     break;
                 }
@@ -410,6 +433,10 @@ impl Resolved {
                 let bytes = translate(statement, here, &mut state.reach[i], (found.last().copied(), after), &scope);
                 check(problems, *line, bytes).unwrap_or_default()
             };
+            if here.checked_add(bytes.len() as u64).is_none() {
+                problems.push(Problem { line: *line, text: format!("{here:X} is at the end of all addresses") });
+                break;
+            }
             total += bytes.len();
             if total > MAX_OUTPUT {
                 problems.push(Problem { line: *line, text: "the script writes too much".into() });
@@ -441,6 +468,11 @@ impl Resolved {
             }
             last = true;
         }
+        if chunks.len() > MAX_CHUNKS {
+            problems
+                .push(Problem { line: chunks[MAX_CHUNKS].line, text: "the script writes to too many places".into() });
+            return Vec::new();
+        }
         let chunks = write_over(chunks, &code);
         for pair in chunks.windows(2) {
             if pair[0].range().end > pair[1].addr {
@@ -458,8 +490,12 @@ impl Resolved {
                 let Some(start) = known.get(&alloc.name) else { continue };
                 let inside = *start..start.saturating_add(alloc.size);
                 if inside.contains(&range.start) && range.end > inside.end {
-                    let text =
-                        format!("{} has {} bytes, but {} are needed", alloc.name, alloc.size, range.end - inside.start);
+                    let text = format!(
+                        "the memory {} has {} bytes, but {} are needed",
+                        alloc.name,
+                        alloc.size,
+                        range.end - inside.start
+                    );
                     problems.push(Problem { line: chunk.line, text });
                 }
             }
@@ -471,19 +507,23 @@ impl Resolved {
     /// start of one. Anything else would crash the game.
     fn check_edges(&self, placed: &[Placed], chunks: &[Chunk], game: &dyn Game, problems: &mut Vec<Problem>) {
         let bits = game.bits();
-        let jumps: Vec<(usize, u64)> = placed
+        let mut by_address: Vec<&Placed> = placed.iter().filter(|p| !p.bytes.is_empty()).collect();
+        by_address.sort_by_key(|p| p.addr);
+        let mut jumps: Vec<(usize, u64)> = placed
             .iter()
             .filter(|p| matches!(p.statement, Statement::Instruction { .. }))
             .filter_map(|p| Some((p.line, crate::near_target(&first(&p.bytes, p.addr, bits)?)?)))
             .collect();
+        jumps.sort_by_key(|(_, target)| *target);
         for chunk in chunks.iter().filter(|c| game.is_code(c.addr)) {
             let range = chunk.range();
-            let inside: Vec<&Placed> =
-                placed.iter().filter(|p| range.contains(&p.addr) && !p.bytes.is_empty()).collect();
+            let from = by_address.partition_point(|p| p.addr < range.start);
+            let to = by_address.partition_point(|p| p.addr < range.end);
+            let inside = &by_address[from..to];
             // Bytes given as they are may well be a part of an instruction.
             let Some(last) = inside.last().filter(|p| {
                 matches!(p.statement, Statement::Instruction { .. })
-                    || matches!(p.statement, Statement::Bytes(b) if b.first() == Some(&0x90))
+                    || matches!(p.statement, Statement::Fill { byte: 0x90, .. })
             }) else {
                 continue;
             };
@@ -516,8 +556,9 @@ impl Resolved {
             if continues && next != range.end {
                 problems.push(middle(last.line, "the code continues in"));
             }
-            for (line, target) in &jumps {
-                if (range.end..known_to).contains(target) && !starts.contains(target) {
+            let from = jumps.partition_point(|(_, target)| *target < range.end);
+            for (line, target) in jumps[from..].iter().take_while(|(_, target)| *target < known_to) {
+                if !starts.contains(target) {
                     problems.push(middle(*line, "this jumps into"));
                 }
             }
@@ -569,7 +610,7 @@ fn translate(
     let bits = scope.game.bits();
     match statement {
         Statement::At(_) | Statement::Anonymous => Ok(Vec::new()),
-        Statement::Bytes(bytes) => Ok(bytes.clone()),
+        Statement::Fill { byte, count } => Ok(vec![*byte; *count]),
         Statement::Align { to, fill } => {
             let count = (at.next_multiple_of(*to) - at) as usize;
             Ok(vec![fill.unwrap_or(0x90); count])
@@ -577,7 +618,10 @@ fn translate(
         Statement::Data { size, values } => {
             let mut out = Vec::with_capacity(values.len() * size);
             for value in values {
-                let value = value.value(scope)?;
+                let value = match value {
+                    Value::Number(number) => *number,
+                    Value::Expr(value) => value.value(scope)?,
+                };
                 let bits = *size as u32 * 8;
                 if bits < 64 && value >> bits != 0 && value as i64 >> (bits - 1) != -1 {
                     return Err(format!("{value:X} does not fit into {size} byte(s)"));

@@ -239,7 +239,7 @@ pub fn instruction(
     let codes: Vec<Code> = codes.iter().copied().filter(|c| c.op_code().is_available_in_mode(bits.number())).collect();
     let name = format!("{mnemonic:?}").to_ascii_lowercase();
     if codes.is_empty() {
-        return Err(format!("{name} does not exist in {}-bit code", bits.number()));
+        return Err(format!("there is no {name} in {}-bit code", bits.number()));
     }
     let mut orders = vec![operands.to_vec()];
     orders.extend(other_operands(mnemonic, &name, operands));
@@ -257,9 +257,9 @@ pub fn instruction(
     }
     let fits = orders.iter().any(|o| codes.iter().any(|c| fill(*c, o, bits).is_some()));
     Err(if fits {
-        format!("{name} cannot reach that address from here")
+        format!("the instruction {name} cannot reach that address from here")
     } else {
-        format!("{name} cannot have these operands")
+        format!("the instruction {name} cannot have these operands")
     })
 }
 

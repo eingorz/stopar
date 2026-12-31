@@ -227,18 +227,18 @@ fn known_instructions() {
 #[test]
 fn wrong_instructions_say_why() {
     for (text, expected) in [
-        ("mvo eax,1", "mvo is not an instruction"),
-        ("mov eax", "mov cannot have these operands"),
+        ("mvo eax,1", "there is no instruction mvo"),
+        ("mov eax", "the instruction mov cannot have these operands"),
         ("mov eax,[1+", "a bracket is not closed"),
-        ("mov [eax],[ebx]", "mov cannot have these operands"),
-        ("mov al,100", "mov cannot have these operands"),
+        ("mov [eax],[ebx]", "the instruction mov cannot have these operands"),
+        ("mov al,100", "the instruction mov cannot have these operands"),
         ("movzx eax,[ebx]", "write the size of the value, for example byte ptr"),
-        ("cmp [eax+68] 1 2", "cmp cannot have these operands"),
+        ("cmp [eax+68] 1 2", "the instruction cmp cannot have these operands"),
         ("db 100", "100 does not fit into 1 byte(s)"),
-        ("db 48 8B ?", "? is not known"),
-        ("mov eax,[nothing.dll+4]", "nothing.dll is not known"),
+        ("db 48 8B ?", "the name ? is not known"),
+        ("mov eax,[nothing.dll+4]", "the name nothing.dll is not known"),
         ("lock mov eax,1", "this instruction cannot have the prefix lock"),
-        ("rax", "rax is not an instruction"),
+        ("rax", "there is no instruction rax"),
         ("mov eax,ebx+", "the line is not complete"),
         ("jmp @f", "there is no @@: below"),
         ("jmp @b", "there is no @@: above"),
@@ -247,9 +247,9 @@ fn wrong_instructions_say_why() {
     ] {
         assert_eq!(line(text, Bits::B32), Err(expected.into()), "{text}");
     }
-    assert_eq!(line("push rax", Bits::B32), Err("push cannot have these operands".into()));
-    assert_eq!(line("pushad", Bits::B64), Err("pushad does not exist in 64-bit code".into()));
-    assert_eq!(line("lock\nmov eax,1", Bits::B32), Err(" is not an instruction".into()));
+    assert_eq!(line("push rax", Bits::B32), Err("the instruction push cannot have these operands".into()));
+    assert_eq!(line("pushad", Bits::B64), Err("there is no pushad in 64-bit code".into()));
+    assert_eq!(line("lock\nmov eax,1", Bits::B32), Err("there is no instruction ".into()));
 }
 
 const NO_DAMAGE: &str = "{ Game: Test }
@@ -302,6 +302,10 @@ fn a_usual_script() {
     assert_eq!(off.chunks[0].bytes, game.read(hit, 12).unwrap());
     assert_eq!((off.unregistered, off.deallocated), (vec![Some("hit".into())], vec![Some("mem".into())]));
     assert_eq!(script.check(Bits::B64), Ok(()));
+    let uses = script.uses();
+    assert_eq!((uses.changed, uses.allocated), (vec!["hit".to_owned()], vec!["mem".to_owned()]));
+    let places = "game.exe+10*2:\ndb 1\nalloc(m,4)\nm+4:\ndb 1\nx:\n[health+8]-4:\ndb 1\n";
+    assert_eq!(Script::parse(places).unwrap().uses().changed, ["game.exe+10*2", "m+4", "[health+8]-4"]);
 }
 
 #[test]
@@ -330,7 +334,7 @@ fn problems_have_lines() {
         (
             "[ENABLE]\n\ncreatethread(x)",
             3,
-            "createthread is not supported: a crash of the new thread would end the game",
+            "the command createthread is not supported: a crash of the new thread would end the game",
         ),
         ("[ENABLE]\nAAShowText(hello)", 2, "the command aashowtext is not supported"),
         ("luacall(x())", 1, "Lua is not supported yet"),
@@ -341,17 +345,17 @@ fn problems_have_lines() {
         ("aobscanmodule(a,other.exe,90)", 1, "other.exe is not loaded"),
         ("assert(health,01)", 1, "the bytes at 20000000 are different"),
         ("alloc(a,0)", 1, "the size has to be from 1 to 1048576"),
-        ("alloc(a,8)\nalloc(a,8)", 2, "a is there twice"),
+        ("alloc(a,8)\nalloc(a,8)", 2, "the name a is there twice"),
         ("alloc(a,8)\na:\nx:\nx:", 4, "the label x is there twice"),
-        ("alloc(a,2)\na:\ndd 1", 3, "a has 2 bytes, but 4 are needed"),
+        ("alloc(a,2)\na:\ndd 1", 3, "the memory a has 2 bytes, but 4 are needed"),
         ("alloc(a,8)\na:\nmov eax,1\na+2:\ndd 1", 5, "this writes over the bytes from line 3"),
-        ("registersymbol(a)", 1, "a has no address"),
-        ("hp_flag:\ndb 1", 1, "hp_flag is not known, another script may have to be turned on first"),
+        ("registersymbol(a)", 1, "the name a has no address"),
+        ("hp_flag:\ndb 1", 1, "the name hp_flag is not known, another script may have to be turned on first"),
         ("health:\n/* open", 2, "the comment is not closed"),
         ("[DISABLE]\nalloc(a,8)", 2, "memory cannot be allocated in [DISABLE]"),
-        ("[ENABLE]\n[DISABLE", 2, "[disable is not an instruction"),
+        ("[ENABLE]\n[DISABLE", 2, "there is no instruction [disable"),
         ("health:\nreadmem(1,4)", 2, "nothing can be read at 1"),
-        ("nothing.dll+5:\nnop\nbad bad", 3, "bad is not an instruction"),
+        ("nothing.dll+5:\nnop\nbad bad", 3, "there is no instruction bad"),
     ] {
         assert_eq!(problems(source, &game).first(), Some(&Problem { line, text: text.into() }), "{source}");
     }
@@ -515,6 +519,91 @@ fn damaged_scripts_never_panic() {
         if let Ok(script) = Script::parse(&text) {
             let _ = script.check(Bits::B64);
         }
+    }
+}
+
+/// Memory this process has taken at most so far, in MB.
+fn peak() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:")).unwrap();
+    line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() / 1024
+}
+
+/// A short text that asks for a lot of bytes: these 850 kB once took 50 GB.
+#[test]
+fn space_is_not_taken_before_its_limit_is_checked() {
+    let game = game64();
+    for unit in ["resb FFFFF", "resq 1FFFF", "nop FFFFF"] {
+        let source = "health:\n".to_owned() + &format!("{unit}\n").repeat(50_000);
+        assert_eq!(problems(&source, &game)[0].text, "the script writes too much", "{unit}");
+        let half = &source[..source.len() / 3 + 1];
+        let half = &half[..half.rfind('\n').unwrap() + 1];
+        let both = format!("[ENABLE]\n{half}[DISABLE]\n{half}");
+        assert!(Script::parse(&both).unwrap().check(Bits::B64).is_err());
+    }
+    let reads = "health:\n".to_owned() + &"readmem(health,32)\n".repeat(20_000);
+    assert_eq!(enable(&reads, &game).unwrap().chunks[0].bytes.len(), 640_000);
+    assert!(peak() < 1500, "{} MB", peak());
+}
+
+#[test]
+fn everything_has_a_limit() {
+    let game = game64();
+    let first = |source: String| problems(&source, &game).first().map(|p| p.text.clone()).unwrap_or_default();
+    let many = |line: &str, count: usize| (0..count).map(|i| line.replace('#', &i.to_string())).collect::<String>();
+    for (source, expected) in [
+        ("x".repeat((1 << 20) + 1), "the script is longer than 1024 kB"),
+        (many("alloc(m#,16)\n", 257), "too many allocations"),
+        (many("aobscan(p#,90)\n", 513), "too many patterns"),
+        (many("registersymbol(p#)\n", 4097), "too many symbols"),
+        (many("health+#0:\nnop\n", 5000), "the script writes to too many places"),
+        ("health:\nresb 100001".into(), "this is not a size"),
+        ("health:\nnop 100001".into(), "too many bytes"),
+        ("alloc(a,1048577)".into(), "the size has to be from 1 to 1048576"),
+        (format!("aobscan(a,{})", "90 ".repeat(5000)), "the pattern is too long"),
+        (format!("health:\ndd {}", "1+".repeat(3000)), "this is too long"),
+        (format!("health:\ndd {}1", "[".repeat(200)), "too many brackets"),
+        ("FFFFFFFFFFFFFFFE:\ndb 1 2 3 4".into(), "FFFFFFFFFFFFFFFE is at the end of all addresses"),
+    ] {
+        assert_eq!(first(source), expected);
+    }
+    let long = format!("define(a,{})\n", "1 ".repeat(8000)) + "health:\n" + &"db a a a a\n".repeat(100);
+    assert_eq!(first(long), "define makes the script too long");
+}
+
+/// Four times as much text may take about four times as long. With the square of it, it would be sixteen times.
+#[test]
+fn work_grows_with_the_length() {
+    let game = game64();
+    let shapes: [(&str, &dyn Fn(usize) -> String); 9] = [
+        ("defines", &|n| (0..n / 20).map(|i| format!("define(n{i},{i})\n")).collect::<String>() + "health:\ndb n1"),
+        ("uses", &|n| format!("define(a,1)\nhealth:\ndb {}", "a ".repeat(n / 2))),
+        ("labels", &|n| {
+            "health:\n".to_owned() + &(0..n / 14).map(|i| format!("l{i}:\njmp l{i}\n")).collect::<String>()
+        }),
+        ("anonymous", &|n| "health:\n".to_owned() + &"@@:\njmp @f\n".repeat(n / 11) + "@@:"),
+        ("hooks", &|n| "game.exe+1000:\n".to_owned() + &"jmp game.exe+1000\n".repeat(n / 18)),
+        ("open braces", &|n| "{$a\n".repeat(n / 4)),
+        ("one line", &|n| "{$a ".repeat(n / 4)),
+        ("quotes", &|n| "'a ".repeat(n / 3)),
+        ("spaces", &|n| "mov eax ".repeat(n / 8)),
+    ];
+    for (name, shape) in shapes {
+        let time = |n: usize| {
+            let source = shape(n);
+            // The shortest one is disturbed the least by other tests.
+            let run = || {
+                let start = std::time::Instant::now();
+                let _ = enable(&source, &game);
+                let parsed = stopar_asm::paint(&source).len();
+                std::hint::black_box(parsed);
+                start.elapsed().as_secs_f64()
+            };
+            (0..3).map(|_| run()).fold(f64::MAX, f64::min)
+        };
+        let (small, large) = (time(100_000), time(400_000));
+        println!("{name}: {:.0} ms, {:.0} ms", small * 1e3, large * 1e3);
+        assert!(large < 9. * small + 0.1, "{name}: {small:.3} s and {large:.3} s");
     }
 }
 

@@ -1,6 +1,7 @@
 //! Numbers, names and sums of them, as Auto Assembler scripts write them. Numbers are hexadecimal.
 
 use iced_x86::Register;
+use std::fmt;
 
 const MAX_LEN: usize = 4096;
 const MAX_TERMS: usize = 64;
@@ -101,7 +102,7 @@ impl Expr {
             for factor in factors {
                 let number = match factor {
                     Term::Number(n) => *n,
-                    Term::Name(name) => names.name(name).ok_or_else(|| format!("{name} is not known"))?,
+                    Term::Name(name) => names.name(name).ok_or_else(|| format!("the name {name} is not known"))?,
                     Term::Either(name, number) => names.own_name(name).unwrap_or(*number),
                     Term::Pointer(inside) => {
                         let at = inside.value(names)?;
@@ -121,7 +122,7 @@ impl Expr {
                 continue;
             };
             if *negative || !register.is_gpr32() && !register.is_gpr64() {
-                return Err(format!("{} cannot be here", lower(register)));
+                return Err(format!("the register {} cannot be here", lower(register)));
             }
             match value {
                 1 if out.base == Register::None => out.base = register,
@@ -144,6 +145,30 @@ impl Expr {
             return Err("both registers have to have the same size".into());
         }
         Ok(out)
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, (negative, factors)) in self.terms.iter().enumerate() {
+            match (negative, i) {
+                (true, _) => write!(f, "-")?,
+                (false, 0) => {}
+                (false, _) => write!(f, "+")?,
+            }
+            for (i, factor) in factors.iter().enumerate() {
+                if i > 0 {
+                    write!(f, "*")?;
+                }
+                match factor {
+                    Term::Number(n) => write!(f, "{n:X}")?,
+                    Term::Register(r) => write!(f, "{}", lower(*r))?,
+                    Term::Name(name) | Term::Either(name, _) => write!(f, "{name}")?,
+                    Term::Pointer(inside) => write!(f, "[{inside}]")?,
+                }
+            }
+        }
+        Ok(())
     }
 }
 

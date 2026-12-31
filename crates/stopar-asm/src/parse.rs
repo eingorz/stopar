@@ -5,13 +5,17 @@ use crate::{
     expr::{Expr, Result, Term, number},
 };
 use iced_x86::{Mnemonic, Register};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Longest script, also after `define` has replaced its names.
 pub const MAX_SCRIPT: usize = 1 << 20;
-const MAX_EXPANDED: usize = 4 << 20;
+const MAX_EXPANDED: usize = 2 << 20;
 /// Most memory for one `alloc`, and most bytes of `resb`, `nop` and the like.
 pub const MAX_SPACE: u64 = 1 << 20;
+/// Most allocations and most patterns in one part of a script. Each pattern means a search of the game.
+const MAX_ALLOCS: usize = 256;
+const MAX_SCANS: usize = 512;
+const MAX_SYMBOLS: usize = 4096;
 /// Longest pattern of `aobscan`.
 const MAX_PATTERN: usize = 4096;
 /// Most messages for one script; the rest would only repeat them.
@@ -42,6 +46,13 @@ pub(crate) enum Argument {
     },
 }
 
+/// Plain numbers are by far the most common and take no memory of their own.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Value {
+    Number(u64),
+    Expr(Box<Expr>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Statement {
     /// `name:` is a label, or the address where the following lines go.
@@ -57,9 +68,14 @@ pub(crate) enum Statement {
     },
     Data {
         size: usize,
-        values: Vec<Expr>,
+        values: Vec<Value>,
     },
-    Bytes(Vec<u8>),
+    /// The same byte again and again. It is written out only when the script is translated, where the size of the
+    /// result is limited; a short line may ask for a lot.
+    Fill {
+        byte: u8,
+        count: usize,
+    },
     Align {
         to: u64,
         fill: Option<u8>,
@@ -142,6 +158,9 @@ fn strip_comments(source: &str, problems: &mut Vec<Problem>) -> Vec<String> {
     // Lua and C, until the script returns to assembler.
     let mut foreign = false;
     for (number, line) in source.lines().enumerate() {
+        if problems.len() > MAX_PROBLEMS {
+            break;
+        }
         let number = number + 1;
         let mut out = String::new();
         let mut rest = line;
@@ -220,7 +239,7 @@ struct Reader {
     /// Which part the lines belong to; `None` before the first one means both.
     enabling: Option<bool>,
     /// Texts by name, separately for both parts.
-    defines: [Vec<(String, String)>; 2],
+    defines: [HashMap<String, String>; 2],
     expanded: usize,
 }
 
@@ -262,8 +281,7 @@ impl Reader {
                 if text.len() > MAX_PATTERN * 4 {
                     return Err("the text is too long".into());
                 }
-                self.defines[part].retain(|(n, _)| *n != name);
-                self.defines[part].push((name, text));
+                self.defines[part].insert(name, text);
                 return Ok(());
             }
             let section = if part == 0 { &mut self.script.enable } else { &mut self.script.disable };
@@ -288,8 +306,9 @@ impl Reader {
                 continue;
             }
             let word = &rest[..len];
-            let found = defines.iter().find(|(name, _)| !quoted && name.eq_ignore_ascii_case(word));
-            out.push_str(found.map_or(word, |(_, text)| text));
+            let named = !quoted && !defines.is_empty();
+            let found = named.then(|| defines.get(&word.to_ascii_lowercase())).flatten();
+            out.push_str(found.map_or(word, String::as_str));
             rest = &rest[len..];
             if out.len() > MAX_EXPANDED {
                 return Err("the line is too long".into());
@@ -377,6 +396,18 @@ impl Section {
         // Several names may be in one command.
         let names = || inside.split([',', ' ']).filter(|n| !n.is_empty()).map(identifier).collect::<Result<Vec<_>>>();
         let mut push = |command| {
+            let kind = std::mem::discriminant(&command);
+            let limit = match command {
+                Command::Scan { .. } => Some((MAX_SCANS, "too many patterns")),
+                Command::Alloc { .. } => Some((MAX_ALLOCS, "too many allocations")),
+                Command::Register(_) => Some((MAX_SYMBOLS, "too many symbols")),
+                _ => None,
+            };
+            if let Some((most, why)) = limit
+                && self.commands.iter().filter(|(_, c)| std::mem::discriminant(c) == kind).count() >= most
+            {
+                return Err(why.into());
+            }
             self.commands.push((line, command));
             Ok(())
         };
@@ -452,7 +483,7 @@ impl Section {
                 Ok(())
             }
             "createthread" | "createthreadandwait" => {
-                Err(format!("{name} is not supported: a crash of the new thread would end the game"))
+                Err(format!("the command {name} is not supported: a crash of the new thread would end the game"))
             }
             "luacall" => Err("Lua is not supported yet".into()),
             _ => Err(format!("the command {} is not supported", name.chars().take(40).collect::<String>())),
@@ -485,7 +516,7 @@ impl Section {
                 let unit = [("resb", 1), ("resw", 2), ("resd", 4), ("resq", 8)];
                 let unit = unit.iter().find(|(n, _)| *n == word).map_or(1, |(_, u)| *u);
                 let count = number(rest).filter(|n| *n <= MAX_SPACE / unit);
-                Statement::Bytes(vec![0; (count.ok_or("this is not a size")? * unit) as usize])
+                Statement::Fill { byte: 0, count: (count.ok_or("this is not a size")? * unit) as usize }
             }
             "align" => {
                 let mut parts = rest.split([' ', ',']).filter(|p| !p.is_empty()).map(number);
@@ -495,9 +526,9 @@ impl Section {
             }
             "nop" if !rest.is_empty() && number(rest).is_some() => {
                 let count = number(rest).filter(|n| *n <= MAX_SPACE);
-                Statement::Bytes(vec![0x90; count.ok_or("too many bytes")? as usize])
+                Statement::Fill { byte: 0x90, count: count.ok_or("too many bytes")? as usize }
             }
-            "int" if number(rest) == Some(3) => Statement::Bytes(vec![0xcc]),
+            "int" if number(rest) == Some(3) => Statement::Fill { byte: 0xcc, count: 1 },
             _ => instruction(prefix, &word, rest)?,
         };
         if prefix.is_some() && !matches!(statement, Statement::Instruction { .. }) {
@@ -517,17 +548,23 @@ fn first_word(text: &str) -> (String, &str) {
 
 fn data(size: usize, text: &str) -> Result<Statement> {
     let mut values = Vec::new();
-    let number = |value| Expr { terms: vec![(false, vec![Term::Number(value)])] };
     for item in items(text)? {
         if let Some(text) = item.strip_prefix('\'').and_then(|t| t.strip_suffix('\''))
             && size <= 2
         {
             match size {
-                1 => values.extend(text.bytes().map(|b| number(b.into()))),
-                _ => values.extend(text.encode_utf16().map(|b| number(b.into()))),
+                1 => values.extend(text.bytes().map(|b| Value::Number(b.into()))),
+                _ => values.extend(text.encode_utf16().map(|b| Value::Number(b.into()))),
             }
         } else {
-            values.push(Expr::parse(&item)?);
+            let value = Expr::parse(&item)?;
+            values.push(match value.terms.as_slice() {
+                [(false, factors)] if matches!(factors.as_slice(), [Term::Number(_)]) => match factors[0] {
+                    Term::Number(number) => Value::Number(number),
+                    _ => Value::Expr(Box::new(value)),
+                },
+                _ => Value::Expr(Box::new(value)),
+            });
         }
     }
     if values.is_empty() { Err("the values are missing".into()) } else { Ok(Statement::Data { size, values }) }
@@ -582,7 +619,7 @@ fn items(text: &str) -> Result<Vec<String>> {
 
 fn instruction(prefix: Option<Prefix>, name: &str, rest: &str) -> Result<Statement> {
     let shown = || name.chars().take(40).collect::<String>();
-    let mnemonic = encode::mnemonic(name).ok_or_else(|| format!("{} is not an instruction", shown()))?;
+    let mnemonic = encode::mnemonic(name).ok_or_else(|| format!("there is no instruction {}", shown()))?;
     let mut rest = rest;
     let mut reach = None;
     if matches!(mnemonic, Mnemonic::Jmp | Mnemonic::Call) || name.starts_with('j') {

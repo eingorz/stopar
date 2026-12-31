@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(space(0x40a000).wine_slack(&maps, u64::MAX), None);
         let used = parse("400000-40a000 r-xp 0 0:0 7 /g.exe\n40a000-40b000 rwxp 0 0:0 0\n40b000-900000 ---p 0 0:0 0\n");
         assert_eq!(space(0x40a000).wine_slack(&used, 0x1000), Some(0x40b000));
-        assert!(space(0x40a000).used_slack(&used).eq([0x40a000..0x40b000]));
+        assert!(space(0x40a000).used_slack(&used).eq(std::iter::once(0x40a000..0x40b000)));
         assert_eq!(space(0x40a000).used_slack(&maps).count(), 0);
     }
 }
