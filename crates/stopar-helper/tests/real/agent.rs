@@ -1,0 +1,382 @@
+//! The whole way of an AI agent on a running program: a client from the official SDK starts `stopar-mcp`, which connects
+//! to a session as the window has it, and the user answers its questions.
+
+use crate::{
+    checks::{
+        Outcome, code, code_unchanged, ensure, hp_falls, next_line, runs, site_is_original, spawn_role, wait_until,
+    },
+    pointers::placeholder,
+    rig::{HELPER, Kind, Options, Platform, Rig, Via, tmp},
+    table::config,
+};
+use libtest_mimic::Failed;
+use rmcp::{
+    RoleClient, ServiceExt, model::CallToolRequestParams, service::RunningService, transport::TokioChildProcess,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::channel,
+    },
+    thread::{self, sleep},
+    time::{Duration, Instant},
+};
+use stopar_app::{AgentChange, AgentInfo, Command, Config, Error, Origin, Reply, SpeedState, Worker};
+use tokio::runtime::Runtime;
+
+/// The MCP client of the agent.
+struct Agent {
+    runtime: Runtime,
+    client: Option<RunningService<RoleClient, ()>>,
+}
+
+impl Agent {
+    fn start(folder: &Path) -> Result<Self, Failed> {
+        let program = Path::new(HELPER).with_file_name("stopar-mcp");
+        ensure!(program.is_file(), "{} is missing, build it with cargo build --workspace", program.display());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let mut command = tokio::process::Command::new(program);
+        command.env("XDG_RUNTIME_DIR", folder);
+        let client =
+            runtime.block_on(async { ().serve(TokioChildProcess::new(command)?).await.map_err(Failed::from) })?;
+        Ok(Self { runtime, client: Some(client) })
+    }
+
+    /// The answer, or the error the agent reads.
+    fn call(&self, tool: &'static str, args: Value) -> Result<Result<Value, String>, Failed> {
+        let Value::Object(args) = args else { return Err("no arguments".into()) };
+        let client = self.client.as_ref().ok_or("the client has ended")?;
+        let request = CallToolRequestParams::new(tool).with_arguments(args);
+        let result = self.runtime.block_on(client.call_tool(request))?;
+        let text = result.content.first().and_then(|c| c.as_text()).ok_or("no text")?.text.clone();
+        Ok(if result.is_error == Some(true) { Err(text) } else { Ok(serde_json::from_str(&text)?) })
+    }
+
+    fn get(&self, tool: &'static str, args: Value) -> Result<Value, Failed> {
+        let what = format!("{tool} {args}");
+        self.call(tool, args)?.map_err(|e| format!("{what}: {e}").into())
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = self.runtime.block_on(client.cancel());
+        }
+    }
+}
+
+fn ask(worker: &Worker, command: Command) -> Result<Reply, Error> {
+    let (sender, receiver) = channel();
+    worker.send(Origin::User, command, move |reply| drop(sender.send(reply)));
+    receiver.recv_timeout(Duration::from_secs(60)).unwrap_or(Err(Error::Internal))
+}
+
+struct Player {
+    rig: Rig,
+    worker: Worker,
+    agent: Agent,
+}
+
+fn start_game(kind: Kind, args: &[&str]) -> Rig {
+    let via = if kind.platform == Platform::Proton { Via::Test } else { Via::Namespace };
+    Rig::start(kind, via, Options { args, ..Default::default() })
+}
+
+fn agent_config(id: &str) -> Result<(Config, PathBuf), Failed> {
+    let folder = tmp().join(id).join("xdg");
+    fs::create_dir_all(&folder)?;
+    Ok((Config { runtime: Some(folder.clone()), ..config(id) }, folder))
+}
+
+impl Player {
+    fn start(kind: Kind, args: &[&str]) -> Result<Self, Failed> {
+        let rig = start_game(kind, args);
+        // Its folder stays when the game starts anew.
+        let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
+        let worker = Worker::start(config);
+        ask(&worker, Command::Attach { pid: rig.pid })?;
+        ask(&worker, Command::AllowAgents { on: true })?;
+        Ok(Self { rig, worker, agent: Agent::start(&folder)? })
+    }
+
+    fn addr(&self, name: &str) -> u64 {
+        self.rig.addr(name)
+    }
+
+    /// Calls a tool that asks, and answers as the user, who sees `change` first.
+    fn change(
+        &self,
+        tool: &'static str,
+        args: Value,
+        allow: bool,
+        check: impl Fn(&AgentChange) -> bool + Sync,
+    ) -> Result<Result<Value, String>, Failed> {
+        let (sender, asked) = channel();
+        let queue = self.worker.sender();
+        let done = Arc::new(AtomicBool::new(false));
+        let over = done.clone();
+        // The user looks at the window while the agent waits.
+        let user = thread::spawn(move || {
+            while !over.load(Relaxed) {
+                let (to, info) = channel();
+                queue.send(Origin::User, Command::AgentInfo, move |reply| drop(to.send(reply)));
+                if let Ok(Ok(Reply::Agents(AgentInfo { question: Some(question), .. }))) = info.recv() {
+                    let _ = sender.send(question.change);
+                    let reason = String::new();
+                    queue.send(Origin::User, Command::AnswerAgent { id: question.id, allow, reason }, |_| {});
+                }
+                sleep(Duration::from_millis(10));
+            }
+        });
+        let answer = self.agent.call(tool, args);
+        done.store(true, Relaxed);
+        user.join().map_err(|_| "the user has panicked")?;
+        let change = asked.try_recv().map_err(|_| format!("{tool}: no question, {answer:?}"))?;
+        ensure!(check(&change), "{tool}: {change:?}");
+        answer
+    }
+
+    fn agree(&self, tool: &'static str, args: Value) -> Result<Value, Failed> {
+        self.change(tool, args, true, |_| true)?.map_err(|e| format!("{tool}: {e}").into())
+    }
+
+    /// The player loses 13 health.
+    fn hit(&self) -> Outcome {
+        let done = self.rig.mem.read_u32(self.addr("actions"))?;
+        self.rig.act(1);
+        wait_until("the action", || self.rig.mem.read_u32(self.addr("actions")).is_ok_and(|now| now > done))
+    }
+
+    fn health(&self) -> Result<f32, Failed> {
+        Ok(f32::from_le_bytes(self.rig.mem.read_array(self.addr("health"))?))
+    }
+
+    /// Finds the health as a number in the game, down to its address.
+    fn find_health(&self, addr: u64, mut now: i32) -> Result<Value, Failed> {
+        let agent = &self.agent;
+        let mut last = agent.get("first_scan", json!({"type": "float", "compare": "exact", "value": now}))?;
+        for _ in 0..3 {
+            self.hit()?;
+            now -= 13;
+            last = agent.get("next_scan", json!({"compare": "exact", "value": now}))?;
+        }
+        ensure!(last["running"] == false && last["results"].as_u64().is_some_and(|n| (1..=10).contains(&n)), "{last}");
+        let address = format!("{addr:X}");
+        let row = last["rows"].as_array().and_then(|rows| rows.iter().find(|r| r["address"] == address.as_str()));
+        Ok(row.ok_or(format!("{address} was not found: {last}"))?.clone())
+    }
+}
+
+pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
+    let p = Player::start(kind, &[])?;
+    let agent = &p.agent;
+    let status = agent.get("status", json!({}))?;
+    ensure!(status["game"]["bits"] == kind.bits && status["game"]["running"] == true, "{status}");
+    let runtime = format!("{:?}", kind.platform).to_lowercase();
+    ensure!(status["game"]["runtime"] == runtime.as_str(), "{status}");
+    p.find_health(p.addr("health"), 100)?;
+
+    let address = format!("{:X}", p.addr("health"));
+    let entry = agent.get("add_address", json!({"address": address, "type": "float", "description": "Health"}))?;
+    let entry = entry["entry"].clone();
+    // Refused: nothing changes, neither now nor later.
+    let shown = |c: &AgentChange| match c {
+        AgentChange::Value { name, addr, old, new, code, .. } => {
+            name.as_deref() == Some("Health") && *addr == p.addr("health") && old == "61" && new == "250" && !code
+        }
+        _ => false,
+    };
+    let args = json!({"entry": entry, "value": 250});
+    let refused = p.change("set_value", args.clone(), false, shown)?;
+    ensure!(refused.as_ref().is_err_and(|e| e.contains("refused")), "{refused:?}");
+    ensure!(p.health()? == 61., "{}", p.health()?);
+    // The same again does not even ask. Another value does, and the user agrees.
+    ensure!(agent.call("set_value", args)?.is_err(), "it was not refused again");
+    p.agree("set_value", json!({"entry": entry, "value": 251}))?;
+    ensure!(p.health()? == 251., "{}", p.health()?);
+
+    p.agree("freeze", json!({"entry": entry, "on": true, "value": 300}))?;
+    wait_until("the frozen value", || p.health().is_ok_and(|h| h == 300.))?;
+    p.hit()?;
+    wait_until("the frozen value again", || p.health().is_ok_and(|h| h == 300.))?;
+    let table = agent.get("list_table", json!({}))?;
+    ensure!(table["rows"][0]["frozen"] == true && table["rows"][0]["value"] == "300", "{table}");
+    // The access ends, what the user has agreed to stays.
+    ask(&p.worker, Command::AllowAgents { on: false })?;
+    ensure!(agent.call("status", json!({}))?.is_err_and(|e| e.contains("Agents")), "it still has access");
+    p.hit()?;
+    wait_until("the frozen value without the agent", || p.health().is_ok_and(|h| h == 300.))?;
+    ask(&p.worker, Command::AllowAgents { on: true })?;
+    p.agree("freeze", json!({"entry": entry, "on": false}))?;
+    p.hit()?;
+    ensure!(p.health()? == 287., "{}", p.health()?);
+    // The user takes the write back.
+    ask(&p.worker, Command::UndoAnyway)?;
+    ensure!(p.health()? == 61., "{}", p.health()?);
+    runs(&p.rig)
+}
+
+pub fn changes_code(kind: Kind) -> Outcome {
+    let p = Player::start(kind, &["--hot"])?;
+    let before = code(&p.rig)?;
+    let site = p.addr("hook_site");
+    // `sub eax, edx` becomes nothing.
+    let args = json!({"address": format!("{:X}", site + 2), "bytes": "90 90"});
+    let shown = |c: &AgentChange| match c {
+        AgentChange::Bytes { code: true, was, will_be, .. } => {
+            was.len() == 1 && was[0].starts_with("sub ") && will_be.len() == 2 && will_be.iter().all(|l| l == "nop")
+        }
+        _ => false,
+    };
+    ensure!(p.change("write_bytes", args, false, shown)?.is_err(), "it was not refused");
+    ensure!(site_is_original(&p.rig), "refused code was written");
+    p.agree("write_bytes", json!({"address": format!("{:X}", site + 2), "bytes": "66 90"}))?;
+    ensure!(!site_is_original(&p.rig), "the code is the same");
+    ask(&p.worker, Command::Undo)?;
+    code_unchanged(&p.rig, &before)?;
+    hp_falls(&p.rig)?;
+
+    // A script, which the user sees whole.
+    let script = p.agent.get("create_script", json!({"address": format!("{site:X}"), "description": "Damage"}))?;
+    let on = json!({"entry": script["entry"], "on": true});
+    let text = script["text"]["untrusted"].as_str().ok_or("no text")?.to_owned();
+    let whole = |c: &AgentChange| match c {
+        AgentChange::Script { on: true, text: shown, name, .. } => shown.trim_end() == text && name == "Damage",
+        _ => false,
+    };
+    p.change("toggle_script", on, true, whole)??;
+    ensure!(!site_is_original(&p.rig), "the script did nothing");
+    hp_falls(&p.rig)?;
+    p.agree("toggle_script", json!({"entry": script["entry"], "on": false}))?;
+    ensure!(site_is_original(&p.rig), "the code is not back");
+
+    p.agree("set_speed", json!({"speed": 2}))?;
+    let speed = || match ask(&p.worker, Command::SpeedInfo) {
+        Ok(Reply::Speed(info)) => Some(info),
+        _ => None,
+    };
+    ensure!(speed().is_some_and(|s| s.speed == 2. && s.state == SpeedState::On), "{:?}", speed());
+    p.agree("turn_off_speed", json!({}))?;
+    wait_until("the real time", || speed().is_some_and(|s| s.state == SpeedState::Off))?;
+    code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}
+
+pub fn finds_code(kind: Kind) -> Outcome {
+    let p = Player::start(kind, &[])?;
+    let (hp, site) = (p.addr("hp"), p.addr("hook_site"));
+    let args = json!({"address": format!("{hp:X}"), "type": "4 bytes", "access": "writes", "seconds": 20});
+    let found = p.agent.get("find_access", args)?;
+    let row = &found["rows"][0];
+    // mov [rcx], eax
+    ensure!(row["address"] == format!("{:X}", site + 4).as_str() && row["writes"] == true, "{found}");
+    let register = if kind.bits == 64 { "rcx" } else { "ecx" };
+    ensure!(row["registers"][register] == format!("{hp:X}").as_str() && row["last_offset"] == 0, "{found}");
+    ensure!(row["instruction"]["untrusted"].as_str().is_some_and(|t| t.starts_with("mov")), "{found}");
+    let watch = found["watch"].clone();
+    let stopped = p.agent.get("stop_watch", json!({"watch": watch}))?;
+    ensure!(stopped["running"].is_null() && stopped["hits"].as_u64() >= Some(1), "{stopped}");
+    let code = p.agent.get("disassemble", json!({"address": format!("{site:X}"), "before": 2, "count": 5}))?;
+    ensure!(code["rows"].as_array().is_some_and(|rows| rows.len() == 7), "{code}");
+    // A search of an agent ends with it.
+    let args = json!({"address": format!("{hp:X}"), "access": "writes", "seconds": 20});
+    p.agent.get("find_access", args)?;
+    let Player { agent, worker, rig } = p;
+    drop(agent);
+    wait_until("the end of the search", || match ask(&worker, Command::Watches) {
+        Ok(Reply::Watches(all)) => all.iter().all(|w| w.state != stopar_app::WatchState::Running),
+        _ => false,
+    })?;
+    runs(&rig)
+}
+
+pub fn keeps_pointers(kind: Kind) -> Outcome {
+    let mut p = Player::start(kind, &["--world"])?;
+    let health = format!("{:X}", p.addr("player_health"));
+    let args = json!({"address": health, "type": "float", "name": "Health"});
+    let mut found = p.agent.get("find_pointers", args.clone())?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while found["running"] == true {
+        ensure!(Instant::now() < deadline, "{found}");
+        found = p.agent.get("wait_job", json!({"seconds": 10}))?;
+    }
+    ensure!(found["paths"].as_u64() >= Some(2), "{found}");
+    // The game starts again, and only the user can open it.
+    let id = p.rig.pid;
+    // SAFETY: we started the process.
+    unsafe { libc::kill(id, libc::SIGKILL) };
+    wait_until("the end of the program", || !p.rig.mem.is_alive())?;
+    let e = p.agent.call("first_scan", json!({"type": "float", "compare": "exact", "value": 100}))?;
+    ensure!(e.as_ref().is_err_and(|e| e.contains("has ended")), "{e:?}");
+    drop(std::mem::replace(&mut p.rig, placeholder()));
+    p.rig = start_game(kind, &["--world"]);
+    ask(&p.worker, Command::Attach { pid: p.rig.pid })?;
+    let row = p.find_health(p.addr("player_health"), 100)?;
+    let rows = p.agent.get("scan_results", json!({}))?;
+    let leading = |r: &Value| r["leading_paths"].as_u64().unwrap_or(0);
+    let mut best = rows["rows"].as_array().ok_or("no rows")?.iter().max_by_key(|r| leading(r)).cloned();
+    // The ends of the paths are counted in the background.
+    wait_until("the paths are counted", || {
+        let rows = p.agent.get("scan_results", json!({}));
+        best = rows.ok().and_then(|r| r["rows"].as_array()?.iter().max_by_key(|r| leading(r)).cloned());
+        best.as_ref().is_some_and(|r| leading(r) >= 2)
+    })?;
+    ensure!(best.as_ref().is_some_and(|b| b["address"] == row["address"]), "{best:?}");
+    let checked = p.agent.get("check_pointers", json!({"address": row["address"]}))?;
+    ensure!(checked["restarts"] == 1 && checked["rows"][0]["survived_restarts"] == 1, "{checked}");
+    let entry = p.agent.get("add_pointer", json!({}))?["entry"].clone();
+    let table = p.agent.get("list_table", json!({}))?;
+    let added = table["rows"].as_array().and_then(|rows| rows.iter().find(|r| r["entry"] == entry)).cloned();
+    ensure!(added.as_ref().is_some_and(|r| r["address"] == row["address"]), "{table}");
+    // Paths that took a restart to check are not thrown away for a new search.
+    let e = p.agent.call("find_pointers", args)?;
+    ensure!(e.as_ref().is_err_and(|e| e.contains("would delete")), "{e:?}");
+    runs(&p.rig)
+}
+
+pub fn killed(kind: Kind) -> Outcome {
+    let rig = start_game(kind, &["--hot"]);
+    let before = code(&rig)?;
+    let id = format!("agent-{}", rig.id);
+    let (config, folder) = agent_config(&id)?;
+    let agent = Agent::start(&folder)?;
+    let (mut window, mut lines) = spawn_role(&["agent", &rig.pid.to_string(), &id], &rig.id);
+    let ready = next_line(&mut lines)?;
+    ensure!(ready == "ready", "{ready}");
+    let site = format!("{:X}", rig.addr("hook_site"));
+    let script = agent.get("create_script", json!({"address": site, "description": "x"}))?;
+    agent.get("toggle_script", json!({"entry": script["entry"], "on": true}))?;
+    ensure!(!site_is_original(&rig), "the script did nothing");
+    window.kill()?;
+    window.wait()?;
+    wait_until("the original code", || site_is_original(&rig))?;
+    let e = agent.call("status", json!({}))?;
+    ensure!(e.as_ref().is_err_and(|e| e.contains("does not let agents in") || e.contains("has ended")), "{e:?}");
+    // The socket of the killed window is replaced by the next one, and the same agent goes on.
+    let worker = Worker::start(config);
+    ask(&worker, Command::Attach { pid: rig.pid })?;
+    ask(&worker, Command::AllowAgents { on: true })?;
+    let status = agent.get("status", json!({}))?;
+    ensure!(status["game"]["running"] == true, "{status}");
+    code_unchanged(&rig, &before)?;
+    runs(&rig)
+}
+
+/// A window that gets killed. Its user agrees to everything.
+pub fn role(args: &[String]) {
+    let worker = Worker::start(agent_config(&args[1]).unwrap().0);
+    ask(&worker, Command::Attach { pid: args[0].parse().unwrap() }).unwrap();
+    ask(&worker, Command::AllowAgents { on: true }).unwrap();
+    println!("ready");
+    loop {
+        if let Ok(Reply::Agents(AgentInfo { question: Some(question), .. })) = ask(&worker, Command::AgentInfo) {
+            let _ = ask(&worker, Command::AnswerAgent { id: question.id, allow: true, reason: String::new() });
+        }
+        sleep(Duration::from_millis(10));
+    }
+}

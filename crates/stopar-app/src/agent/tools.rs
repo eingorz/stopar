@@ -519,7 +519,7 @@ fn check_text(text: &str) -> Result<(), Error> {
 
 fn code(session: &mut Session, wish: &ask::Disassemble) -> Result<Value, Error> {
     let addr = resolve(session, &wish.address)?;
-    let (before, after) = (wish.before.min(50) as usize, wish.count.clamp(1, MAX_ROWS) as usize);
+    let (before, after) = (wish.before.min(50) as usize, wish.count.clamp(1, MAX_ROWS) as usize - 1);
     let view = get!(session, Command::Disassemble { addr, before, after }, Reply::Code(view) => view);
     let one = |line: &crate::CodeLine| {
         let bytes: Vec<String> = line.bytes.iter().map(|b| format!("{b:02X}")).collect();

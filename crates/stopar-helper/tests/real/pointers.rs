@@ -74,7 +74,7 @@ impl User {
 }
 
 /// Stands in for a program that has ended.
-fn placeholder() -> Rig {
+pub fn placeholder() -> Rig {
     Rig {
         id: "none".into(),
         pid: 0,
