@@ -15,7 +15,7 @@ publish = false
 futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 # The API changes quickly, so the version is exact. It selects GPUI 0.3.0.
 gpui-kit = "=1.2.0"
-iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "nasm"] }
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "encoder", "instr_info", "nasm", "op_code_info"] }
 libc = "0.2.192"
 libtest-mimic = "0.8.2"
 lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }

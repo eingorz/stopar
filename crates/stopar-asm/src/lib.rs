@@ -3,9 +3,15 @@
 
 mod access;
 mod back;
+mod encode;
+mod expr;
+mod link;
+mod parse;
 
 pub use access::{Accessor, Base, Code, Moment, Registers, Sure, accessor};
 pub use back::{needed, starts_before};
+pub use link::{Alloc, Area, Chunk, Game, Known, Linked, Resolved, assemble};
+pub use parse::{MAX_SCRIPT, Pattern, Problem, Script};
 
 use iced_x86::{
     Decoder, DecoderError, DecoderOptions, FlowControl, Formatter, FormatterOutput, FormatterTextKind, Instruction,

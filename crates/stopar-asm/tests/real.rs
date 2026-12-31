@@ -1,8 +1,15 @@
 //! Real code compared with `objdump`, and random bytes.
 
 use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, OpAccess, OpKind, Register};
-use std::{collections::BTreeMap, process::Command};
-use stopar_asm::{Bits, Code, Flow, Moment, Registers, Sure, accessor, disassemble, needed, starts_before};
+use std::{
+    collections::{BTreeMap, HashSet},
+    process::Command,
+    thread,
+};
+use stopar_asm::{
+    Area, Bits, Code, Flow, Game, Moment, Pattern, Registers, Sure, accessor, assemble, disassemble, needed,
+    starts_before,
+};
 use stopar_testprogs as programs;
 
 struct Known {
@@ -263,4 +270,116 @@ fn random_bytes() {
             }
         }
     }
+}
+
+/// Only numbers, no names.
+struct Plain(Bits);
+
+impl Game for Plain {
+    fn bits(&self) -> Bits {
+        self.0
+    }
+
+    fn name(&self, _: &str) -> Option<u64> {
+        None
+    }
+
+    fn read(&self, _: u64, _: usize) -> Option<Vec<u8>> {
+        None
+    }
+
+    fn is_code(&self, _: u64) -> bool {
+        false
+    }
+
+    fn scan(&self, _: &Area, _: &Pattern) -> Result<Vec<u64>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// Text of `objdump` as a script would have it, or `None` for what only `objdump` writes.
+fn as_script(theirs: &str) -> Option<String> {
+    let text = theirs.split(['#', '<']).next().unwrap_or_default().trim();
+    let words = [
+        "rip", "BCST", "{", "FWORD", "ds:", "cs:", "ss:", "es:", "*1", "eiz", "riz", ".s", "PTR 0x", "data16", "rex",
+        "notrack", "addr32", "addr16", "movs ", "stos ", "scas ", "lods ", "cmps ", "bnd",
+    ];
+    (!words.iter().any(|w| text.contains(w))).then(|| text.to_owned())
+}
+
+/// Each instruction is translated from its text again, from ours and from that of `objdump`. The result has to do
+/// the same, even where there are more ways to write it as bytes.
+#[test]
+fn text_becomes_the_same_instruction() {
+    let texts = |file: &str| -> BTreeMap<u64, String> {
+        let out = Command::new("objdump").args(["-d", "-w", "-M", "intel", "--no-show-raw-insn", file]).output();
+        let out = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let line = |l: &str| {
+            let (addr, text) = l.split_once(":\t")?;
+            Some((u64::from_str_radix(addr.trim(), 16).ok()?, text.trim().to_owned()))
+        };
+        out.lines().filter_map(line).collect()
+    };
+    let check = |file: &str, bits: Bits, runs: &[Run]| {
+        let (game, theirs) = (Plain(bits), texts(file));
+        let (mut seen, mut count, mut same_length, mut from_theirs) = (HashSet::new(), 0, 0, 0);
+        let mut failed: BTreeMap<String, String> = BTreeMap::new();
+        let (mut unsupported, mut lines_of) = (0, 0);
+        for run in runs {
+            for line in disassemble(&run.code, run.start, bits, usize::MAX) {
+                let at = (line.addr - run.start) as usize;
+                let bytes = &run.code[at..at + line.len];
+                if line.flow == Flow::Invalid || !seen.insert(bytes) {
+                    continue;
+                }
+                // AVX-512 and marks for jumps are not supported.
+                lines_of += 1;
+                let evex = bytes.contains(&0x62) && line.mnemonic.starts_with('v')
+                    || line.mnemonic.starts_with('k')
+                    || line.mnemonic.starts_with("notrack");
+                if evex {
+                    unsupported += 1;
+                    continue;
+                }
+                let show = |line: &stopar_asm::Line| line.text(|a| format!("{a:X}"));
+                let text = show(&line);
+                let mut attempt = |source: &str| {
+                    let result = assemble(source, line.addr, &game).map_err(|p| p[0].text.clone());
+                    let again = result.as_ref().map(|b| show(&disassemble(b, line.addr, bits, 1)[0]));
+                    // Both orders of an exchange are the same.
+                    let sorted = |text: &str| {
+                        let mut parts: Vec<_> = text.strip_prefix("xchg ")?.split(", ").map(str::to_owned).collect();
+                        parts.sort();
+                        Some(parts)
+                    };
+                    if again.as_ref().is_ok_and(|again| {
+                        *again == text || sorted(again).is_some_and(|again| Some(again) == sorted(&text))
+                    }) {
+                        return result.is_ok_and(|b| b.len() <= bytes.len());
+                    }
+                    failed.entry(line.mnemonic.clone()).or_insert(format!("{source} -> {again:?}, was {text}"));
+                    false
+                };
+                count += 1;
+                same_length += usize::from(attempt(&text));
+                if let Some(source) = theirs.get(&line.addr).and_then(|t| as_script(t)) {
+                    from_theirs += 1;
+                    attempt(&source);
+                }
+            }
+        }
+        let name = file.rsplit('/').next().unwrap_or(file);
+        println!(
+            "{name} {bits:?}: {count} different instructions, {from_theirs} also from objdump, {same_length} not \
+             longer, {unsupported} of {lines_of} are AVX-512 or marked jumps, {} kinds failed: {failed:#?}",
+            failed.len()
+        );
+        assert!(failed.is_empty(), "{failed:#?}");
+    };
+    let all = real_code();
+    thread::scope(|scope| {
+        for (file, bits, runs) in &all {
+            scope.spawn(move || check(file, *bits, runs));
+        }
+    });
 }
