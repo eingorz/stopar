@@ -37,7 +37,7 @@ Doporučuji `gpui-kit` 1.2.0 (longbridge, dříve gpui-component), který přip�
 
 **Jedna sada příkazů:** připojení, sken, výsledky, tabulka, disassembler i skripty jsou příkazy v `stopar-app`. Volá je okno, Lua a později MCP, takže logika je napsaná jednou. Každý příkaz nese původce (uživatel, Lua, později agent) a říká, jestli jen čte, zapisuje, nebo vkládá kód. Zápisy se ukládají do historie s původními bajty, aby šly vrátit.
 
-Sken běží paralelně po blocích na pozadí, výsledky leží v `mmap` souborech a UI čte jen viditelné řádky. Keystone (GPL-2.0) nepoužijeme; Auto Assembler skládá instrukce přes `iced-x86`, textový parser je vlastní.
+Sken běží paralelně po blocích na pozadí, výsledky leží v `mmap` souborech a UI čte jen viditelné řádky. Soubory jsou komprimované (LZ4) a nemají jméno, takže je kernel uvolní i po pádu. Leží v `~/.cache/stopar`, výchozí limit je 16 GiB a 1 GiB na disku zůstává vždy volný. Když místo dochází, zahodí se nejstarší kroky a undo na ně už nejde. Keystone (GPL-2.0) nepoužijeme; Auto Assembler skládá instrukce přes `iced-x86`, textový parser je vlastní.
 
 ## Proton jako základ
 
@@ -57,9 +57,9 @@ S `ptrace_scope=1` smí proces otevřít cizí paměť k zápisu jen svým potom
 | Spuštění hry přes `stopar run` | Bez roota, hra je potomek helperu. **Ověřeno** nativně i ve Wine. Nejde připojit k běžící hře a po konci helperu přístup zaniká. Když se hra spustí ve vlastním user namespace, zaniknout nemusí; přístup zvenku je ověřený, některé distribuce ale tyto namespace omezují. |
 | `ptrace_scope=0` | Oslabí celý systém. Stopar to nikdy neudělá ani nenabídne. |
 
-Postup: nejdřív zkusit přímý přístup, při odmítnutí nabídnout helper. Helper ověří, že cíl patří volajícímu uživateli a není chráněný (setuid, capabilities, zákaz dumpu), otevře `/proc/pid/mem` a předá file descriptor přes unix socket. Ptrace operace dělá vždy on; kde stačí přímý přístup, běží bez roota. Protokol má čtyři požadavky: otevřít, alokovat, přepsat nejvýš 32 bajtů, vrátit. UI nikdy neběží jako root.
+Postup: nejdřív zkusit přímý přístup, při odmítnutí nabídnout helper. Helper ověří, že cíl patří volajícímu uživateli a není chráněný (setuid, capabilities, zákaz dumpu), otevře `/proc/pid/mem` a předá file descriptor přes unix socket. Ptrace operace dělá vždy on; kde stačí přímý přístup, běží bez roota a bez hesla. Protokol má čtyři požadavky: otevřít, alokovat, přepsat nejvýš 32 bajtů, vrátit. UI nikdy neběží jako root.
 
-Cesta s heslem přes `pkexec` je napsaná, ale **neověřená**: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1` (dva dotazy na heslo).
+Cesta s heslem přes `pkexec` **není připravená k použití**: kontrola helperu našla chyby, které ještě nejsou opravené. Testy na jednom stroji prošly, nativně 64bit a ve Wine 32bit: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1` (dva dotazy na heslo).
 
 ## Breakpointy a injection
 
@@ -156,14 +156,31 @@ Změřeno na kernelu 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 a Proton Exper
 | `perf` watchpoint, i z procesu bez přístupu k paměti | ano | ano | ano |
 | Alokace, hook, vrácení bajtů, program běží dál | ano | ano, u 32bit jen pár stránek | ano |
 | `kill -9` helperu, UI a watchpointu | běží dál | běží dál | běží dál |
-| Helper s heslem přes `pkexec` | neověřeno | neověřeno | není potřeba |
+| Helper s heslem přes `pkexec` (není připravený k použití) | ano, jen 64bit | ano, jen 32bit | není potřeba |
 
 **Neověřeno:** skutečná hra, Proton spuštěný klientem Steam, jiné verze Protonu a runtime, Steam ve Flatpaku, CPU Intel, jiné distribuce a souběh s aplikací, kterou právě ladí `wineserver`.
 
+## Výsledky kroku 2
+
+Příkazy skenu jsou v `stopar-app`, okno zatím není. `cargo test` porovnává sken s pomalou referenční implementací na náhodných datech a ověřuje ho na testovacích programech nativně, ve Wine i v Protonu, 64 i 32bit. Naměřené časy jsou v [README](README.md#scan-speed).
+
+- **Hra běží dál:** sken nepoužívá ptrace, jen čte `/proc/pid/mem` na polovině vláken CPU s nižší prioritou. Data tedy nejsou z jednoho okamžiku.
+- **Zmizelá paměť:** `/proc/pid/mem` čte i mapování bez práv, a to jako nuly. Wine na ně mění uvolněnou paměť, proto se čte jen to, co je podle `/proc/pid/maps` na začátku skenu čitelné. Souhrn říká, kolik bajtů se přečetlo, kolik ne a kolik výsledků kvůli tomu odpadlo.
+- **Oblasti:** výchozí je zapisovatelná paměť. Mapování zařízení z `/dev` se nečtou nikdy, čtení registrů grafické karty může mít vedlejší účinky.
+- **Zarovnání:** podle typu, nejvýš 4; jde změnit na mocninu dvou do 4096.
+- **Celá čísla:** bajt se bere jako bez znaménka, delší typy se znaménkem. Přesná hodnota přijme obojí a zadané číslo mimo rozsah znaménko přepne.
+- **Floaty:** `87` najde 86,5 až 87,5, další možnosti jsou useknutí a přesná shoda. Subnormální floaty se u první a druhé možnosti přeskočí, jsou to skoro vždy malá celá čísla.
+- **All:** číselné typy, do kterých se hodnota vejde. Text a pole bajtů mají vlastní typ, nejvýš 4096 bajtů.
+- **Filtr kolísání:** výsledky se po zvolenou dobu kontrolují každých 100 ms. Označené se skryjí, další sken je počítá dál, takže jdou znovu zobrazit. Změnu, která se mezi dvěma kontrolami vrátí, filtr nevidí.
+- **Skupiny snapshotů:** jen číselné typy; vztah jiná, vyšší nebo nižší hodnota po akci.
+- **Prázdný sken:** výsledek nese návrh, co zkusit dál (všechny typy, bez zarovnání, i nezapisovatelnou paměť).
+
+**Neověřeno:** skutečná hra, paměť větší než zhruba 1 GB, jiný CPU a pomalý disk. CI na GitHubu má jen 64bit nativní testy a zatím neproběhlo.
+
 ## Pořadí kroků
 
-1. **Hotovo:** testovací programy, základ `stopar-app`, `stopar-target`, přímý přístup a helper. Zbývá ověřit cestu s heslem.
-2. Sken, filtr kolísání, skupiny snapshotů.
+1. **Hotovo:** testovací programy, základ `stopar-app`, `stopar-target`, přímý přístup a helper. Zbývá opravit nálezy z kontroly helperu.
+2. **Hotovo:** sken, filtr kolísání, skupiny snapshotů.
 3. UI: výběr procesu, sken, výsledky, tabulka, freeze; `.CT`.
 4. Pointer scan, hledání base address, porovnání po restartu.
 5. Disassembler, hex view, find what writes/accesses.
