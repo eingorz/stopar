@@ -51,10 +51,11 @@ the script that changes it.*
 
 ## Build and run
 
-You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101 and the
-development files of `libxcb`, `libxkbcommon` and `libxkbcommon-x11`. On Arch these
-are the packages `libxcb`, `libxkbcommon` and `libxkbcommon-x11`; other
-distributions have not been tried. A C compiler builds the test program.
+You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101, a C compiler,
+`pkg-config` and the development files of `fontconfig`, `libxcb`, `libxkbcommon` and
+`libxkbcommon-x11`. On Arch these are the packages `gcc`, `pkgconf`, `fontconfig`,
+`libxcb`, `libxkbcommon` and `libxkbcommon-x11`; other distributions have not been
+tried.
 
 ```sh
 cargo run --release                                  # the window
