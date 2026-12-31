@@ -182,7 +182,7 @@ impl Main {
                 .when(on, |this| this.bg(rgb(RAISED)))
                 .hover(|s| s.text_color(rgb(TEXT)))
                 .tab_index(0)
-                .focus_visible(|s| s.shadow(ring()))
+                .focus_visible(focused)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(Modal::Picker(picker)) = &mut this.modal {
                         picker.show = tab;

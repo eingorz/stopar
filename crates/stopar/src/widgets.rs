@@ -50,6 +50,12 @@ pub fn ring() -> Vec<BoxShadow> {
     }]
 }
 
+/// The look of the focus for what has no background of its own. The ring is a filled shadow, and without a background
+/// its light color would lie behind the text.
+pub fn focused(style: StyleRefinement) -> StyleRefinement {
+    style.shadow(ring()).bg(rgb(RAISED)).text_color(rgb(TEXT))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Look {
     Plain,
@@ -164,7 +170,12 @@ impl Button {
                     Look::Ghost => s.bg(rgb(HOVER)).text_color(rgb(TEXT)),
                 })
                 .active(|s| s.opacity(0.85))
-                .when(self.tab, |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                .when(self.tab, |this| {
+                    this.tab_index(0).focus_visible(|s| match look {
+                        Look::Ghost => focused(s),
+                        _ => s.shadow(ring()),
+                    })
+                })
                 .when_some(self.focus, |this, focus| this.track_focus(&focus))
                 .on_click(click)
             })
@@ -223,9 +234,7 @@ pub fn checkbox(
         .text_color(rgb(if enabled { TEXT } else { DISABLED }))
         .child(tick(if on { Tick::On } else { Tick::Off }).when(!enabled, |this| this.opacity(0.5)))
         .child(label)
-        .when(enabled, |this| {
-            this.when(tab, |this| this.tab_index(0).focus_visible(|s| s.shadow(ring()))).on_click(click)
-        })
+        .when(enabled, |this| this.when(tab, |this| this.tab_index(0).focus_visible(focused)).on_click(click))
 }
 
 pub fn panel() -> Div {

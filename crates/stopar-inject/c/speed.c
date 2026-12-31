@@ -57,7 +57,7 @@ struct data {
     u8 active;      /* the valid record */
     u8 active_list; /* the valid list of ranges */
     u8 wide;        /* the functions in `now` and `sleep` take 64-bit seconds */
-    u8 framed;      /* the tables for unwinding are registered */
+    u8 framed;      /* the tables for unwinding: 1 while they are being registered, then 2 */
     u32 owner;      /* which Stopar sets the speed */
     u64 now;        /* clock_gettime, without a hook */
     u64 sleep;      /* clock_nanosleep, without a hook */
@@ -549,13 +549,32 @@ HOOK u32 hook_sleep(u32 seconds) {
  * a thread, it is told about them. Programs that never do so are left alone. */
 extern const char frames[] __attribute__((visibility("hidden")));
 
+/* A millisecond, straight from the kernel: the functions of the C library are places where a thread can be cancelled,
+ * and this one must not be, yet. */
+FAST void rest_a_moment(void) {
+    long moment[2] = {0, 1000000}, result;
+#ifdef __x86_64__
+    __asm__ volatile("syscall" : "=a"(result) : "a"(35L), "D"(moment), "S"(0L) : "rcx", "r11", "memory");
+#else
+    __asm__ volatile("int $0x80" : "=a"(result) : "a"(162), "b"(moment), "c"(0) : "memory");
+#endif
+    (void)result;
+}
+
 HOOK i32 hook_cancel(uptr thread) {
-    if (!is_system(__builtin_return_address(0)) && __sync_bool_compare_and_swap(&data.framed, 0, 1) && data.open && data.find) {
-        /* The one that the C library uses for this, too. It stays loaded. */
-        void *library = ((void *(*)(const char *, i32))(uptr)data.open)("libgcc_s.so.1", 2);
-        if (library) {
-            void (*add)(const void *) = (void (*)(const void *))((void *(*)(void *, const char *))(uptr)data.find)(library, "__register_frame");
-            if (add) add(frames);
+    if (!is_system(__builtin_return_address(0)) && data.open && data.find) {
+        if (__sync_bool_compare_and_swap(&data.framed, 0, 1)) {
+            /* The one that the C library uses for this, too. It stays loaded. */
+            void *library = ((void *(*)(const char *, i32))(uptr)data.open)("libgcc_s.so.1", 2);
+            if (library) {
+                void (*add)(const void *) = (void (*)(const void *))((void *(*)(void *, const char *))(uptr)data.find)(library, "__register_frame");
+                if (add) add(frames);
+            }
+            *(volatile u8 *)&data.framed = 2;
+        } else {
+            /* Another thread does it just now. Not forever, because that one may be stopped or killed. */
+            u32 tries;
+            for (tries = 0; tries < 1000 && *(volatile u8 *)&data.framed == 1; tries++) rest_a_moment();
         }
     }
     return ORIGINAL(31, i32(*)(uptr))(thread);

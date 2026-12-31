@@ -3,6 +3,7 @@
 
 use super::{
     Board, Inbox, LineKind, LuaKeys, LuaLink, LuaMenuItem, LuaMessage, Pace, SharedKeyboard, Switch, link, one_line,
+    question_id,
 };
 use crate::{Answer, Command, Error, Live, Origin, Reply, Session, worker::Message};
 use std::{
@@ -11,8 +12,8 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::AtomicBool,
-        mpsc::{Sender, channel},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{RecvTimeoutError, Sender, channel},
     },
     thread,
     time::{Duration, Instant},
@@ -245,6 +246,34 @@ impl Host {
         self.with(move |session| session.execute(origin, command))
     }
 
+    /// Runs something long on a thread of its own. Meanwhile the user can turn entries off, and nothing waits for the
+    /// search when they do. `cancel` belongs to this work alone.
+    fn aside<T: Send + 'static>(
+        &mut self,
+        cancel: Arc<AtomicBool>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, End> {
+        const LOOK: Duration = Duration::from_millis(20);
+        let (sender, receiver) = channel();
+        let spawned = thread::Builder::new().name("lua-search".into()).spawn(move || drop(sender.send(work())));
+        spawned.map_err(|e| Some(format!("a thread cannot be started: {e}")))?;
+        loop {
+            match receiver.recv_timeout(LOOK) {
+                Ok(result) => return Ok(result),
+                Err(RecvTimeoutError::Disconnected) => return Err(Some(Error::Internal.to_string())),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.cancel.load(Ordering::Relaxed) || self.has_given_up() {
+                cancel.store(true, Ordering::Relaxed);
+                continue;
+            }
+            for request in self.inbox.take() {
+                self.request(request)?;
+            }
+            self.expire()?;
+        }
+    }
+
     /// Runs Lua and waits for its end. Calls that come meanwhile are answered.
     fn activate(&mut self, within: Option<u32>, what: Activation) -> Result<Outcome, End> {
         // The process refuses this itself. One that does not is not what it should be, and it must not fill our stack.
@@ -313,13 +342,16 @@ impl Host {
                 let Some(message) = found else { return Ok(()) };
                 match message.open {
                     // Now it is up to the window, which opens the game as if the user had chosen it.
-                    Some(pid) if button == Some(0) => self.opening = Some((id, pid, Instant::now())),
+                    Some(pid) if button == Some(0) => self.opening = Some((message.seq, pid, Instant::now())),
                     Some(_) => {
-                        self.reply(id, Err(Failure::new("you have not allowed to open this game")))?;
+                        self.reply(message.seq, Err(Failure::new("you have not allowed to open this game")))?;
                     }
                     None => {
                         let pressed = button.filter(|b| message.buttons.contains(b));
-                        self.reply(id, Ok(pressed.map_or(lua::Reply::Nothing, |b| lua::Reply::Number(b.into()))))?;
+                        self.reply(
+                            message.seq,
+                            Ok(pressed.map_or(lua::Reply::Nothing, |b| lua::Reply::Number(b.into()))),
+                        )?;
                     }
                 }
             }
@@ -438,12 +470,11 @@ impl Host {
             Call::Scan { pattern, module, protection, align, most } => {
                 let most = most as usize;
                 let search = self.with(move |s| s.search(pattern, module, protection, align, most))?;
-                let cancel = self.cancel.clone();
-                let search = search.map(|mut search| {
-                    search.view.cancel = cancel;
-                    search
-                });
-                match search.and_then(|search| search.run()) {
+                let found = match search {
+                    Ok(search) => self.aside(search.view.cancel.clone(), move || search.run())?,
+                    Err(e) => Err(e),
+                };
+                match found {
                     Ok(found) => Ok(R::Numbers(found)),
                     Err(e) => Err(failure(&e)),
                 }
@@ -571,7 +602,7 @@ impl Host {
                 Ok(R::Nothing)
             }
             Call::Message { title, text, buttons } => {
-                let message = LuaMessage { id: seq, title, text, buttons, open: None };
+                let message = LuaMessage { id: question_id(), seq, title, text, buttons, open: None };
                 if self.board().ask(message) {
                     return Ok(None);
                 }
@@ -582,7 +613,7 @@ impl Host {
                 Ok(R::Nothing)
             }
             Call::KeyState { key } => self.key_state(key),
-            Call::OpenLink { address } => self.ask_link(seq, address),
+            Call::OpenLink { address } => self.ask_link(address),
             Call::End => return Err(Some("The script has ended itself.".into())),
         };
         Ok(Some(reply))
@@ -615,7 +646,7 @@ impl Host {
     }
 
     /// Puts a page before the user, one at a time and never again once they have refused one. The script goes on.
-    fn ask_link(&mut self, id: u32, address: String) -> Result<lua::Reply, Failure> {
+    fn ask_link(&mut self, address: String) -> Result<lua::Reply, Failure> {
         link::check(&address).map_err(Failure::new)?;
         let mut board = self.board();
         if board.no_links {
@@ -627,7 +658,7 @@ impl Host {
             board
                 .say(LineKind::Note, "The script wants to open more pages at once. Only the first one is asked about.");
         } else {
-            board.link = Some(LuaLink { id, address });
+            board.link = Some(LuaLink { id: question_id(), address });
         }
         Ok(lua::Reply::Nothing)
     }
@@ -717,7 +748,7 @@ impl Host {
             return Ok(Some(Ok(lua::Reply::Nothing)));
         };
         let text = format!("The script wants to open {file} ({pid}).");
-        let message = LuaMessage { id: seq, title: None, text, buttons: vec![0, 1], open: Some(pid) };
+        let message = LuaMessage { id: question_id(), seq, title: None, text, buttons: vec![0, 1], open: Some(pid) };
         if self.board().ask(message) {
             return Ok(None);
         }
@@ -881,12 +912,11 @@ impl Host {
             Ok(None) => return Ok(Ok(Reply::Done)),
             Err(e) => return Ok(Err(e)),
         };
-        job.view.cancel = self.cancel.clone();
         let entry = if let crate::places::Owner::Entry(key) = job.key { Some(key.number()) } else { None };
         let (source, enable, name) = (job.source.clone(), job.enable, job.name.clone());
         job.expanded = Some(self.expand(within, &source, enable, false, &name, entry)?);
         // Here and not in the session, because looking for patterns takes long.
-        let prepared = job.prepare();
+        let prepared = self.aside(job.view.cancel.clone(), move || job.prepare())?;
         self.with(move |session| session.finish_script(prepared))
     }
 

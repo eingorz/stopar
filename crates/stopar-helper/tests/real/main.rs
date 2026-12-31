@@ -119,6 +119,7 @@ fn trials() -> Vec<Trial> {
         each("lua_turns_scripts_on", with_lua, lua::turns_scripts_on);
         each("lua_writes_to_memory_of_scripts", with_lua, lua::writes_to_memory_of_scripts);
         each("lua_has_a_menu_keys_and_links", with_lua, lua::has_a_menu_keys_and_links);
+        each("lua_searches_do_not_hold_the_user", with_lua, lua::searches_do_not_hold_the_user);
         each("lua_leaves_names_alone", with_lua, lua::leaves_names_alone);
         each("lua_keeps_to_the_question", with_lua, lua::keeps_to_the_question);
         each("lua_changes_the_speed", with_lua, lua::changes_the_speed);

@@ -189,7 +189,7 @@ impl Main {
             .child(mono(shown).text_color(rgb(value)))
             .when(enabled, |this| {
                 this.hover(|s| s.bg(rgb(RAISED)))
-                    .when(self.tab(), |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                    .when(self.tab(), |this| this.tab_index(0).focus_visible(focused))
                     .on_click(cx.listener(|this, _, window, cx| this.open_speed(window, cx)))
             });
         Some(div().flex_shrink_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(button))

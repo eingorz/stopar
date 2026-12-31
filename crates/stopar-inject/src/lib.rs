@@ -58,7 +58,7 @@ pub struct Payload {
 /// The number of the data and of the way they are used. It has to change with every change of the offsets in
 /// [`at`], of [`Line`], or of what they mean. The code itself may be different: another compiler makes other code
 /// that works with the same data.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// What the code in a game has to have in common with ours, whichever compiler made it: it is whole, and its data
 /// begin right behind it. Returns the offsets of its hooks.

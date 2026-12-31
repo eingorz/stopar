@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::Sender,
     },
     time::Instant,
@@ -68,10 +68,20 @@ pub struct LuaLine {
     pub times: usize,
 }
 
+/// The number of a question for the user. Each process with Lua counts its calls from one, so a click meant for the
+/// question of one run could otherwise answer that of the next.
+pub(crate) fn question_id() -> u32 {
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
 /// A script waits for an answer from the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaMessage {
+    /// Not used again, not even after Lua has been started again.
     pub id: u32,
+    /// The call that waits.
+    pub(crate) seq: u32,
     pub title: Option<String>,
     pub text: String,
     /// Buttons as Cheat Engine numbers them, `mbYes` is 0.
@@ -100,6 +110,7 @@ impl std::fmt::Debug for SharedKeyboard {
 /// A web page a script wants to open. Only one waits at a time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LuaLink {
+    /// Not used again, like that of [`LuaMessage`].
     pub id: u32,
     pub address: String,
 }
@@ -633,12 +644,20 @@ impl Pace {
 
     /// The session has worked for Lua this long, so it is free for the window for as long.
     pub fn worked(&mut self, time: std::time::Duration) {
+        self.owes(time, |pause| {
+            let begin = Instant::now();
+            std::thread::sleep(pause);
+            begin.elapsed()
+        });
+    }
+
+    /// `sleep` returns how long it really was.
+    fn owes(&mut self, time: std::time::Duration, sleep: impl FnOnce(std::time::Duration) -> std::time::Duration) {
         self.debt += time;
         if self.debt >= Self::STEP {
             // A long command is paid for in parts, so that a request of the user does not wait for all of it.
-            let begin = Instant::now();
-            std::thread::sleep(self.debt.min(Self::STEP * 10));
-            self.debt = self.debt.saturating_sub(begin.elapsed());
+            let slept = sleep(self.debt.min(Self::STEP * 10));
+            self.debt = self.debt.saturating_sub(slept);
         }
     }
 
@@ -705,14 +724,30 @@ mod tests {
 
     #[test]
     fn long_commands_are_paid_for() {
+        let ms = std::time::Duration::from_millis;
         let mut pace = Pace::default();
-        let begin = Instant::now();
-        pace.worked(std::time::Duration::from_millis(120));
-        assert!(begin.elapsed().as_millis() < 100 && !pace.debt.is_zero(), "it slept for all of it at once");
-        // Each of the next, short ones pays a part.
-        (0..20).for_each(|_| pace.worked(std::time::Duration::from_micros(1)));
-        assert!(begin.elapsed().as_millis() >= 115, "{:?}", begin.elapsed());
-        assert!(pace.debt < Pace::STEP);
+        let mut pauses = Vec::new();
+        // Each of the next, short commands pays a part of the long one.
+        for time in [120, 0, 0, 0, 1, 1] {
+            pace.owes(ms(time), |pause| {
+                pauses.push(pause);
+                pause
+            });
+        }
+        assert_eq!((pauses, pace.debt), (vec![ms(40); 3], ms(2)));
+        // One that has lasted longer than it should pays more.
+        pace.owes(ms(100), |_| ms(500));
+        assert_eq!(pace.debt, ms(0));
+    }
+
+    /// The shortest of three attempts, because other programs can only make it longer.
+    fn shortest(run: impl Fn()) -> f64 {
+        let one = |_| {
+            let begin = Instant::now();
+            run();
+            begin.elapsed().as_secs_f64()
+        };
+        (0..3).map(one).fold(f64::MAX, f64::min)
     }
 
     #[test]
@@ -734,17 +769,31 @@ mod tests {
             let table =
                 Table::parse(format!("<CheatTable><CheatEntries>{all}</CheatEntries></CheatTable>").into_bytes())
                     .unwrap();
-            let begin = Instant::now();
-            let scripts = scripts(&table);
-            let found = uses(&scripts, TableScripts::of(&table));
-            assert!(
-                scripts.len() == entries && found.missing.len() <= 200 && found.abilities[&Ability::Code].len() <= 30
-            );
-            begin.elapsed().as_secs_f64()
+            shortest(|| {
+                let scripts = scripts(&table);
+                let found = uses(&scripts, TableScripts::of(&table));
+                assert!(
+                    scripts.len() == entries
+                        && found.missing.len() <= 200
+                        && found.abilities[&Ability::Code].len() <= 30
+                );
+            })
         };
         time(500);
         let (small, large) = (time(1_500), time(12_000));
         assert!(large < small * 24. + 0.05, "{small} s and {large} s for eight times more");
+    }
+
+    #[test]
+    fn one_long_line_is_read_in_one_pass() {
+        let time = |part: &str, size: usize| {
+            let own = script(false, &part.repeat(size / part.len()));
+            shortest(|| drop(uses(std::slice::from_ref(&own), NONE)))
+        };
+        for part in ["local a ", "local readInteger = 1 ", "local a, b, c = ", "f(x) "] {
+            let (small, large) = (time(part, MAX_LUA / 16), time(part, MAX_LUA));
+            assert!(large < small * 48. + 0.5, "{part}: {small} s and {large} s for sixteen times more");
+        }
     }
 
     #[test]
@@ -761,7 +810,7 @@ mod tests {
         (0..5000).for_each(|_| board.say(LineKind::Print, "again"));
         let lines = board.info().lines;
         assert_eq!((lines.len(), lines.last().unwrap().times), (MAX_LINES, 5000));
-        let message = LuaMessage { id: 0, title: None, text: String::new(), buttons: vec![], open: None };
+        let message = LuaMessage { id: 0, seq: 0, title: None, text: String::new(), buttons: vec![], open: None };
         assert_eq!((0..20).filter(|_| board.ask(message.clone())).count(), MAX_MESSAGES);
     }
 }

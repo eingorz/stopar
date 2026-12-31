@@ -39,7 +39,7 @@ pub struct LuaPane {
     /// Whether a key pressed now is meant for a script and not for a text field, see [`Main::is_free`].
     free: Arc<AtomicBool>,
     /// When the message or the link that is on the screen has appeared.
-    shown: Option<(u32, Instant)>,
+    shown: FirstLook,
     /// Keys that another program has taken, or that this keyboard does not have.
     taken: Vec<u32>,
     reach: Option<Reach>,
@@ -153,6 +153,28 @@ fn button_name(button: u8) -> &'static str {
 /// A question of Stopar about something a script wants cannot be agreed to sooner than this. Otherwise it could appear
 /// under a click that was meant for something else.
 const READ_FIRST: Duration = Duration::from_millis(1000);
+
+/// Since when the user can read the question that is on the screen.
+#[derive(Default)]
+struct FirstLook {
+    id: u32,
+    since: Option<Instant>,
+}
+
+impl FirstLook {
+    /// Whether the question was in sight long enough, and whether it came into sight just now. `covered` means that a
+    /// dialog lies over it.
+    fn at(&mut self, id: u32, covered: bool, now: Instant) -> (bool, bool) {
+        if self.id != id || covered {
+            *self = Self { id, since: None };
+        }
+        if covered {
+            return (false, false);
+        }
+        let begins = self.since.is_none();
+        (now.duration_since(*self.since.get_or_insert(now)) >= READ_FIRST, begins)
+    }
+}
 
 impl LuaPane {
     pub fn keyboard(&mut self, wayland: bool) -> SharedKeyboard {
@@ -295,7 +317,7 @@ impl Main {
     }
 
     /// Takes over what the session says about Lua. Returns whether something is different.
-    pub fn accept_lua(&mut self, info: LuaInfo, _: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub fn accept_lua(&mut self, info: LuaInfo, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.lua.info == info {
             return false;
         }
@@ -306,6 +328,10 @@ impl Main {
         }
         let more = self.lua.info.lines != info.lines;
         self.lua.info = info;
+        // It is not drawn any more, so it must not keep the focus.
+        if self.lua.info.menu.is_empty() && self.menu.as_ref().is_some_and(|m| m.of == MenuOf::LuaItems) {
+            self.close_menu(window, cx);
+        }
         if more {
             let last = self.lua.info.lines.len().saturating_sub(1);
             self.lua.scroll.scroll_to_item(last, ScrollStrategy::Bottom);
@@ -462,7 +488,7 @@ impl Main {
                 this.role(Role::Button)
                     .aria_label("Show or hide the output of Lua")
                     .hover(|s| s.text_color(rgb(TEXT)))
-                    .when(tab, |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                    .when(tab, |this| this.tab_index(0).focus_visible(focused))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.lua.hidden = !this.lua.hidden;
                         cx.notify();
@@ -588,7 +614,10 @@ impl Main {
         if let Some(link) = self.lua.info.link.clone() {
             return Some(self.link_view(link, cx));
         }
-        let message = self.lua.info.messages.last()?.clone();
+        let Some(message) = self.lua.info.messages.last().cloned() else {
+            self.lua.shown = FirstLook::default();
+            return None;
+        };
         let more = self.lua.info.messages.len() - 1;
         let can_agree = message.open.is_none() || self.was_read(message.id, cx);
         let table = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name).unwrap_or_default();
@@ -674,18 +703,15 @@ impl Main {
 
     /// Whether the question has been in sight long enough. If not, the window is drawn again once it has.
     fn was_read(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
-        match self.lua.shown {
-            Some((shown, since)) if shown == id => since.elapsed() >= READ_FIRST,
-            _ => {
-                self.lua.shown = Some((id, Instant::now()));
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(READ_FIRST + Duration::from_millis(20)).await;
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
-                false
-            }
+        let (was_read, begins) = self.lua.shown.at(id, self.modal.is_some(), Instant::now());
+        if begins {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(READ_FIRST + Duration::from_millis(20)).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
         }
+        was_read
     }
 
     fn answer_link(&mut self, id: u32, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -866,15 +892,15 @@ impl Main {
                 .rounded(px(3.))
                 .child(icon(name).text_color(rgb(if to.is_some() { TEXT_2 } else { DISABLED })))
                 .when_some(to, |this, to| {
-                    this.tab_index(0).focus_visible(|s| s.shadow(ring())).hover(|s| s.bg(rgb(HOVER))).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    this.tab_index(0).focus_visible(focused).hover(|s| s.bg(rgb(HOVER))).on_click(cx.listener(
+                        move |this, _, _, cx| {
                             if let Some(Modal::Lua(consent)) = &mut this.modal {
                                 consent.shown = to;
                                 consent.scroll = UniformListScrollHandle::new();
                             }
                             cx.notify();
-                        }),
-                    )
+                        },
+                    ))
                 })
         };
         let name = if script.entry.is_none() { "Table script".to_owned() } else { format!("“{}”", script.name) };
@@ -967,7 +993,8 @@ fn name_id(button: u8) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{colors, possible, uses_shown};
+    use super::{FirstLook, colors, possible, uses_shown};
+    use std::time::{Duration, Instant};
     use stopar_app::{Ability, LuaUses};
 
     #[test]
@@ -982,6 +1009,21 @@ mod tests {
         let hidden = LuaUses { hidden: vec!["load".into()], ..LuaUses::default() };
         assert_eq!(possible(&hidden).len(), Ability::ALL.len());
         assert_eq!(possible(&hidden)[0], "Adds code to the game");
+    }
+
+    #[test]
+    fn each_question_has_to_be_in_sight_first() {
+        let mut look = FirstLook::default();
+        let begin = Instant::now();
+        let after = |ms| begin + Duration::from_millis(ms);
+        assert_eq!(look.at(7, false, begin), (false, true));
+        assert_eq!((look.at(7, false, after(900)), look.at(7, false, after(1000))), ((false, false), (true, false)));
+        // Another one, and one that a dialog has covered, begin again.
+        assert_eq!(look.at(8, false, after(1100)), (false, true));
+        assert_eq!(look.at(8, true, after(1500)), (false, false));
+        assert_eq!(look.at(8, true, after(9000)), (false, false));
+        assert_eq!(look.at(8, false, after(9100)), (false, true));
+        assert_eq!((look.at(8, false, after(10_000)).0, look.at(8, false, after(10_100)).0), (false, true));
     }
 
     #[test]

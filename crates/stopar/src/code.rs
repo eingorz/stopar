@@ -275,7 +275,7 @@ impl Main {
                 .child(icon(name).text_color(rgb(if on { TEXT_2 } else { DISABLED })))
                 .when(on, |this| {
                     this.hover(|s| s.bg(rgb(HOVER)))
-                        .when(tab, |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                        .when(tab, |this| this.tab_index(0).focus_visible(focused))
                         .on_click(cx.listener(move |this, _, _, cx| this.go_back(back, cx)))
                 })
         };

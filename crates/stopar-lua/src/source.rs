@@ -280,10 +280,21 @@ pub fn defined(text: &str) -> HashSet<String> {
 /// `local readInteger = readInteger`, also in a longer list on one line, is still the function Stopar knows.
 pub fn is_alias(text: &str, tokens: &[(Range<usize>, Token)], at: usize) -> bool {
     let part = |i: usize| &text[tokens[i].0.clone()];
-    let line_end = text[tokens[at].0.end..].find('\n').map_or(text.len(), |n| tokens[at].0.end + n);
-    let rest = (at + 1..tokens.len()).take_while(|i| tokens[*i].0.start < line_end);
-    let mut values = rest.skip_while(|i| part(*i) != "=").skip(1).take_while(|i| part(*i) != "local");
-    values.any(|i| part(i) == part(at) && ![".", ":"].contains(&part(i - 1)))
+    // Never further than to the next `local`, which is looked at on its own. So all of them together take one pass.
+    let mut is_value = false;
+    for i in at + 1..tokens.len() {
+        #[cfg(test)]
+        tests::LOOKED_AT.with(|n| n.set(n.get() + 1));
+        let new_line = text[tokens[i - 1].0.start..tokens[i].0.start].contains('\n');
+        if new_line || part(i) == "local" {
+            return false;
+        }
+        if is_value && part(i) == part(at) && ![".", ":"].contains(&part(i - 1)) {
+            return true;
+        }
+        is_value |= part(i) == "=";
+    }
+    false
 }
 
 /// What a text in quotes holds.
@@ -353,6 +364,20 @@ mod tests {
         let missing: Vec<_> = found.missing.iter().map(|(n, _, line)| (n.as_str(), *line)).collect();
         assert_eq!(missing, [("runCommand", 6), ("os.execute", 6)]);
         assert!(found.may(Ability::Read) && !found.may(Ability::Code) && found.hidden.is_empty());
+    }
+
+    thread_local! {
+        pub(super) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn a_long_line_is_looked_at_once() {
+        for part in ["local a ", "local readInteger = 1 ", "local a, b, c = ", "local f = g(x) "] {
+            let text = part.repeat(5_000);
+            LOOKED_AT.set(0);
+            defined(&text);
+            assert!(LOOKED_AT.get() <= tokens(&text).len(), "{part}: {} tokens", LOOKED_AT.get());
+        }
     }
 
     #[test]

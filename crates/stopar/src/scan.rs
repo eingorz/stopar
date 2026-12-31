@@ -89,7 +89,7 @@ impl Main {
                 .text_color(rgb(if on { TEXT } else { TEXT_2 }))
                 .when(on, |this| this.bg(rgb(RAISED)))
                 .hover(|s| s.text_color(rgb(TEXT)))
-                .when(tab, |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                .when(tab, |this| this.tab_index(0).focus_visible(focused))
                 .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
                 .child(label)
         });

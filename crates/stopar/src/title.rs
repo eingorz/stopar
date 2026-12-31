@@ -93,7 +93,7 @@ impl Main {
                 .text_color(rgb(if on { TEXT } else { TEXT_2 }))
                 .when(on, |this| this.bg(rgb(RAISED)))
                 .hover(|s| s.text_color(rgb(TEXT)))
-                .when(self.tab(), |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                .when(self.tab(), |this| this.tab_index(0).focus_visible(focused))
                 .on_click(cx.listener(move |this, _, window, cx| match view {
                     View::Scan => this.show_scan(window, cx),
                     View::Memory => this.show_memory(window, cx),
@@ -125,7 +125,7 @@ impl Main {
             .rounded(px(5.))
             .text_color(rgb(TEXT_3))
             .hover(|s| s.bg(rgb(PANEL)))
-            .when(self.tab(), |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+            .when(self.tab(), |this| this.tab_index(0).focus_visible(focused))
             .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx)))
             .child(icon("search").text_color(rgb(TEXT_3)))
             .when(!narrow, |this| this.child(line("Go to address or command").flex_1()).child(kbd("Ctrl K")));

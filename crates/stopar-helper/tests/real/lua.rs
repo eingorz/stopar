@@ -618,6 +618,45 @@ pub fn keeps_to_the_question(kind: Kind) -> Outcome {
     runs(&p.rig)
 }
 
+/// A search that takes minutes keeps neither the user from turning something off nor Lua from being stopped.
+pub fn searches_do_not_hold_the_user(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options { args: &["--hot", "--fill=64"], ..Default::default() })?;
+    let scratch = p.addr("scratch");
+    // Almost fits wherever there are zeros, and each place costs thousands of comparisons.
+    let pattern = format!("{}?1", "0? ".repeat(4000));
+    let aob = format!("[ENABLE]\naobscan(never,{pattern})\n[DISABLE]\n");
+    let items = [value("Held", scratch, "4 Bytes"), value("Slow", scratch, "4 Bytes")];
+    let lua = format!(
+        "local list = getAddressList() local pattern = string.rep('0? ', 4000) .. '?1'\n\
+         list.getMemoryRecordByDescription('Held').OnDeactivate = function() return true end\n\
+         list.getMemoryRecordByDescription('Slow').OnDeactivate = function() print('slow') AOBScan(pattern) return true end\n\
+         createHotkey(function() print('scan') AOBScan(pattern) print('found') end, VK_F1)\n\
+         createHotkey(function() print('assemble') autoAssemble([[{aob}]]) print('found') end, VK_F2)"
+    );
+    // In a search by itself, in one for a script, and in the script that is asked about this very entry.
+    for (key, line, name) in [(Some(0), "scan", "Held"), (Some(1), "assemble", "Held"), (None, "", "Slow")] {
+        p.play(&lua, &items)?;
+        let entry = p.key(name)?;
+        p.run(Command::Freeze { key: entry, on: true })?;
+        ensure!(p.live(name)?.1, "it is not frozen");
+        if let Some(key) = key {
+            let id = p.info()?.keys[key].id;
+            p.run(Command::PressHotkey { id })?;
+            p.printed(line)?;
+            sleep(Duration::from_millis(200));
+        }
+        let begin = Instant::now();
+        p.run(Command::Freeze { key: entry, on: false })?;
+        ensure!(begin.elapsed() < Duration::from_secs(5), "{line} {name}: it took {:?}", begin.elapsed());
+        ensure!(!p.live(name)?.1, "it is still frozen");
+        ensure!(!p.info()?.lines.iter().any(|l| l.text == "found"), "the search was too short to test anything");
+        let begin = Instant::now();
+        p.run(Command::StopLua)?;
+        ensure!(begin.elapsed() < Duration::from_secs(1), "Stop took {:?}", begin.elapsed());
+    }
+    runs(&p.rig)
+}
+
 /// Names from scripts that Lua turns on follow the same rules as those it registers itself.
 pub fn leaves_names_alone(kind: Kind) -> Outcome {
     let p = Player::start(kind, Options::default())?;
@@ -815,6 +854,16 @@ pub fn has_a_menu_keys_and_links(kind: Kind) -> Outcome {
     sleep(Duration::from_millis(100));
     let opened = fs::read_to_string(&opened)?;
     ensure!(opened == format!("1|{page}\n"), "{opened:?}");
+    p.run(Command::StopLua)?;
+    // The same script again: its question is another one, so what was meant for the first one does nothing.
+    p.play(&lua, &[])?;
+    let id = p.info()?.keys[0].id;
+    p.run(Command::PressHotkey { id })?;
+    p.printed("asked")?;
+    let again = p.info()?.link.ok_or("another run may ask")?;
+    ensure!(again.id != link.id, "the number was used before");
+    p.run(Command::AnswerLuaLink { id: link.id, open: true })?;
+    ensure!(p.info()?.link.as_ref() == Some(&again), "an old answer was taken");
     p.run(Command::StopLua)?;
     // Nobody but the user answers.
     for command in [Command::AnswerLuaLink { id: 1, open: true }, Command::ChooseLuaItem { id: 1 }] {

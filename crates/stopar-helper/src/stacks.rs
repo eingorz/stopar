@@ -351,11 +351,17 @@ mod tests {
 
         // Only a guess where it starts: the unused part is not there, whatever its size.
         let half = stack(64 << 20, 0x5000);
-        let started = Instant::now();
-        assert_eq!(search().stack(&mem, half.clone(), true, false), Leads::Nowhere);
-        put(half.end - 0x5000, code.start);
-        assert_eq!(search().stack(&mem, half.clone(), true, false), Leads::Inside);
-        assert!(started.elapsed() < Duration::from_millis(50), "{:?}", started.elapsed());
+        // The shortest of some attempts, because other programs can only make it longer.
+        let took = (0..5).map(|_| {
+            put(half.end - 0x5000, 0);
+            let started = Instant::now();
+            assert_eq!(search().stack(&mem, half.clone(), true, false), Leads::Nowhere);
+            put(half.end - 0x5000, code.start);
+            assert_eq!(search().stack(&mem, half.clone(), true, false), Leads::Inside);
+            started.elapsed()
+        });
+        let took = took.min().unwrap();
+        assert!(took < Duration::from_millis(50), "{took:?}");
         // A thread that says its stack is where nothing can be read.
         let bad = stack(1 << 20, 0x1000);
         assert_eq!(search().stack(&mem, bad, true, true), Leads::Unknown);

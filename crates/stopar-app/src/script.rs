@@ -34,6 +34,8 @@ const LEAVE_CODE: Duration = Duration::from_millis(500);
 /// Two addresses this close can share memory that jumps reach from both of them.
 const CLOSE: u64 = 1 << 30;
 const PAGE: u64 = 0x1000;
+/// Most comparisons of bytes before a search looks whether it was cancelled: a millisecond or so.
+const COMPARED_AT_ONCE: usize = 1 << 20;
 /// Most places of one pattern that are remembered while a unique one is looked for.
 pub(crate) const MANY: usize = 100_000;
 
@@ -111,13 +113,18 @@ impl View {
                 let got = self.memory.read_partial(block.start, &mut buffer);
                 let bytes = &buffer[..got];
                 let mut hits = Vec::new();
-                let mut tried = 0u32;
+                let mut tried = 0usize;
                 let mut check = |start: usize| {
-                    // One block can take long when a long pattern almost fits everywhere.
-                    tried = tried.wrapping_add(1);
-                    if tried.is_multiple_of(4096) && self.is_cancelled() {
-                        return false;
+                    // One block can take long when a long pattern almost fits everywhere, so it counts comparisons.
+                    tried += pattern.len();
+                    if tried >= COMPARED_AT_ONCE {
+                        tried = 0;
+                        if self.is_cancelled() {
+                            return false;
+                        }
                     }
+                    #[cfg(test)]
+                    tests::compares(self, pattern.len());
                     let window = bytes.get(start..start + pattern.len());
                     let fits = window.is_some_and(|w| w.iter().zip(pattern).all(|(b, (p, mask))| b & mask == *p));
                     if fits && (start as u64) < block.end - block.start {
@@ -662,6 +669,7 @@ fn groups(allocs: &[Alloc], hint: Option<u64>) -> Vec<Group<'_>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     fn view(memory: &Arc<Memory>, places: &Arc<Places>, range: Range<u64>) -> View {
         let map = format!("{:x}-{:x} rw-p 0 0:0 0\n", range.start, range.end);
@@ -677,26 +685,44 @@ mod tests {
         }
     }
 
+    thread_local! {
+        /// Comparisons of searches on this thread, and after how many of them the search is cancelled.
+        static COMPARED: Cell<(usize, usize)> = const { Cell::new((0, usize::MAX)) };
+    }
+
+    /// Called before the pattern is compared with one place.
+    pub(super) fn compares(view: &View, bytes: usize) {
+        COMPARED.with(|state| {
+            let (done, cancel_at) = state.get();
+            if done >= cancel_at {
+                view.cancel.store(true, Ordering::Relaxed);
+            }
+            state.set((done + bytes, cancel_at));
+        });
+    }
+
+    /// Counts work instead of time, so it says the same on a slow computer.
     #[test]
     fn a_search_can_be_stopped_inside_of_one_block() {
-        // Everything almost fits, so each place costs thousands of comparisons.
         let data = vec![0u8; 3 << 20];
         let start = (data.as_ptr() as u64).next_multiple_of(PAGE);
         let memory = Arc::new(Memory::open(std::process::id() as i32).unwrap());
         let places = Arc::new(Places::new(memory.clone(), Bits::B64, &[], ""));
-        let view = View { threads: 1, ..view(&memory, &places, start..start + (2 << 20)) };
-        let mut pattern: Pattern = vec![(0, 0xf0); 4095];
-        pattern.push((1, 0x0f));
-        let cancel = view.cancel.clone();
-        let stop = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            cancel.store(true, Ordering::Relaxed);
-            Instant::now()
-        });
-        let result = view.find(&Area::Everywhere, &pattern, usize::MAX);
-        let ended = Instant::now();
-        let stopped = stop.join().unwrap();
-        assert!(result.is_err() && ended.saturating_duration_since(stopped) < Duration::from_millis(500));
+        // One block and one thread, which is this one.
+        let view = |size| View { threads: 1, ..view(&memory, &places, start..start + size) };
+        // Everything almost fits, so each place costs as many comparisons as the pattern is long.
+        let half = |len: usize| [vec![(0, 0xf0); len - 1], vec![(1, 0x0f)]].concat();
+        for pattern in [half(4096), half(16), vec![(0, 0xff), (0, 0xff), (1, 0x0f)]] {
+            let cancel_at = 5 * COMPARED_AT_ONCE / 2;
+            COMPARED.set((0, cancel_at));
+            assert!(view(2 << 20).find(&Area::Everywhere, &pattern, usize::MAX).is_err());
+            let after = COMPARED.get().0 - cancel_at;
+            assert!(after <= COMPARED_AT_ONCE + 2 * pattern.len(), "{after} comparisons after it was cancelled");
+        }
+        // Without that, the whole block is searched.
+        COMPARED.set((0, usize::MAX));
+        assert_eq!(view(4 * PAGE).find(&Area::Everywhere, &half(16), usize::MAX), Ok(Vec::new()));
+        assert!(COMPARED.get().0 >= 4 * PAGE as usize * 16);
     }
 
     #[test]

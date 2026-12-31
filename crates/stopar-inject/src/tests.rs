@@ -377,6 +377,52 @@ fn the_system_gets_the_real_time() {
     assert!((before..before + SECOND / 100).contains(&loaded.clock_gettime(1)));
 }
 
+/// Two threads that cancel others for the first time at the same moment: neither goes on before the tables are there.
+#[test]
+fn nobody_is_cancelled_before_the_tables_are_registered() {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    static OPENED: AtomicU8 = AtomicU8::new(0);
+    static EARLY: AtomicU8 = AtomicU8::new(0);
+    static CANCELLED: AtomicU8 = AtomicU8::new(0);
+    extern "C" fn open(_: *const u8, _: i32) -> usize {
+        OPENED.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+        1
+    }
+    extern "C" fn find(_: usize, _: *const u8) -> extern "C" fn(*const u8) {
+        extern "C" fn add(frames: *const u8) {
+            assert!(!frames.is_null());
+            REGISTERED.store(true, Ordering::SeqCst);
+        }
+        add
+    }
+    extern "C" fn cancel(_: usize) -> i32 {
+        EARLY.fetch_add(u8::from(!REGISTERED.load(Ordering::SeqCst)), Ordering::SeqCst);
+        CANCELLED.fetch_add(1, Ordering::SeqCst);
+        0
+    }
+    let loaded = Loaded::new();
+    loaded.write(at::OPEN, &(open as *const () as u64).to_le_bytes());
+    loaded.write(at::FIND, &(find as *const () as u64).to_le_bytes());
+    loaded.write(at::ORIGINAL + 31 * 8, &(cancel as *const () as u64).to_le_bytes());
+    // SAFETY: the hook has the signature of the original function.
+    let hook: extern "C" fn(usize) -> i32 = unsafe { std::mem::transmute(loaded.hook(31)) };
+    thread::scope(|scope| {
+        for i in 0..4 {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_millis(i * 20));
+                assert_eq!(hook(0), 0);
+            });
+        }
+    });
+    let counts = [&OPENED, &EARLY, &CANCELLED].map(|n| n.load(Ordering::SeqCst));
+    assert_eq!(counts, [1, 0, 4]);
+    // Later ones do not wait for the whole second that they would if it were never said to be done.
+    let begin = Instant::now();
+    assert_eq!(hook(0), 0);
+    assert!(begin.elapsed() < Duration::from_millis(900));
+}
+
 #[test]
 fn asking_for_the_time_stays_cheap() {
     let loaded = Loaded::new();
