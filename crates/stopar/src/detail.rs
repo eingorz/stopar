@@ -101,7 +101,12 @@ impl Main {
                             .flex_shrink_0()
                             .text_color(rgb(TEXT_3)),
                     )
-                    .child(mono(value.clone().unwrap_or("??".into())).w(px(100.)).flex_shrink_0())
+                    .child({
+                        let value = value.clone().unwrap_or("??".into());
+                        // Hardly ever a real float.
+                        let noise = value.contains('e');
+                        mono(value).w(px(100.)).flex_shrink_0().when(noise, |v| v.text_color(rgb(TEXT_3)))
+                    })
                     .child(line(name.clone().unwrap_or_default()).flex_1().text_color(rgb(TEXT_2)))
             }))
         });

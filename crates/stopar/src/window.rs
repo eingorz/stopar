@@ -121,6 +121,7 @@ pub struct Main {
     /// The scan form gets the focus once the new process is shown.
     pub focus_after: bool,
     focus_lost: bool,
+    scale: f32,
     poke: mpsc::Sender<()>,
     save_settings: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -269,6 +270,7 @@ impl Main {
             reveal: None,
             focus_after: false,
             focus_lost: false,
+            scale: 0.,
             poke,
             save_settings: None,
             _subscriptions: subscriptions,
@@ -370,6 +372,11 @@ impl Main {
         }
         self.ask_snapshot_values(cx);
         self.keep_focus(window, cx);
+        // Wayland tells it only after the window is open, and it changes between monitors.
+        if self.scale != window.scale_factor() {
+            self.scale = window.scale_factor();
+            eprintln!("stopar: scale {}", self.scale);
+        }
         if changed {
             cx.notify();
         }

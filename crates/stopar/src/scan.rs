@@ -29,7 +29,7 @@ impl Main {
     }
 
     pub fn start_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.status.is_none() {
+        if !self.status.as_ref().is_some_and(|s| s.running) {
             self.open_picker(window, cx);
             return;
         }
@@ -290,7 +290,8 @@ impl Main {
             Group::After => ("take-after", "After", "the action", "Ctrl 2"),
         };
         let own: Vec<_> = all.iter().filter(|s| s.group == group).collect();
-        let shown = if low { 2 } else { 4 };
+        // Five rows fit above the buttons.
+        let shown = if low || all.len() - own.len() > 2 { 2 } else { 3 };
         let skipped = own.len().saturating_sub(shown);
         let count = own.len();
         let rows = own.into_iter().enumerate().skip(skipped).map(|(i, snapshot)| {

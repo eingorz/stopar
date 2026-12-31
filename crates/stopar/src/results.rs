@@ -439,6 +439,14 @@ impl Main {
                     lines.push("No result matches the filter.".into());
                 }
             }
+            JobState::Finished(_) if self.info.as_ref().is_some_and(|i| i.comparison) => {
+                lines.push("Nothing was found.".into());
+                lines.push(
+                    "No value stays the same within both groups and differs between them. Undo returns to the step \
+                     before. Another type may help, or fewer snapshots."
+                        .into(),
+                );
+            }
             JobState::Finished(summary) => {
                 lines.push("Nothing was found.".into());
                 lines.push(what_was_read(summary));

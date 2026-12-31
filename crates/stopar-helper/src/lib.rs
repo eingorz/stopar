@@ -100,7 +100,10 @@ pub fn privileged() -> Result<Command> {
 /// The file and all directories above it must belong to root and be writable only by root.
 fn only_root_can_change(file: &Path) -> std::result::Result<(), String> {
     for path in file.ancestors() {
-        let info = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let info = fs::symlink_metadata(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => format!("{} does not exist", path.display()),
+            _ => format!("{}: {e}", path.display()),
+        })?;
         let expected = if path == file { info.is_file() } else { info.is_dir() };
         if !expected || info.uid() != 0 || info.mode() & 0o022 != 0 {
             return Err(format!("{} can be changed by others than root", path.display()));

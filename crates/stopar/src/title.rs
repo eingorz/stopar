@@ -188,7 +188,12 @@ impl Main {
                 format!("{count} snapshot{plural}, {} on disk", megabytes(info.disk_used))
             }
             (JobState::Finished(s), _) if s.stats.bytes_read > 0 => {
-                let mut text = format!("Scanned {} in {}", megabytes(s.stats.bytes_read), seconds(s.elapsed));
+                let read = s.stats.bytes_read;
+                // A next scan often reads only a few values.
+                let mut text = match read >= 1_000_000 {
+                    true => format!("Scanned {} in {}", megabytes(read), seconds(s.elapsed)),
+                    false => format!("Scanned in {}", seconds(s.elapsed)),
+                };
                 if s.stats.bytes_failed > 0 {
                     text.push_str(&format!(", {} could not be read", megabytes(s.stats.bytes_failed)));
                 }

@@ -69,7 +69,7 @@ impl How {
             How::DecreasedBy => "Decreased by",
             How::Changed => "Changed",
             How::Unchanged => "Unchanged",
-            How::UnchangedFor => "Unchanged for 5 s",
+            How::UnchangedFor => "Unchanged 5 s",
         }
     }
 

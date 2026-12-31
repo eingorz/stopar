@@ -73,6 +73,8 @@ fn main() -> ExitCode {
             ..TitleBar::window_options()
         };
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            let gpu = window.gpu_specs().map_or("unknown".into(), |g| format!("{} ({})", g.device_name, g.driver_info));
+            eprintln!("stopar: display {}, GPU {gpu}", cx.compositor_name());
             cx.new(|cx| {
                 let mut main = Main::new(settings, path, window, cx);
                 if let Some(message) = message {

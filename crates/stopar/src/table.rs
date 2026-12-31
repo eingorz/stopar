@@ -300,8 +300,8 @@ impl Main {
             )))
         });
         let description = row()
-            .flex_1()
-            .min_w(px(120.))
+            .w_full()
+            .min_w_0()
             .gap(px(8.))
             .pl(px(18. * entry.depth.min(12) as f32))
             .child(arrow)
@@ -371,7 +371,8 @@ impl Main {
                 cx.notify();
             }))
             .child(check)
-            .child(description)
+            // Padding of the column itself would move the columns behind it.
+            .child(div().flex().flex_1().min_w(px(120.)).child(description))
             .child(place)
             .child(line(kind).w(px(110.)).flex_shrink_0().text_color(rgb(TEXT_2)))
             .child(shown);
