@@ -118,18 +118,45 @@ pub fn last_after_restarts(kind: Kind) -> Outcome {
     u.finish_job()?;
     ensure!((u.paths()?.found, u.paths()?.automatic) == (0, false), "{:?}", u.paths()?);
 
+    // The microseconds since the start of the program pass through the addresses of its heap. When the search meets them
+    // there, a path begins with them that leads elsewhere a moment later. All the others have to hold.
+    let clock = u.rig.addr("elapsed_us");
+    let hold = |rows: &[PathRow]| -> Outcome {
+        for row in rows.iter().filter(|r| r.through.first() != Some(&clock)) {
+            ensure!(row.end() == Some(health) && row.value.as_deref() == Some("100"), "{row:?}");
+        }
+        Ok(())
+    };
+    // The automatic search ends with the first options that give enough paths. The memory is laid out by chance, so now
+    // and then there are hundreds of them already with three pointers, or more with five than are kept. It has to have
+    // all that fit into the options it chose, up to the length it says is complete.
     u.run(find(health, None))?;
     u.finish_job()?;
     let info = u.paths()?;
-    let rows = u.path_rows()?;
     ensure!(info.stage == PathStage::Checked && info.automatic && info.not_saved.is_none(), "{info:?}");
+    ensure!(info.left == info.found, "{info:?}");
+    let complete = info.limit.as_ref().map_or(info.options.depth, |l| l.complete);
+    ensure!(complete >= expected[0].2.len(), "{info:?}");
+    let limit = info.up_to[complete] as usize;
+    let rows = ask!(u, Command::Paths { offset: 0, limit }, Reply::PathRows(rows) => rows);
+    ensure!(rows.len() == limit && rows.is_sorted_by_key(|r| r.offsets.len()), "shorter paths come first");
+    let found = known(&rows);
+    let missing: Vec<_> = expected.iter().filter(|e| e.2.len() <= complete && !found.contains(e)).collect();
+    ensure!(missing.is_empty(), "missing {missing:?}: {info:?}");
+    hold(&rows)?;
+
+    // With these options both paths have to be there however the memory is laid out.
+    let options = PathOptions { depth: 4, max_offset: 0x400, ..Default::default() };
+    u.run(find(health, Some(options)))?;
+    u.finish_job()?;
+    let info = u.paths()?;
+    let rows = u.path_rows()?;
+    ensure!(info.stage == PathStage::Checked && !info.automatic && info.not_saved.is_none(), "{info:?}");
     ensure!(info.found == rows.len() as u64 && info.left == info.found && info.limit.is_none(), "{info:?}");
     ensure!(rows.is_sorted_by_key(|r| r.offsets.len()), "shorter paths come first");
     let first = known(&rows);
     ensure!(expected.iter().all(|e| first.contains(e)), "missing {expected:?} among {} paths", first.len());
-    for row in &rows {
-        ensure!(row.end() == Some(health) && row.value.as_deref() == Some("100"), "{row:?}");
-    }
+    hold(&rows)?;
     let result = u.session.execute(Origin::User, Command::ComparePaths { addr: health });
     ensure!(matches!(result, Err(Error::NotRestarted)), "{result:?}");
 
