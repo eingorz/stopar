@@ -28,9 +28,9 @@ The [spike](spikes/gpui/README.md) on this machine runs natively on Wayland and 
 | `stopar-core` | scan, snapshots, pointer scan, value types; no UI and no syscalls |
 | `stopar-app` | shared commands and session state, independent of the UI |
 | `stopar-target` | processes, memory maps, reading and writing, breakpoints, PE and ELF modules |
-| `stopar-asm` | disassembler (`iced-x86`, MIT), which instruction touched memory; later the parser and translation of Auto Assembler |
+| `stopar-asm` | disassembler (`iced-x86`, MIT), which instruction touched memory, the parser and translation of Auto Assembler |
 | `stopar-table` | `.CT`, lossless edits |
-| `stopar-inject` | allocation in the target, hooks, speedhack payloads |
+| `stopar-inject` | speedhack payloads (planned); allocation in the target and hooks are in `stopar-helper` |
 | `stopar-lua` | a separate process for scripts from tables, without access to the system |
 | `stopar-helper` | a small privileged process with a narrow protocol |
 | `stopar` | UI in GPUI |
@@ -57,7 +57,7 @@ With `ptrace_scope=1`, a process may open the memory of others for writing only 
 | Starting the game through `stopar run` | No root, the game is a descendant of the helper. **Verified** natively and in Wine. It cannot attach to a running game, and access ends with the helper. If the game starts in its own user namespace, access need not end; access from outside is verified, but some distributions restrict these namespaces. |
 | `ptrace_scope=0` | Weakens the whole system. Stopar will never do or offer this. |
 
-Procedure: try direct access first and offer the helper if it is denied. The helper checks that the target belongs to the calling user and is not protected, opens `/proc/pid/mem` and passes the file descriptor through a unix socket. It always performs the ptrace operations; where direct access is enough, it runs without root and without a password. The protocol has four requests: open, allocate, replace at most 32 bytes, revert. The UI never runs as root.
+Procedure: try direct access first and offer the helper if it is denied. The helper checks that the target belongs to the calling user and is not protected, opens `/proc/pid/mem` and passes the file descriptor through a unix socket. It always performs the ptrace operations; where direct access is enough, it runs without root and without a password. The protocol has five requests: open, allocate, free what it allocated, replace bytes in up to 512 places at once (1 kB in one place, 8 kB together), revert. The UI never runs as root.
 
 **The helper with a password:**
 
@@ -74,13 +74,37 @@ Procedure: try direct access first and offer the helper if it is denied. The hel
 - **Find what writes/accesses:** a hardware watchpoint through `perf_event_open`, which does not stop the game. The kernel requires only the right to read for it, so Yama does not restrict it: **verified**, it works even on a process whose memory we may not open. The kernel reports the address behind the instruction, `stopar-asm` finds the one that made the access, see the results of step 5. At most 4 at a time, 8 bytes each. It does not see writes that the kernel makes for the program. It needs `perf_event_paranoid` of at most 2. **There is no fallback** through debug registers and ptrace: each hit would stop the game, a crash of the tracer would leave the registers set, and `wineserver` needs ptrace as well. Where `perf` is not available, Stopar says so.
 - **Wine:** `wineserver` uses ptrace as well, and a process can have only one tracer. So we attach briefly and detach right away.
 - **Safe detaching:** the tracer is the helper, not the UI. Before each intervention it records the original bytes and the state of registers. After an error, a timeout or a crash of the UI it restores the bytes, clears the debug registers, detaches and lets the game run on. The kernel removes `perf` watchpoints itself. For a crash of the helper itself, a watchdog process also holds the record. We do not use `PTRACE_O_EXITKILL`. **Verified** with `kill -9` of the UI, of the helper at seven points of an intervention, and of a process with a watchpoint: the program runs on and the code is unchanged. If one part cannot be restored, the others still are, and what remains is reported.
-- **Patches:** two active patches must not overlap. Bytes are restored only when no thread stands inside them; otherwise the helper lets the game run for a moment and tries again for up to half a second. Then the patch stays whole and the helper reports it.
+- **Patches:** one patch can have many places; all of them are replaced and restored together, or none is. Two active patches must not overlap. Bytes are replaced and restored only when no thread stands inside them or will return there, judged by the addresses on its stack; otherwise the helper lets the game run for a moment and tries again for up to half a second. Then the patch stays whole and the helper reports it.
 - **Orphaned thread:** after the death of the tracer the kernel releases the threads at once, so registers cannot be restored in time. A syscall in the target therefore runs from the code `syscall; jmp $`: the thread waits in it until the watchdog restores it. The code lies in the unused end of a page.
 - **Crash of the helper and the watchdog at once:** a finished hook stays written and the program runs on (verified). If both crashed in the middle of a syscall, one thread would stay stuck; we neither verify nor handle this.
 - **32-bit:** new Wine (WoW64) runs a 32-bit game in a 64-bit process. We take the bitness from the PE header and the `CS` selector, not from ELF. **Verified** in Wine and in Proton.
 - **Injection:** stop the threads, run `mmap` in the target, write the code, replace the instructions and let the threads go. We allocate code within ±2 GB of the hook, for 32-bit below 4 GB. For a 64-bit program there was free space right before the module, in Wine and in Proton. If there is none, an absolute jump remains (14 bytes, moves more instructions; verified). If nothing works, the script does not turn on and says why. If a thread stands inside the replaced bytes, we move it.
-- **32-bit under Wine 11.23: `mmap` below 4 GB is not possible.** Wine reserves the whole 4 GB and would eventually overwrite a foreign mapping inside. So we use the rest of the 64 kB block behind a permanently loaded module, where Wine does not allocate. That is only a few pages for the whole program. For larger scripts, step 6 must allocate through Wine itself (`NtAllocateVirtualMemory` in a thread of the target). The Proton we tried has free space.
+- **32-bit under Wine 11.23: `mmap` below 4 GB is not possible.** Wine reserves the whole 4 GB and would eventually overwrite a foreign mapping inside. So Wine itself allocates, 1 MB at a time. The helper puts a small piece of code (the gate) into the rest of the 64 kB block behind a module that is never unloaded, where Wine does not allocate. It sends a thread there that saves all registers, calls `NtAllocateVirtualMemory`, restores them and jumps back. Only a thread in 32-bit code is sent, never one inside Wine, where it could hold a lock. If all threads wait in Wine, as in a game in the background, the address where they go on in 32-bit code is replaced, and the first one to wake up does the work. The thread returns on its own, so a crash of the helper leaves nothing behind but the gate. **Verified** in Wine, also with a program that takes all of its addresses and with `kill -9` at both moments. The Proton we tried has free space and does not need this.
+- **Freeing:** memory of a script is freed only when no thread runs in it and no stack holds an address in it. If the code contains a call, it always stays, because a function may return there from a stack we do not see (fibers).
 - **Syscall user dispatch** is enabled in both Wine and Proton. We turn it off during injection through `PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG` and then restore it. It is a safeguard: in a test, injection in Wine worked without it as well.
+
+## Auto Assembler
+
+Our own parser and translation in `stopar-asm`, 64-bit and 32-bit. What is supported follows from the scripts of public tables, counted in the results of step 6. Anything else is an error with a line; nothing is skipped.
+
+| Area | Supported |
+|---|---|
+| Parts | `[ENABLE]`, `[DISABLE]`; lines before the first one belong to both; comments `//`, `/* */`, `{ }`; `{$asm}`, `{$strict}` |
+| Memory | `alloc(name,size,near)`, `globalalloc`, `dealloc(name)`, `dealloc(*)`; at most 1 MB each and together for one script |
+| Names | `label`, also without a declaration, `@@:` with `@f` and `@b`, `define`, `registersymbol`, `unregistersymbol(name)` and `(*)` |
+| Searching | `aobscan`, `aobscanmodule`, `aobscanregion`, with `?`, `??`, `*`, `x` and halves such as `4?`; there must be exactly one place |
+| Checking and reading | `assert`, `readmem`, `reassemble` |
+| Data | `db`, `dw`, `dd`, `dq` with hexadecimal numbers, `#10`, `(int)`, `(float)`, `(double)`, texts and names; `resb` to `resq`, `align`, `nop N` |
+| Addresses | `game.exe+10`, `"my game.exe"+10`, `$process`, `[pointer]+8`, symbols; `+`, `-`, `*` |
+| Instructions | all that `iced-x86` knows except AVX-512; a missing size means 4 bytes, for `push`, `pop`, `call` and `jmp` a pointer; `short`, `near` and `far` |
+
+- **Not supported:** `{$lua}` and `luacall` (step 7), `{$c}`, `createthread`, `include`, `loadlibrary`, `fullaccess`, structures, sections as addresses (`game.exe.text`), functions of modules by name, own commands registered by Lua.
+- **`createthread` was refused on purpose:** two of the 79 tables with scripts use it. A crash of the new thread would end the game, its code could not be taken back, and memory it runs in could never be freed.
+- **Jumps** are as short as they can be. In 64-bit code, one that does not reach becomes 14 bytes. Memory without `near` goes next to the first code the script changes, so 5 bytes are enough.
+- **Checked before anything is written:** the whole script is translated for made-up addresses of its memory. Replaced code has to end where an instruction ends, and jumps back have to lead to the start of one.
+- **All or nothing:** memory is filled first, then the helper replaces all bytes while the game stands still. When a script is turned off, the original bytes come back and are compared. What `[DISABLE]` writes to memory for values is written too; if it would leave other code than the original, the original stays and Stopar says so. If `[DISABLE]` fails, the original bytes come back as well.
+- **Permission:** a script from an opened table is shown before it runs, with a warning that added code can do anything the user can. The default is not to run it. The permission belongs to the exact text (SHA-256), for this run or until the text changes. A changed script from somebody else asks again. Scripts written in Stopar do not ask.
+- **Limits:** 1 MB of text and 2 MB after `define`, 8 MB of result, 256 allocations, 512 patterns, 4,096 symbols and places. Work grows in proportion to the text.
 
 ## Speedhack
 
@@ -163,7 +187,7 @@ Measured on kernel 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 and Proton Exper
 | Reading, writing, ELF and PE modules, bitness | yes | yes | yes |
 | Finding the game behind a launcher | – | yes | yes |
 | `perf` watchpoint, also from a process without access to the memory | yes | yes | yes |
-| Allocation, hook, restoring bytes, the program runs on | yes | yes, only a few pages for 32-bit | yes |
+| Allocation, hook, restoring bytes, the program runs on | yes | yes, 32-bit through Wine since step 6 | yes |
 | `kill -9` of the helper, the UI and the watchpoint | runs on | runs on | runs on |
 | Helper with root rights, simulated in a user namespace | yes | yes | not needed |
 | Helper with a password through `pkexec`, also after the fixes from the review | yes, 64-bit only | yes, 32-bit only | not needed |
@@ -228,11 +252,22 @@ The disassembler, the memory view, "find what writes" and "find what accesses", 
 - **Which instruction:** it has to end at the reported address, touch memory, and lead to the watched address with the registers of the hit. Repeated copies (`rep movs`) and calls through memory are recognized. In the C library, 163 of 93,000 accesses were not certain, 3 of those were wrong, and all the certain ones were right. The window marks the uncertain ones. After a `ret` or an indirect `jmp` the instruction is not known, and the window says that too.
 - **Too many hits:** the game bears about 10,000 a second, about 1 % of its time. Above that the watchpoint is on only for a part of the time and the counts are marked as not complete. Measured numbers are in the [README](README.md#cost-of-watching-a-value).
 - **Limits:** the first 8 bytes of a value are watched. One that is not aligned takes more of the 4 watchpoints. Each error says what to do: all are taken, a strict setting, no support (tried on Stopar itself first), limits of open files and locked memory, the end of the game.
-- **Changes of code** always go through the helper, at most 32 bytes at once, only by the user. They go back with undo, with the end of Stopar and with its crash. For games that need no password, Stopar starts the helper that lies next to it. A value in code cannot be frozen.
+- **Changes of code** by hand always go through the helper, at most 32 bytes at once, only by the user. They go back with undo, with the end of Stopar and with its crash. For games that need no password, Stopar starts the helper that lies next to it. A value in code cannot be frozen.
 - **Last offset:** the distance of the value from the base register of the instruction. The pointer scan then takes only paths that end with it. It is not offered for values on the stack, for addresses from two registers, or when the instruction has overwritten the register.
 - **Registers:** general ones, after the access. `perf` does not report vector registers for watchpoints.
 
 **Not verified:** a real game, Wayland, Intel processors, virtual machines and strict settings (their errors are tested only as texts), processors that come online during a search.
+
+## Results of step 6, first part
+
+Auto Assembler, turning scripts on and off, the panel with a script and the question before one from others exist; the speedhack does not. `cargo test` runs scripts natively, in Wine and in Proton, 64-bit and 32-bit. The way from a value over the instruction to a script that works after a restart was clicked through in Proton, 64-bit; pictures are in [docs/screens](docs/screens).
+
+- **Instructions:** 181,000 different instructions of the test programs and of the C library were translated from their text again, from ours and from that of `objdump`. All do the same and none is longer than the original. AVX-512 and jumps marked with `notrack` (6,389 more) are left out.
+- **Real tables:** 160 tables from the internet, 79 of them with scripts, contain 215 different scripts. 171 can be read and translated, that is 171 of the 174 without Lua. In 56 of the 79 tables all scripts can be. Of the rest, 37 stop at Lua, 3 at a command defined by Lua, 2 at an address or a comment we do not know, 1 at `createthread`, 1 at `RepeatWith`. **This is an upper estimate:** nothing was run, names, patterns and memory were taken as if they existed, and the sample is skewed, with most tables from a few repositories. To repeat it: `cargo run -p stopar-app --example script_stats -- FOLDER`.
+- **In a running program:** a thread goes through the replaced code all the time while scripts are turned on and off. Two scripts at once, overlaps, mistakes in the middle, and `kill -9` of Stopar or of its helper at random moments: the program runs on and the original bytes are back.
+- **After a crash** of Stopar, memory of a script stays in the game until it ends; nothing leads there any more.
+
+**Not verified:** a real game, scripts of others in a running program, 32-bit programs in the window (only through commands), Wayland, fibers.
 
 ## Order of steps
 
@@ -241,7 +276,7 @@ The disassembler, the memory view, "find what writes" and "find what accesses", 
 3. **Done, except for a check on Wayland:** UI: process picker, scan, results, table, freezing; `.CT`.
 4. **Done:** pointer scan, search for the base address, comparison after a restart.
 5. **Done:** disassembler, hex view, find what writes/accesses, and search for the base address through it.
-6. Auto Assembler, injection, speedhack. First, allocation through Wine for 32-bit programs.
+6. **First part done:** allocation through Wine for 32-bit programs, Auto Assembler, injection. The speedhack follows.
 7. Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
 8. Basic Lua windows: reading `<Forms>`, controls and events, tests of closing and of imitating a dialog.
 9. A run through on Forgive Me Father 2, screenshots, README.
@@ -252,7 +287,7 @@ The disassembler, the memory view, "find what writes" and "find what accesses", 
 |---|---|
 | Rights with Proton do not work as expected | verified, direct access works; plain Wine needs the helper or `stopar run` |
 | Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit; on a real game in step 9 |
-| A 32-bit program under Wine has no room for larger code | allocation through Wine in step 6, otherwise a clear error |
+| A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
 | The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
 | Lua does not cover all tables | a clear error, measurement on a larger and more varied sample before step 7 |
 | Windows look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |

@@ -2,9 +2,10 @@
 
 > [!IMPORTANT]
 > **Early development.** Stopar can find, change and freeze values, find the code
-> that writes them and pointer paths that last over restarts, and edit `.CT` tables.
-> Scripts and the speedhack do not exist yet. It has only been tried on a small test program, not on a real game, and
-> there are no packages: you build it from source.
+> that writes them and pointer paths that last over restarts, edit `.CT` tables and
+> run their Auto Assembler scripts. Lua and the speedhack do not exist yet. It has only
+> been tried on a small test program, not on a real game, and there are no packages: you
+> build it from source.
 
 Stopar is a native memory scanner and debugger for single-player games on
 Linux: find a value such as health, change or freeze it, and find the code that
@@ -25,9 +26,9 @@ the middle, the address table below. Entries that Stopar cannot use say why.*
 
 ![The memory view: disassembly with jump arrows and marks at the instructions that work with the health, its bytes below, the list of these instructions and the registers on the right](docs/screens/02-memory.png)
 
-*Screenshot, with the test program in Proton. The two instructions that use the
-health, found while the program ran. The offset 1A0 of the selected one leads
-straight to pointer paths.*
+*Screenshot, with the test program in Proton. Stopar found the instruction that writes
+the health and made a script from it. The script is on: the amber lines jump to its
+code, and the health no longer falls.*
 
 ![Pointer paths: a guide on the left with the steps that are done, paths sorted by stability on the right, and the selected path step by step below](docs/screens/03-pointer-scan.png)
 
@@ -73,7 +74,8 @@ them it runs on.
 
 ## Status and roadmap
 
-Steps 1 to 5 are done, except for a check of the window on Wayland.
+Steps 1 to 5 and the first part of step 6 are done, except for a check of the window
+on Wayland.
 
 What works:
 
@@ -102,7 +104,13 @@ What works:
   bytes with text and values, live, with a way back and forward. Bytes can be edited
   and undone. Code is changed by the helper while the game stands still, and is put
   back when Stopar ends.
-- **`.CT` files:** an edit changes only the bytes of that value. Scripts and
+- **Auto Assembler:** scripts from tables or your own, 64-bit and 32-bit, with colors
+  and mistakes at their lines. `Ctrl I` makes one from an instruction. A script is
+  checked as a whole before anything is written, all its changes happen at once, and
+  the original bytes come back together, also after a crash of Stopar. The
+  [supported part](SPEC.md#auto-assembler) of the language is listed; anything else is
+  an error with its line.
+- **`.CT` files:** an edit changes only the bytes of that value. Lua and
   anything unknown stay in the file. A table without edits is saved byte for byte.
 - **Results:** live values as several types side by side, a filter, and a list that
   stays quick with millions of rows.
@@ -128,15 +136,18 @@ It also checks these things on small programs built for the purpose, 64-bit and
 - the disassembler, also against `objdump` on the test programs and the C library, and
   on random bytes
 - changing code and taking it back
+- the assembler: 181,000 instructions translated back from their text, and damaged scripts
+- scripts turned on and off under a running thread, two at once, with mistakes, and with
+  `kill -9` of Stopar and its helper at random moments
 - a simple code hook, and restoring the original bytes
 - the program keeps running after Stopar's processes are killed mid-operation
 - the helper gives up root and refuses protected processes (native and Wine, the
   refusals native only; root is simulated in a user namespace)
 
 With the default `ptrace_scope=1`, a Proton program could be opened directly. A
-plain Wine or native program could not, unless Stopar started it. 32-bit programs
-under Wine 11 have room for only a few pages of injected code so far. No real game
-has been tested yet. Tests that cannot run on a machine are listed as ignored,
+plain Wine or native program could not, unless Stopar started it. No real game
+has been tested yet. Of 215 scripts in 160 public tables, 171 can be read and
+translated; most of the others need Lua. None of them was run. Tests that cannot run on a machine are listed as ignored,
 with the reason.
 
 ### Scan speed
@@ -200,7 +211,7 @@ Version 1 is planned in this order:
 3. ~~Main window, address table, freezing values, `.CT` files~~
 4. ~~Pointer scan, checks of paths after a restart~~
 5. ~~Disassembler, hex view, "find what writes" and "find what accesses"~~
-6. Auto Assembler scripts, code injection, speedhack
+6. ~~Auto Assembler scripts, code injection~~, speedhack
 7. Lua scripts from tables, in a sandbox
 8. Basic windows created by those scripts
 9. A full run on a real Proton game
@@ -214,7 +225,7 @@ The full plan is in [SPEC.md](SPEC.md).
 
 ```mermaid
 flowchart TD
-    %% Lua, Auto Assembler and speedhack are planned.
+    %% Lua and speedhack are planned.
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
@@ -229,13 +240,13 @@ flowchart TD
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-Lua, the Auto Assembler and the speedhack are planned. The window uses, and
+Lua and the speedhack are planned. The window uses, and
 scripts will use, the same commands. Each write is recorded with the original
 bytes, so that it can be undone.
 
 ## Safety and limits
 
-Rules for version 1; those about scripts and the speedhack are plans:
+Rules for version 1; those about Lua and the speedhack are plans:
 
 - **Made for single-player.** Stopar will not bypass, disable or hide from
   anti-cheat, and there is no Windows kernel driver. If a process has a known
@@ -252,10 +263,11 @@ Rules for version 1; those about scripts and the speedhack are plans:
   with a 64-bit native and a 32-bit Wine program. An
   [installed helper](packaging/README.md) with its policy has not been tested, and
   nobody independent has checked the fixes made after a review.
-- **Table scripts are untrusted.** Lua will run only after consent, without access
-  to files or the network. Code that a script injects into the game is outside
-  that sandbox and can do anything your account can, so only open tables from
-  people you trust.
+- **Table scripts are untrusted.** Stopar shows a script from a table before it is
+  turned on for the first time, and again after any change of it. Code that a script
+  adds to the game can do anything your account can, so turn on only scripts from
+  people you trust. Lua will also need consent and will have no access to files or the
+  network.
 - **Watching a value needs the processor.** It has 4 watchpoints of 8 bytes, and a value
   that is not aligned takes more of them. They do not exist in many virtual machines,
   and a system with `perf_event_paranoid` above 2 forbids them; Stopar says so and does
