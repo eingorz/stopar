@@ -1045,7 +1045,7 @@ impl Session {
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
         self.settle();
         if origin != Origin::User {
-            match self.effect(&command) {
+            match self.effect_for(origin, &command) {
                 Effect::Elevate | Effect::File => return Err(Error::UserOnly),
                 Effect::Inject if !self.lua_may(&command) => return Err(Error::UserOnly),
                 _ => {}
@@ -1078,7 +1078,10 @@ impl Session {
             Command::ReadMemory { addr, len } => Ok(Reply::Bytes(self.memory()?.read_vec(addr, len)?)),
             Command::WriteMemory { addr, bytes } => {
                 if self.has_code(addr, bytes.len(), true) {
-                    return self.write_code(origin, addr, bytes);
+                    return match origin {
+                        Origin::User => self.write_code(origin, addr, bytes),
+                        Origin::Lua => self.write_to_script(addr, bytes),
+                    };
                 }
                 self.write(origin, addr, bytes)
             }
@@ -1232,13 +1235,14 @@ impl Session {
             Command::Freeze { key, on: true } => {
                 let (kind, _) = self.table.kind_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let addr = self.entry_address(key)?;
-                if self.is_code(origin, addr, kind.size())? {
+                let in_scripts = origin == Origin::Lua && self.lua.may(Ability::Code);
+                if self.is_code(origin, addr, kind.size())? && !(in_scripts && self.in_script(addr, kind.size())) {
                     return Err(Error::FrozenCode);
                 }
                 let bytes = self.read_value(addr, kind)?;
                 let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                target.freezer.freeze(key, path, kind, bytes, origin != Origin::User);
+                target.freezer.freeze(key, path, kind, bytes, origin != Origin::User, in_scripts);
                 Ok(Reply::Done)
             }
             Command::FirstScan { value_type, compare, float_match, step, selection } => {
@@ -1493,6 +1497,12 @@ impl Session {
     /// What the command would do now. Some of them also change code of the game, depending on what is there and on
     /// what is on; [`Command::effect`] knows only the command.
     pub fn effect(&self, command: &Command) -> Effect {
+        self.effect_for(Origin::User, command)
+    }
+
+    /// The same for somebody else. For Lua, whatever changes memory that can run adds code, also a value there.
+    fn effect_for(&self, origin: Origin, command: &Command) -> Effect {
+        let all = origin == Origin::Lua;
         let scripts = |which: &dyn Fn(Key) -> bool| self.scripts.entries().any(which);
         let last_is_code = || self.last_write().is_some_and(|at| self.history[at].patch.is_some());
         let injects = match command {
@@ -1512,10 +1522,13 @@ impl Session {
                     || self.speed.as_ref().is_some_and(Speed::is_on)
             }
             Command::WriteMemory { addr, bytes } => self.has_code(*addr, bytes.len(), true),
-            Command::WriteValue { addr, kind, .. } => self.has_code(*addr, kind.size(), false),
+            Command::WriteValue { addr, kind, .. } => self.has_code(*addr, kind.size(), all),
+            Command::Freeze { key, on: true } if all => {
+                self.entry_place(*key).is_some_and(|(addr, len)| self.has_code(addr, len, true))
+            }
             Command::SetEntryValue { key, .. } => {
                 let place = self.table.kind_of(*key).zip(self.entry_address(*key).ok());
-                place.is_some_and(|((kind, _), addr)| self.has_code(addr, kind.size(), false))
+                place.is_some_and(|((kind, _), addr)| self.has_code(addr, kind.size(), all))
             }
             _ => false,
         };
@@ -1646,9 +1659,34 @@ impl Session {
         maps::read(target.memory.pid()).map_or(true, |maps| holds_code(&maps, addr, len, all))
     }
 
+    /// Whether the bytes lie in one allocation of a script that is on.
+    fn in_script(&self, addr: u64, len: usize) -> bool {
+        self.target.as_ref().is_some_and(|t| t.places.in_script_memory(addr, len, || ()).is_some())
+    }
+
+    /// Where the value of an entry is, and how long it is.
+    fn entry_place(&self, key: Key) -> Option<(u64, usize)> {
+        let (kind, _) = self.table.kind_of(key)?;
+        Some((self.entry_address(key).ok()?, kind.size()))
+    }
+
+    /// Lua changes a value that a script keeps in its own memory. It could do the same with `autoAssemble`, and the
+    /// user was told so; all other memory that can run stays closed to it.
+    fn write_to_script(&mut self, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
+        if !self.lua.may(Ability::Code) {
+            return Err(Error::UserOnly);
+        }
+        let places = self.target()?.places.clone();
+        let len = bytes.len();
+        places.in_script_memory(addr, len, || self.write(Origin::Lua, addr, bytes)).unwrap_or(Err(Error::UserOnly))
+    }
+
     fn write_value(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
         if self.is_code(origin, addr, bytes.len())? {
-            return self.write_code(origin, addr, bytes);
+            return match origin {
+                Origin::User => self.write_code(origin, addr, bytes),
+                Origin::Lua => self.write_to_script(addr, bytes),
+            };
         }
         self.write(origin, addr, bytes)
     }
@@ -1870,6 +1908,7 @@ impl Session {
     fn disable_now(&mut self, owner: Owner) -> Result<Vec<String>, Error> {
         if !self.target()?.memory.is_alive() {
             self.scripts.enabled.retain(|e| e.key != owner);
+            self.target()?.places.forget_memory(|o| o == owner);
             return Ok(Vec::new());
         }
         let command = match owner {
@@ -1898,6 +1937,15 @@ impl Session {
             | Command::RunText { .. }
             | Command::EndText { .. }
             | Command::RemoveEntry { .. } => self.lua.may(Ability::Code),
+            // Values in memory of a script that is on. It is checked once more when they are written.
+            Command::WriteMemory { addr, bytes } => self.lua.may(Ability::Code) && self.in_script(*addr, bytes.len()),
+            Command::WriteValue { addr, kind, .. } => self.lua.may(Ability::Code) && self.in_script(*addr, kind.size()),
+            Command::SetEntryValue { key, .. } => {
+                self.lua.may(Ability::Code)
+                    && self.entry_place(*key).is_some_and(|(addr, len)| self.in_script(addr, len))
+            }
+            // Refused there, because freezing has a reason of its own.
+            Command::Freeze { .. } => true,
             _ => false,
         }
     }
@@ -1907,15 +1955,16 @@ impl Session {
         self.allowed.has(text) || self.lua.covered.contains(text)
     }
 
-    fn has_scripts(&self) -> bool {
-        self.table.table.entries().iter().any(|e| matches!(e.kind, EntryKind::Script { .. }))
+    /// Scripts of the table that Lua could turn on or write to.
+    fn table_scripts(&self) -> lua::TableScripts {
+        lua::TableScripts::of(&self.table.table)
     }
 
     fn lua_question(&self) -> LuaQuestion {
         let scripts = lua::scripts(&self.table.table);
         let mark = allowed::mark_of_table(self.table.table.source());
         LuaQuestion {
-            uses: lua::uses(&scripts, self.has_scripts()),
+            uses: lua::uses(&scripts, self.table_scripts()),
             remembered: self.allowed.has_mark(&mark),
             scripts,
             mark,
@@ -1935,7 +1984,7 @@ impl Session {
         self.lua.covered.insert(text.clone());
         let mut scripts = lua::scripts(&self.table.table);
         scripts.retain(|s| s.entry == Some(key));
-        let more = lua::uses(&scripts, self.has_scripts());
+        let more = lua::uses(&scripts, self.table_scripts());
         lua::extend(&mut self.lua.board().uses, more);
     }
 
@@ -1996,7 +2045,7 @@ impl Session {
             let mut scripts = lua::scripts(&self.table.table);
             let consented = self.lua.consented;
             scripts.retain(|s| consented || s.entry == Some(key));
-            let uses = lua::uses(&scripts, self.has_scripts());
+            let uses = lua::uses(&scripts, self.table_scripts());
             if self.lua.is_running() {
                 lua::extend(&mut self.lua.board().uses, uses);
             } else {
@@ -2094,6 +2143,7 @@ impl Session {
                 }
                 if let Some(target) = &self.target {
                     target.places.keep_symbols(|s| s.owner != Some(script.key));
+                    target.places.forget_memory(|owner| owner == script.key);
                 }
             }
         }
@@ -2359,6 +2409,79 @@ mod tests {
         session.execute(Origin::User, Command::SetEntryValue { key: in_code, text: "9".into() }).unwrap();
         // SAFETY: both are valid and nobody writes there any more.
         unsafe { assert_eq!(((own as *const u32).read_volatile(), (code as *const u32).read_volatile()), (8, 9)) };
+    }
+
+    #[test]
+    fn lua_writes_to_scripts_only_inside_of_one_allocation() {
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let (code, other) = (runnable_memory(), runnable_memory());
+        let kind = ValueKind::Number(Kind::Bytes4);
+        let add = |session: &mut Session, addr: u64| {
+            let fields = Fields { description: "x".into(), address: format!("{addr:X}"), offsets: vec![], kind };
+            match session.execute(Origin::User, Command::AddEntry { parent: None, fields }) {
+                Ok(Reply::Added(keys)) => keys[0],
+                other => panic!("{other:?}"),
+            }
+        };
+        let (inside, across, outside) = (code + 8, code + 14, other);
+        let keys = [inside, across, outside].map(|addr| add(&mut session, addr));
+        let uses = |ability: &[Ability]| {
+            let mut uses = LuaUses::default();
+            ability.iter().for_each(|a| drop(uses.abilities.insert(*a, vec!["x".into()])));
+            uses
+        };
+        let (first, second) = (Owner::Entry(keys[0]), Owner::Lua(3));
+        // Two allocations next to each other are still two.
+        let places = session.target().unwrap().places.clone();
+        places.add_memory(first, &[code..code + 16, code + 16..code + 32]);
+        places.add_memory(second, &[code + 0x100..code + 0x104]);
+        let write = |addr| Command::WriteMemory { addr, bytes: vec![1, 0, 0, 0] };
+        let all_ways = |addr, key| {
+            [
+                write(addr),
+                Command::WriteValue { addr, kind, text: "1".into() },
+                Command::SetEntryValue { key, text: "1".into() },
+            ]
+        };
+        let refuses = |session: &mut Session, addr, key| {
+            for command in all_ways(addr, key) {
+                let refused = session.execute(Origin::Lua, command.clone());
+                assert!(matches!(refused, Err(Error::UserOnly)), "{command:?}: {refused:?}");
+            }
+            let refused = session.execute(Origin::Lua, Command::Freeze { key, on: true });
+            assert!(matches!(refused, Err(Error::FrozenCode)), "{refused:?}");
+        };
+        // The user was only told that scripts write values.
+        session.lua.pretend(uses(&[Ability::Write, Ability::Toggle]));
+        refuses(&mut session, inside, keys[0]);
+        assert!(session.history().is_empty());
+
+        session.lua.pretend(uses(&[Ability::Write, Ability::Toggle, Ability::Code]));
+        refuses(&mut session, across, keys[1]);
+        refuses(&mut session, outside, keys[2]);
+        for addr in [code + 13, code + 0xfe, code + 0x101, code + 0x200, u64::MAX - 1] {
+            assert!(session.execute(Origin::Lua, write(addr)).is_err(), "{addr:x}");
+        }
+        assert!(session.history().is_empty(), "something was written");
+        for command in all_ways(inside, keys[0]) {
+            assert_eq!(session.effect_for(Origin::Lua, &command), Effect::Inject, "{command:?}");
+            session.execute(Origin::Lua, command).unwrap();
+        }
+        session.execute(Origin::Lua, write(code + 0x100)).unwrap();
+        let by_lua = |h: &HistoryEntry| h.origin == Origin::Lua && h.patch.is_none();
+        assert!(session.history().len() == 2 && session.history().iter().all(by_lua), "{:?}", session.history());
+        session.execute(Origin::Lua, Command::Freeze { key: keys[0], on: true }).unwrap();
+
+        // The script is off, and its memory stays.
+        places.forget_memory(|owner| owner == first);
+        // SAFETY: valid memory of this test, which only the thread that freezes would write to.
+        unsafe { (inside as *mut u32).write_volatile(77) };
+        std::thread::sleep(Duration::from_millis(200));
+        // SAFETY: as above.
+        assert_eq!(unsafe { (inside as *const u32).read_volatile() }, 77, "the value is still held");
+        refuses(&mut session, inside, keys[0]);
+        session.execute(Origin::Lua, write(code + 0x100)).unwrap();
     }
 
     #[test]

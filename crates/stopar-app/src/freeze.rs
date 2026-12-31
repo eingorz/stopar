@@ -28,6 +28,8 @@ struct Frozen {
     bytes: Vec<u8>,
     /// Never into memory that can run, not even if it is also for values.
     strict: bool,
+    /// Except for memory of scripts that are on, see [`Places::in_script_memory`].
+    in_scripts: bool,
     /// Where it was found that a value can be written.
     checked: Option<u64>,
 }
@@ -66,10 +68,18 @@ impl Shared {
         if f.checked != Some(addr) {
             let maps = maps::read(self.memory.pid());
             if maps.map_or(true, |maps| holds_code(&maps, addr, f.bytes.len(), f.strict)) {
+                // Lua may keep values in memory of a script while it is on. That is asked each time.
+                if f.in_scripts {
+                    self.places.in_script_memory(addr, f.bytes.len(), || self.write(f, addr));
+                }
                 return;
             }
             f.checked = Some(addr);
         }
+        self.write(f, addr);
+    }
+
+    fn write(&self, f: &Frozen, addr: u64) {
         let mut now = vec![0; f.bytes.len()];
         if self.memory.read(addr, &mut now).is_ok() {
             let wanted = merge(f.kind, &f.bytes, &now);
@@ -104,12 +114,12 @@ impl Freezer {
         self.shared.state.lock().unwrap()
     }
 
-    /// `strict` keeps it away from all memory that can run.
-    pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>, strict: bool) {
+    /// `strict` keeps it away from all memory that can run, `in_scripts` makes an exception for that of scripts.
+    pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>, strict: bool, in_scripts: bool) {
         {
             let mut state = self.state();
             state.frozen.retain(|f| f.key != key);
-            state.frozen.push(Frozen { key, path, kind, bytes, strict, checked: None });
+            state.frozen.push(Frozen { key, path, kind, bytes, strict, in_scripts, checked: None });
         }
         self.shared.wake.notify_all();
         if self.thread.is_none() {

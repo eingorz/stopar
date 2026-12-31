@@ -4,6 +4,9 @@
 //! each press goes on to the program it was meant for. Nothing else that is typed can be seen this way. On Wayland the
 //! X server only knows about windows that run through it, which games from Proton usually do; a native Wayland window
 //! keeps its keys to itself.
+//!
+//! Keys that people write with are taken only in the window of Stopar. A script that asked for all letters could
+//! otherwise read what is typed anywhere.
 
 use gpui_kit::Keystroke;
 use std::{
@@ -60,6 +63,12 @@ impl Combination {
             }
         }
         (out.key != 0).then_some(out)
+    }
+
+    /// Whether the key is part of ordinary writing. The number pad is not counted, tables use it for cheats.
+    pub fn is_writing(self) -> bool {
+        let writes = matches!(self.key, 0x08 | 0x09 | 0x0d | 0x20 | 0x30..=0x39 | 0x41..=0x5a);
+        writes && !(self.control || self.alt || self.system)
     }
 
     pub fn text(self) -> String {
@@ -207,7 +216,7 @@ impl Grabber {
         let _ = self.connection.ungrab_key(0u8, self.root, ModMask::ANY);
         let mut codes = HashMap::new();
         for wanted in keys {
-            let Some(combination) = Combination::of(&wanted.keys) else { continue };
+            let Some(combination) = Combination::of(&wanted.keys).filter(|c| !c.is_writing()) else { continue };
             let Some(code) = keysym(combination.key).and_then(|sym| self.code(sym)) else {
                 taken.push(wanted.id);
                 continue;
@@ -272,9 +281,20 @@ mod tests {
         for keys in [&[17][..], &[65, 66], &[1], &[]] {
             assert_eq!(text(keys), None, "{keys:?}");
         }
-        let pressed = |text: &str| Keystroke::parse(text).unwrap();
+        let pressed = |text: &'static str| Keystroke::parse(text).unwrap();
         let f1 = Combination::of(&[17, 112]).unwrap();
         assert!(f1.is(&pressed("ctrl-f1")) && !f1.is(&pressed("f1")) && !f1.is(&pressed("ctrl-f2")));
         assert!(Combination::of(&[0x41]).unwrap().is(&pressed("a")));
+    }
+
+    #[test]
+    fn writing_is_not_watched_elsewhere() {
+        let writing = |keys: &[u8]| Combination::of(keys).unwrap().is_writing();
+        for keys in [&[0x41][..], &[0x10, 0x41], &[0x31], &[0x20], &[0x0d]] {
+            assert!(writing(keys), "{keys:?}");
+        }
+        for keys in [&[0x70][..], &[0x11, 0x41], &[0x61], &[0x2d], &[0x12, 0x31]] {
+            assert!(!writing(keys), "{keys:?}");
+        }
     }
 }

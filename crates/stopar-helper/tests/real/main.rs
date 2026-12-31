@@ -113,6 +113,7 @@ fn trials() -> Vec<Trial> {
         each("lua_reads_writes_and_finds", foreign, lua::reads_writes_and_finds);
         each("lua_works_with_the_table", foreign, lua::works_with_the_table);
         each("lua_turns_scripts_on", foreign, lua::turns_scripts_on);
+        each("lua_writes_to_memory_of_scripts", foreign, lua::writes_to_memory_of_scripts);
         each("lua_changes_the_speed", foreign, lua::changes_the_speed);
         each("lua_asks_first", foreign, lua::asks_first);
         each("lua_can_be_stopped", foreign, lua::can_be_stopped);

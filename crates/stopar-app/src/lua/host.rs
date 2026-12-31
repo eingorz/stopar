@@ -120,8 +120,14 @@ struct Host {
 
 /// For scripts, a failure is a text.
 fn failure(e: &Error) -> Failure {
-    Failure::new(one_line(e))
+    match e {
+        Error::UserOnly => Failure::new(CODE),
+        e => Failure::new(one_line(e)),
+    }
 }
+
+const CODE: &str = "there is code or other memory that can run, and a script may only change that with autoAssemble, or \
+                    inside of what alloc of a script that is on has given";
 
 impl Host {
     fn run(setup: Setup, answer: impl FnOnce(Result<Reply, Error>)) -> End {
@@ -348,9 +354,7 @@ impl Host {
             Call::Write { at, bytes } => match self.address(at)? {
                 Ok(addr) => match self.command(Origin::Lua, Command::WriteMemory { addr, bytes: bytes.0 })? {
                     Ok(_) => Ok(R::Bool(true)),
-                    Err(Error::UserOnly) => {
-                        Err(Failure::new(format!("{addr:X} is code, a script can only change that with autoAssemble")))
-                    }
+                    Err(Error::UserOnly) => Err(Failure::new(format!("{addr:X}: {CODE}"))),
                     Err(_) => Ok(R::Bool(false)),
                 },
                 Err(why) => Ok(why),

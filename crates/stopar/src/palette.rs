@@ -90,6 +90,10 @@ impl Main {
         add(modified, "Save table", "Table", "Ctrl S", |t, w, cx| t.save_table(false, w, cx));
         add(table, "Save table as", "Table", "Ctrl Shift S", |t, w, cx| t.save_table(true, w, cx));
         add(table, "Close table", "Table", "", |t, w, cx| t.leave_table(crate::dialogs::After::New, w, cx));
+        let lua = self.table.as_ref().is_some_and(|t| t.has_lua);
+        let runs = self.lua_runs();
+        add(lua && !runs, "Run Lua of the table", "Scripts", "", |t, w, cx| t.ask_lua(None, w, cx));
+        add(runs, "Stop Lua", "Scripts", "", |t, w, cx| t.stop_lua(w, cx));
         add(true, "Add address", "Table", "Ctrl T", |t, w, cx| t.add_entry(w, cx));
         add(true, "Add group", "Table", "Ctrl G", |t, w, cx| t.add_group(w, cx));
         if entry.is_some() {

@@ -11,6 +11,9 @@ local spack, sunpack, lower, char, byte = string.pack, string.unpack, string.low
 local uchar, codes, format, rep, sub = utf8.char, utf8.codes, string.format, string.rep, string.sub
 local G = _G
 
+-- Errors are texts with a place, as those of Lua itself.
+local function fail(text) error(native.where() .. text, 0) end
+
 -- Only text can be loaded: bytecode could break Lua itself.
 do
   local raw = load
@@ -18,14 +21,14 @@ do
   function loadstring(text, name) return raw(text, name or text, "t") end
   dofile, loadfile = nil, nil
   string.dump = nil
-  os = { clock = os.clock, time = os.time, date = os.date }
+  os = setmetatable({ clock = os.clock, time = os.time, date = os.date }, {
+    __index = function(_, name) fail("os." .. tostring(name) .. ": scripts have no access to the system") end,
+    __metatable = false,
+  })
   G.unpack = unpack
   math.pow = math.pow or function(x, y) return x ^ y end
   math.log10 = math.log10 or function(x) return math.log(x, 10) end
 end
-
--- Errors are texts with a place, as those of Lua itself.
-local function fail(text) error(native.where() .. text, 0) end
 
 -- The answer of Stopar. A refusal is an error; `nil, reason` means that an address leads nowhere.
 local function ask(name, ...)
@@ -234,14 +237,9 @@ end
 local store = setmetatable({}, { __mode = "k" })
 
 -- What only changes the look is left out, and the output says so once. Anything else would be missed.
-local IGNORED, UNSUPPORTED = {}, {}
+local IGNORED = {}
 for key in ("color collapsed options async dontsave showashex showassigned dropdowndescriptiononly displayasdropdownlistitem"):gmatch("%S+") do
   IGNORED[key] = {}
-end
-for key in ("allowincrease allowdecrease ongetdisplayvalue onvaluechanged onvaluechangedbyuser ondestroy dropdownlinked "
-  .. "dropdownlinkedmemrec dropdownlist dropdownreadonly customtypename binary ondescriptionchange onaddresschange "
-  .. "ontypechange onvaluechange onautoassembleredit"):gmatch("%S+") do
-  UNSUPPORTED[key] = true
 end
 
 local function class(name, define)
@@ -267,7 +265,9 @@ local function class(name, define)
     local small = type(key) == "string" and lower(key) or key
     if set[small] then return set[small](self, value) end
     if (get[small] or methods[small]) and not IGNORED[small] then fail(name .. "." .. key .. " cannot be changed") end
-    if UNSUPPORTED[small] then fail(name .. "." .. key .. ": Stopar does not support it") end
+    if type(small) == "string" and native.unsupported(small) then
+      fail(name .. "." .. key .. ": Stopar does not support it")
+    end
     if IGNORED[small] and not IGNORED[small].said then
       IGNORED[small].said = true
       native.print(key .. " is left out, Stopar shows entries its own way")
@@ -813,6 +813,9 @@ local RESULTS = { [0] = mrYes, mrNo, mrOK, mrCancel, mrAbort, mrRetry, mrIgnore,
 
 local function cut(value, most) return #value > most and sub(value, 1, most - 3) .. "..." or value end
 
+function getProcessList(...) return getProcesslist(...) end
+function AutoAssemble(...) return autoAssemble(...) end
+function ShowMessage(...) return showMessage(...) end
 function showMessage(value) ask("message", nil, cut(tostring(value), native.max_print), { mbOK }) end
 
 function messageDialog(first, second, ...)

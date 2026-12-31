@@ -525,6 +525,8 @@ fn native(lua: &Lua, process: &Shared) -> mlua::Result<Table> {
             Ok(names::missing_member(&name.to_string_lossy()).map(|why| why.why()))
         })?,
     )?;
+    let unsupported = |_: &Lua, name: mlua::LuaString| Ok(names::is_unsupported(&name.to_string_lossy()));
+    table.set("unsupported", lua.create_function(unsupported)?)?;
     for (name, value) in
         [("max_timers", MAX_TIMERS), ("max_keys", MAX_KEYS), ("max_print", MAX_PRINT), ("max_buttons", MAX_BUTTONS)]
     {

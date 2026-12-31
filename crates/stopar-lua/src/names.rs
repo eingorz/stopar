@@ -102,7 +102,7 @@ const WORKING: &[(&str, &[Ability])] = &[
     ("errorOnLookupFailure", &[]), ("reinitializeSymbolhandler", &[]), ("waitForExports", &[]), ("waitForSections", &[]),
     ("waitforsymbols", &[]), ("waitForPDB", &[]),
     ("AOBScan", &[Search]), ("AOBScanUnique", &[Search]), ("AOBScanModuleUnique", &[Search]),
-    ("openProcess", &[Process]), ("OpenProcess", &[Process]), ("getProcessIDFromProcessName", &[Process]),
+    ("openProcess", &[Process]), ("OpenProcess", &[Process]), ("getProcessList", &[Process]), ("getProcessIDFromProcessName", &[Process]),
     ("getProcesslist", &[Process]), ("getAutoAttachList", &[Process]), ("getOpenedProcessID", &[]),
     ("targetIs64Bit", &[]), ("targetIsX86", &[]), ("targetIsArm", &[]), ("targetIsAndroid", &[]), ("targetIsRosetta", &[]),
     ("cheatEngineIs64Bit", &[]), ("getPointerSize", &[]), ("getOperatingSystem", &[]),
@@ -117,12 +117,12 @@ const WORKING: &[(&str, &[Ability])] = &[
     ("memoryrecord_freeze", &[Toggle]), ("memoryrecord_unfreeze", &[Toggle]), ("memoryrecord_setActive", &[Toggle]),
     ("memoryrecord_appendToEntry", &[Table]), ("memoryrecord_delete", &[Table]),
     ("memoryrecord_onActivate", &[Table]), ("memoryrecord_onDeactivate", &[Table]),
-    ("autoAssemble", &[Code]), ("autoAssembleCheck", &[]), ("registerAutoAssemblerCommand", &[Code]),
+    ("autoAssemble", &[Code]), ("AutoAssemble", &[Code]), ("autoAssembleCheck", &[]), ("registerAutoAssemblerCommand", &[Code]),
     ("unregisterAutoAssemblerCommand", &[Code]), ("speedhack_setSpeed", &[Speed]), ("speedhack_getSpeed", &[]),
     ("createTimer", &[Repeat]), ("timer_setInterval", &[Repeat]), ("timer_onTimer", &[Repeat]), ("timer_setEnabled", &[Repeat]),
     ("timer_getInterval", &[]), ("timer_getEnabled", &[]),
     ("createHotkey", &[Keys]), ("generichotkey_setKeys", &[Keys]), ("generichotkey_onHotkey", &[Keys]),
-    ("sleep", &[]), ("showMessage", &[Messages]), ("messageDialog", &[Messages]), ("print", &[]), ("printf", &[]),
+    ("sleep", &[]), ("showMessage", &[Messages]), ("ShowMessage", &[Messages]), ("messageDialog", &[Messages]), ("print", &[]), ("printf", &[]),
     ("getCEVersion", &[]), ("getTickCount", &[]), ("beep", &[]), ("closeCE", &[]), ("processMessages", &[]),
     ("inMainThread", &[]), ("synchronize", &[]), ("queue", &[]), ("checkSynchronize", &[]),
     ("createStringlist", &[]), ("createStringList", &[]), ("object_destroy", &[]),
@@ -303,6 +303,27 @@ const PREFIXES: &[(&str, Missing)] = &[
 
 const MONO: &[&str] = &["LaunchMonoDataCollector", "launchMonoDataCollector", "mono_initialize"];
 
+/// Properties of entries and of the table that have no meaning here, in small letters.
+const UNSUPPORTED: [&str; 17] = [
+    "allowincrease",
+    "allowdecrease",
+    "ongetdisplayvalue",
+    "onvaluechanged",
+    "onvaluechangedbyuser",
+    "ondestroy",
+    "dropdownlinked",
+    "dropdownlinkedmemrec",
+    "dropdownlist",
+    "dropdownreadonly",
+    "customtypename",
+    "binary",
+    "ondescriptionchange",
+    "onaddresschange",
+    "ontypechange",
+    "onvaluechange",
+    "onautoassembleredit",
+];
+
 /// Members of objects that tell what a table needs, reported before anything runs.
 const MISSING_MEMBERS: &[(&str, Missing)] = &[
     ("getHotkeyByID", Missing::EntryHotkeys),
@@ -338,6 +359,11 @@ pub fn member(name: &str) -> &'static [Ability] {
 
 pub fn missing_member(name: &str) -> Option<Missing> {
     MISSING_MEMBERS.iter().find(|(n, _)| name.eq_ignore_ascii_case(n)).map(|(_, why)| *why)
+}
+
+/// A property a script cannot set, whatever its case.
+pub fn is_unsupported(property: &str) -> bool {
+    UNSUPPORTED.iter().any(|name| property.eq_ignore_ascii_case(name))
 }
 
 /// All functions that work, for tests and the documentation.

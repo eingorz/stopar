@@ -18,8 +18,8 @@ use stopar_app::{
     Reply, is_lua_function, lua_tokens, paint,
 };
 
-/// Height of the output below the address table.
-const OUTPUT: f32 = 132.;
+/// Most lines of the output that are in sight below the address table.
+const OUTPUT: usize = 6;
 const LINE_HEIGHT: f32 = 19.;
 
 #[derive(Default)]
@@ -123,7 +123,7 @@ fn button_name(button: u8) -> &'static str {
 }
 
 impl Main {
-    fn lua_runs(&self) -> bool {
+    pub fn lua_runs(&self) -> bool {
         self.lua.info.state != LuaState::Off
     }
 
@@ -238,7 +238,8 @@ impl Main {
         for wanted in &self.lua.info.keys {
             // The X server has told about it already.
             let told = self.lua.reach == Some(Reach::Everywhere) && !self.lua.taken.contains(&wanted.id);
-            if !told && Combination::of(&wanted.keys).is_some_and(|c| c.is(pressed)) {
+            let Some(combination) = Combination::of(&wanted.keys) else { continue };
+            if (!told || combination.is_writing()) && combination.is(pressed) {
                 self.worker.send(Origin::User, Command::PressHotkey { id: wanted.id }, |_| {});
             }
         }
@@ -257,7 +258,9 @@ impl Main {
             all.join(", ")
         };
         let taken = |k: &LuaKeys| self.lua.taken.contains(&k.id);
-        let (free, blocked) = (join(&|k| !taken(k)), join(&|k| taken(k)));
+        let writes = |k: &LuaKeys| of(k).is_some_and(Combination::is_writing);
+        let free = join(&|k| !taken(k) && !writes(k));
+        let (blocked, written) = (join(&|k| taken(k)), join(&|k| !taken(k) && writes(k)));
         let mut out = Vec::new();
         if !free.is_empty() {
             let place = match self.lua.reach {
@@ -265,10 +268,14 @@ impl Main {
                 Some(Reach::XWindows) => "in Stopar and in games that run through X, not in Wayland windows",
                 _ => "only while the window of Stopar is active",
             };
-            out.push(format!("{free}: work {place}"));
+            let work = if free.contains(", ") { "work" } else { "works" };
+            out.push(format!("{free} {work} {place}"));
         }
         if !blocked.is_empty() {
-            out.push(format!("{blocked}: only in Stopar, another program has them"));
+            out.push(format!("{blocked} only in Stopar, because another program uses the same"));
+        }
+        if !written.is_empty() {
+            out.push(format!("{written} only in Stopar, because it would read what you write elsewhere"));
         }
         if keys.iter().any(|k| of(k).is_none()) {
             out.push("some keys of the script cannot be used here".into());
@@ -403,7 +410,7 @@ impl Main {
                     .build(cx.listener(move |this, _, window, cx| this.attach(details.clone(), window, cx))),
             )
         });
-        let height = if info.lines.is_empty() { None } else { Some(px(OUTPUT)) };
+        let height = Some(info.lines.len().min(OUTPUT)).filter(|n| *n > 0).map(|n| px(n as f32 * LINE_HEIGHT + 8.));
         Some(
             column()
                 .flex_shrink_0()
@@ -417,6 +424,7 @@ impl Main {
 
     fn answer_lua(&mut self, message: &LuaMessage, button: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
         // Gone at once, the next round of reading would bring it back only if it is still there.
+
         self.lua.info.messages.retain(|m| m.id != message.id);
         self.run(Command::AnswerLua { id: message.id, button }, window, cx, |_, _, _, _| {});
         if let Some(pid) = message.open.filter(|_| button == Some(0)) {
@@ -535,15 +543,13 @@ impl Main {
         };
         let (blocked, unsupported) = (missing(true), missing(false));
         let possible = possible(uses);
-        let left = column()
+        let list = column()
             .id("lua-uses")
-            .w(px(300.))
-            .flex_shrink_0()
+            .flex_1()
+            .min_h_0()
             .p(px(12.))
-            .gap(px(12.))
+            .gap(px(10.))
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(rgb(LINE))
             .child(small("What the scripts use"))
             .children(uses_shown(uses).iter().map(|(title, all)| column().gap(px(1.)).child(*title).child(names(all))))
             .when(uses_shown(uses).is_empty() && possible.is_empty(), |this| {
@@ -553,7 +559,6 @@ impl Main {
                 this.child(
                     column()
                         .gap(px(4.))
-                        .pt(px(4.))
                         .child(small("Also possible"))
                         .children(possible.iter().map(|title| div().text_color(rgb(CHANGED)).child(*title)))
                         .child(
@@ -564,23 +569,30 @@ impl Main {
                         ),
                 )
             })
-            .child(
-                column()
-                    .gap(px(4.))
-                    .pt(px(4.))
-                    .child(small("Blocked"))
-                    .child(div().text_color(rgb(TEXT_2)).child("Files, network and system commands"))
-                    .when(!blocked.is_empty(), |this| this.child(names(&blocked))),
-            )
             .when(!unsupported.is_empty(), |this| {
                 this.child(
-                    column()
-                        .gap(px(4.))
-                        .pt(px(4.))
-                        .child(small("Not supported, the script stops there"))
-                        .child(names(&unsupported)),
+                    column().gap(px(4.)).child(small("Not supported, a script stops there")).child(names(&unsupported)),
                 )
             });
+        // Always in sight, however long the list above is.
+        let below = column()
+            .flex_shrink_0()
+            .gap(px(3.))
+            .px(px(12.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(small("Blocked"))
+            .child(div().text_color(rgb(TEXT_2)).child("Files, network and system commands"))
+            .when(!blocked.is_empty(), |this| this.child(names(&blocked)));
+        let left = column()
+            .w(px(300.))
+            .flex_shrink_0()
+            .min_h_0()
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .child(list)
+            .child(below);
         let count = question.scripts.len();
         let shown = consent.shown.min(count.saturating_sub(1));
         let Some(script) = question.scripts.get(shown) else { return div() };
@@ -623,8 +635,10 @@ impl Main {
         let right =
             column().flex_1().min_w_0().p(px(12.)).gap(px(8.)).child(head).child(div().flex_1().min_h_0().child(code));
         let height = f32::from(window.viewport_size().height);
-        let wanted = (lines as f32 * 19. + 60.).max(70. + 49. * (uses_shown(uses).len() + 1) as f32).max(230.);
-        let height = (height - 330.).clamp(140., 420.).min(wanted);
+        let wanted = (lines as f32 * 19. + 60.)
+            .max(if unsupported.is_empty() { 120. } else { 175. } + 50. * uses_shown(uses).len() as f32)
+            .max(230.);
+        let height = (height - 330.).clamp(140., 500.).min(wanted);
         let warning = if uses.may(Ability::Code) {
             "Code added to the game is not blocked. It can do anything your account can, so run only tables you trust."
         } else {

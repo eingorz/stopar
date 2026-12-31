@@ -1,6 +1,7 @@
 //! Modules of the attached process: names for addresses, and addresses for names.
 
 use std::{
+    ops::Range,
     sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
@@ -28,7 +29,7 @@ struct Known {
 
 /// Shared with the thread that freezes values.
 pub(crate) struct Places {
-    memory: Arc<Memory>,
+    game: Arc<Memory>,
     bits: Bits,
     /// Sorted by address.
     known: RwLock<Vec<Known>>,
@@ -37,6 +38,9 @@ pub(crate) struct Places {
     symbols: RwLock<Vec<Symbol>>,
     /// The program itself, for `$process`.
     program: String,
+    /// What `alloc` of scripts that are on has given them, each allocation on its own. Only there may Lua write to
+    /// memory that can run.
+    memory: RwLock<Vec<(Owner, Range<u64>)>>,
 }
 
 /// Whose a script or a name is.
@@ -60,8 +64,34 @@ impl Places {
     /// `program` is the file name of the program.
     pub fn new(memory: Arc<Memory>, bits: Bits, maps: &[Mapping], program: &str) -> Self {
         let known = RwLock::new(read(&memory, maps));
-        let symbols = RwLock::default();
-        Self { memory, bits, known, read: Mutex::new(Instant::now()), symbols, program: program.to_owned() }
+        Self {
+            game: memory,
+            bits,
+            known,
+            read: Mutex::new(Instant::now()),
+            symbols: RwLock::default(),
+            program: program.to_owned(),
+            memory: RwLock::default(),
+        }
+    }
+
+    /// A script has been turned on.
+    pub fn add_memory(&self, owner: Owner, allocations: &[Range<u64>]) {
+        self.memory.write().unwrap().extend(allocations.iter().map(|range| (owner, range.clone())));
+    }
+
+    /// The script is being turned off. Once this returns, nothing is being written there and nothing will be, also
+    /// when the memory itself stays in the game.
+    pub fn forget_memory(&self, which: impl Fn(Owner) -> bool) {
+        self.memory.write().unwrap().retain(|(owner, _)| !which(*owner));
+    }
+
+    /// Runs `write` only if all of the bytes lie in one allocation of a script that is on, and stays so meanwhile.
+    pub fn in_script_memory<T>(&self, addr: u64, len: usize, write: impl FnOnce() -> T) -> Option<T> {
+        let memory = self.memory.read().unwrap();
+        let end = addr.checked_add(len as u64)?;
+        let inside = len > 0 && memory.iter().any(|(_, range)| range.start <= addr && end <= range.end);
+        inside.then(write)
     }
 
     pub fn add_symbol(&self, symbol: Symbol) {
@@ -110,7 +140,7 @@ impl Places {
         if last.elapsed() < REFRESH {
             return false;
         }
-        let found = maps::read(self.memory.pid()).map(|maps| read(&self.memory, &maps)).unwrap_or_default();
+        let found = maps::read(self.game.pid()).map(|maps| read(&self.game, &maps)).unwrap_or_default();
         let changed = !found.is_empty();
         if changed {
             *self.known.write().unwrap() = found;
@@ -121,7 +151,7 @@ impl Places {
 
     /// Reads the list of modules again.
     pub fn reload(&self) {
-        let found = maps::read(self.memory.pid()).map(|maps| read(&self.memory, &maps)).unwrap_or_default();
+        let found = maps::read(self.game.pid()).map(|maps| read(&self.game, &maps)).unwrap_or_default();
         if !found.is_empty() {
             *self.known.write().unwrap() = found;
         }
@@ -231,8 +261,8 @@ impl Lookup for Places {
 
     fn pointer(&self, addr: u64) -> Option<u64> {
         match self.bits {
-            Bits::B64 => self.memory.read_u64(addr).ok(),
-            Bits::B32 => self.memory.read_u32(addr).ok().map(u64::from),
+            Bits::B64 => self.game.read_u64(addr).ok(),
+            Bits::B32 => self.game.read_u32(addr).ok().map(u64::from),
         }
     }
 }

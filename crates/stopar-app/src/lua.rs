@@ -303,6 +303,13 @@ impl Lua {
         self.board().info()
     }
 
+    /// Lua that seems to run, for tests of what it may do.
+    #[cfg(test)]
+    pub fn pretend(&mut self, uses: Uses) {
+        self.run = Some(Run { id: 1, inbox: Arc::new(Inbox::new().unwrap()), switch: Switch::default() });
+        self.board().uses = uses;
+    }
+
     /// Whether the user was told that the scripts can do this. Nothing is allowed while none runs.
     pub fn may(&self, ability: Ability) -> bool {
         self.is_running() && self.board().uses.may(ability)
@@ -418,8 +425,30 @@ pub(crate) fn uses_of(script: &LuaText, defined: &HashSet<String>) -> Uses {
     uses
 }
 
-/// What all of them can do together. `has_scripts` says that the table has scripts Lua could turn on.
-pub(crate) fn uses(scripts: &[LuaText], has_scripts: bool) -> Uses {
+/// Auto Assembler scripts of a table, as far as they matter for what its Lua can do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TableScripts {
+    /// There are some, so Lua can turn them on.
+    pub any: bool,
+    /// Some have memory of their own, so Lua can write to it once they are on.
+    pub memory: bool,
+}
+
+impl TableScripts {
+    pub fn of(table: &Table) -> Self {
+        let mut out = Self::default();
+        for entry in table.entries().iter().filter(|e| matches!(e.kind, EntryKind::Script { .. })) {
+            out.any = true;
+            // Also in a comment or in a part that Lua makes: rather one warning too many.
+            let text = table.script(entry.key).unwrap_or_default().to_ascii_lowercase();
+            out.memory |= text.contains("alloc") || stopar_table::contains_lua(&text);
+        }
+        out
+    }
+}
+
+/// What all of them can do together.
+pub(crate) fn uses(scripts: &[LuaText], table: TableScripts) -> Uses {
     let defined = defined(scripts);
     let mut all = Uses::default();
     for script in scripts {
@@ -445,9 +474,18 @@ pub(crate) fn uses(scripts: &[LuaText], has_scripts: bool) -> Uses {
             all.abilities.entry(Ability::Code).or_default().push(format!("“{}”", script.name));
         }
     }
-    if has_scripts && let Some(names) = all.abilities.get(&Ability::Toggle).cloned() {
-        let code = all.abilities.entry(Ability::Code).or_default();
-        names.into_iter().filter(|n| !code.contains(n)).collect::<Vec<_>>().into_iter().for_each(|n| code.push(n));
+    // Turning a script on adds its code, and writing to its memory can change it.
+    for (possible, through) in
+        [(table.any, Ability::Toggle), (table.memory, Ability::Write), (table.memory, Ability::Toggle)]
+    {
+        if possible && let Some(names) = all.abilities.get(&through).cloned() {
+            let code = all.abilities.entry(Ability::Code).or_default();
+            names.into_iter().for_each(|name| {
+                if !code.contains(&name) {
+                    code.push(name);
+                }
+            });
+        }
     }
     all
 }
@@ -516,6 +554,8 @@ impl Pace {
 mod tests {
     use super::*;
 
+    const NONE: TableScripts = TableScripts { any: false, memory: false };
+
     fn script(entry: bool, text: &str) -> LuaText {
         let key = entry.then(|| Key::from_number(1));
         LuaText { entry: key, name: "Menu".into(), text: text.into() }
@@ -524,14 +564,31 @@ mod tests {
     #[test]
     fn the_question_shows_all_that_can_happen() {
         let own = script(false, "list = getAddressList() function go() list[0].Active = true end");
-        let plain = uses(std::slice::from_ref(&own), false);
+        let plain = uses(std::slice::from_ref(&own), NONE);
         assert!(plain.may(Ability::Toggle) && !plain.may(Ability::Code));
         // With scripts in the table, turning an entry on can add code.
-        assert_eq!(uses(std::slice::from_ref(&own), true).abilities[&Ability::Code], ["Active"]);
+        let any = TableScripts { any: true, memory: false };
+        assert_eq!(uses(std::slice::from_ref(&own), any).abilities[&Ability::Code], ["Active"]);
         let entry = script(true, "[ENABLE]\n{$lua}\ngo() writeFloat(1, 2)\n{$asm}\n// speedhack_setSpeed\n[DISABLE]\n");
-        let all = uses(&[own, entry], false);
+        let all = uses(&[own, entry], NONE);
         assert_eq!(all.abilities[&Ability::Code], ["“Menu”"]);
         assert!(all.may(Ability::Write) && !all.may(Ability::Speed) && all.missing.is_empty());
+    }
+
+    #[test]
+    fn writing_to_memory_of_a_script_is_shown_as_code() {
+        let own = script(false, "writeInteger('flags', 1)");
+        let table = |text: &str| {
+            let mut table = Table::default();
+            table.add_script(None, "Flag", text).unwrap();
+            TableScripts::of(&table)
+        };
+        let with_memory = table("[ENABLE]\nAlloc(flags,64)\nregistersymbol(flags)\n[DISABLE]\n");
+        let all = uses(std::slice::from_ref(&own), with_memory);
+        assert_eq!(all.abilities[&Ability::Code], ["writeInteger"]);
+        // Without such a script in the table, it can only change values.
+        assert!(!uses(std::slice::from_ref(&own), table("[ENABLE]\n[DISABLE]\n")).may(Ability::Code));
+        assert!(!uses(&[own], TableScripts::of(&Table::default())).may(Ability::Code));
     }
 
     #[test]

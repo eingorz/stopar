@@ -407,6 +407,119 @@ pub fn turns_scripts_on(kind: Kind) -> Outcome {
     runs(&p.rig)
 }
 
+/// Values that scripts keep in their own memory: Lua may change them while the script is on, and nothing else that
+/// can run.
+pub fn writes_to_memory_of_scripts(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let before = code(&p.rig)?;
+    // Code of the speed, and what Stopar needs in Wine, is there before any script.
+    p.run(Command::SetSpeed { speed: 2. })?;
+    let maps = stopar_target::maps::read(p.rig.pid)?;
+    let mut closed: Vec<u64> = maps.iter().filter(|m| m.exec && m.write).map(|m| m.start).take(40).collect();
+    closed.extend(maps.iter().filter(|m| m.exec && !m.write).map(|m| m.end - 8).take(40));
+    closed.push(p.addr("hook_site"));
+    let closed: Vec<String> = closed.iter().map(|a| format!("0x{a:X}")).collect();
+    let flag = "[ENABLE]\nalloc(flags,64)\nalloc(more,64)\nregistersymbol(flags)\nregistersymbol(more)\n\
+                flags:\n  dd 5\nmore:\n  dd 6\n[DISABLE]\n";
+    let entry =
+        |name: &'static str, address: &str| Item { name, address: address.into(), kind: "4 Bytes", script: None };
+    let scratch = p.addr("scratch");
+    let pointer = Item { address: format!("[{scratch:X}]"), ..entry("Pointer", "") };
+    let items = [script("Flag", flag), entry("Value", "flags"), pointer];
+    let lua = format!(
+        "local list = getAddressList()\n\
+         createHotkey(function()\n\
+           print(writeInteger('flags', 7), readInteger('flags'), writeBytes('flags+3C', 1, 2, 3, 4))\n\
+           print(pcall(writeBytes, 'flags+3D', 1, 2, 3, 4))\n\
+           print(pcall(writeInteger, 'flags-1', 1))\n\
+           list.getMemoryRecordByDescription('Value').Value = 8 print(readInteger('flags'))\n\
+           for _, addr in ipairs {{ {} }} do\n\
+             if pcall(writeByte, addr, readByte(addr) or 0) then print('written', string.format('%X', addr)) end\n\
+           end\n\
+           print('checked')\n\
+         end, VK_F1)\n\
+         createHotkey(function()\n\
+           list.getMemoryRecordByDescription('Value').Active = true\n\
+           list.getMemoryRecordByDescription('Pointer').Active = true print('frozen')\n\
+         end, VK_F2)\n\
+         createHotkey(function() print(pcall(writeInteger, addr, 9)) print('later') end, VK_F3)\n\
+         createHotkey(function() addr = getAddress('flags') print('kept') end, VK_F4)\n",
+        closed.join(", ")
+    );
+    p.play(&lua, &items)?;
+    let key = p.key("Flag")?;
+    let text = match p.ask(Command::Script { key })? {
+        Reply::Script(info) => info.text,
+        other => return Err(format!("{other:?}").into()),
+    };
+    p.run(Command::AllowScript { key, text, remember: false })?;
+    p.run(Command::EnableScript { key })?;
+    let press = |number: usize, last: &str| -> Result<Vec<String>, Failed> {
+        p.run(Command::ClearLuaOutput)?;
+        let id = p.info()?.keys[number].id;
+        p.run(Command::PressHotkey { id })?;
+        p.printed(last)
+    };
+    let lines = press(0, "checked")?;
+    ensure!(lines.len() == 4 && lines[0] == "true\t7\ttrue" && lines[3] == "8", "{lines:?}");
+    ensure!(lines[1].starts_with("false") && lines[2].starts_with("false"), "{lines:?}");
+    ensure!(lines[1].contains("only change that with autoAssemble"), "{lines:?}");
+
+    // Frozen values are decided each time: a pointer may move, and the script may go off.
+    let resolve = |text: &str| match p.ask(Command::Resolve { text: text.into() }) {
+        Ok(Reply::Evaluated(addr, _)) => Ok(addr),
+        other => Err(Failed::from(format!("{other:?}"))),
+    };
+    let (flags, more) = (resolve("flags")?, resolve("more")?);
+    let point = |to: u64| p.rig.mem.write(scratch, &to.to_le_bytes());
+    let value = |addr: u64| p.rig.mem.read_u32(addr);
+    point(more)?;
+    press(1, "frozen")?;
+    let held = |addr: u64, value_: u32| wait_until("the frozen value", || value(addr).is_ok_and(|v| v == value_));
+    p.rig.mem.write(flags, &1u32.to_le_bytes())?;
+    p.rig.mem.write(more, &1u32.to_le_bytes())?;
+    held(flags, 8)?;
+    held(more, 6)?;
+    // From one allocation to another, and into code of the program.
+    let site = p.addr("hook_site");
+    point(site)?;
+    sleep(Duration::from_millis(200));
+    ensure!(site_is_original(&p.rig), "a frozen pointer has overwritten code");
+    point(flags + 32)?;
+    held(flags + 32, 6)?;
+    press(3, "kept")?;
+    p.run(Command::DisableScript { key })?;
+    // Its memory was not freed, but nothing of Lua goes there any more.
+    p.rig.mem.write(flags, &3u32.to_le_bytes())?;
+    p.rig.mem.write(flags + 32, &3u32.to_le_bytes())?;
+    sleep(Duration::from_millis(200));
+    ensure!(value(flags)? == 3 && value(flags + 32)? == 3, "a value is still held in the script");
+    let lines = press(2, "later")?;
+    ensure!(lines.len() == 1 && lines[0].starts_with("false"), "{lines:?}");
+    ensure!(value(flags)? == 3, "it was written");
+    p.run(Command::StopLua)?;
+
+    // The question did not say that Lua adds code, because the table had no script then.
+    let lua = "createHotkey(function() print(pcall(writeInteger, 'flags', 9)) print('checked') end, VK_F1)";
+    p.play(lua, &[])?;
+    ensure!(!p.question()?.uses.may(Ability::Code), "{:?}", p.question()?.uses);
+    let own = Command::AddScript { parent: None, description: "Own".into(), text: flag.into() };
+    let Reply::Added(keys) = p.ask(own)? else { return Err("not added".into()) };
+    p.run(Command::EnableScript { key: keys[0] })?;
+    let press = p.info()?.keys[0].id;
+    p.run(Command::PressHotkey { id: press })?;
+    let lines = p.printed("checked")?;
+    ensure!(lines.last().is_some_and(|l| l.starts_with("false")), "{lines:?}");
+    p.run(Command::NewTable)?;
+    p.run(Command::StopSpeed)?;
+    wait_until(
+        "the real time",
+        || matches!(p.ask(Command::SpeedInfo), Ok(Reply::Speed(info)) if info.state == SpeedState::Off),
+    )?;
+    code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}
+
 pub fn changes_the_speed(kind: Kind) -> Outcome {
     let p = Player::start(kind, Options::default())?;
     let before = code(&p.rig)?;
@@ -492,6 +605,38 @@ pub fn asks_first(kind: Kind) -> Outcome {
     p.run(Command::AnswerLua { id: message.id, button: Some(1) })?;
     p.printed("answer\ttrue")?;
     ensure!(p.info()?.messages.is_empty(), "the message is still there");
+
+    // Without a game, a script can ask for one, but only the user opens it. Native programs are not listed as games.
+    if kind.platform != Platform::Native {
+        let other = Worker::start(lua_config(&format!("{}-other", p.rig.id)));
+        fs::write(
+            &p.file,
+            table(&format!("print(pcall(openProcess, {})) print(getOpenedProcessID())", p.rig.pid), &[]),
+        )?;
+        let info = || match ask(&other, Command::LuaInfo) {
+            Ok(Reply::Lua(info)) => info,
+            _ => LuaInfo::default(),
+        };
+        for open in [false, true] {
+            ask(&other, Command::OpenTable { path: p.file.clone() })?;
+            let Reply::Question(question) = ask(&other, Command::LuaQuestion)? else {
+                return Err("no question".into());
+            };
+            ask(&other, Command::RunLua { mark: question.mark, remember: false })?;
+            wait_until("the question of the script", || !info().messages.is_empty())?;
+            let message = info().messages.remove(0);
+            ensure!(message.open == Some(p.rig.pid), "{message:?}");
+            ensure!(matches!(ask(&other, Command::Status)?, Reply::Status(None)), "it opened the game itself");
+            ask(&other, Command::AnswerLua { id: message.id, button: Some(u8::from(!open)) })?;
+            if open {
+                ask(&other, Command::Attach { pid: p.rig.pid })?;
+            }
+            wait_until("the end of the script", || info().lines.len() == 2)?;
+            let lines = info().lines;
+            let expected = if open { ("true", p.rig.pid.to_string()) } else { ("false", "0".into()) };
+            ensure!(lines[0].text.starts_with(expected.0) && lines[1].text == expected.1, "{lines:?}");
+        }
+    }
     runs(&p.rig)
 }
 

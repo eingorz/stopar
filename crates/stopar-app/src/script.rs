@@ -244,6 +244,8 @@ pub(crate) struct Enabled {
     pub replaced: Vec<Replaced>,
     /// Memory only for this script.
     pub memory: Vec<Range<u64>>,
+    /// Exactly what each `alloc` has asked for, without the rest of the pages.
+    pub allocations: Vec<Range<u64>>,
     /// A function of the game may return into the memory, so it must stay.
     pub has_calls: bool,
     pub known: Known,
@@ -313,7 +315,7 @@ impl Scripts {
 
     /// Lua often changes the same code again, for example to put it back. The later change then replaces the
     /// earlier one, if it covers all of it.
-    fn take_over(&mut self, chunks: &[Chunk], client: &mut Client) -> Result<(), Failed> {
+    fn take_over(&mut self, chunks: &[Chunk], places: &Places, client: &mut Client) -> Result<(), Failed> {
         let overlaps = |r: &Replaced| {
             chunks.iter().any(|c| c.range().start < r.addr + r.original.len() as u64 && r.addr < c.range().end)
         };
@@ -330,7 +332,8 @@ impl Scripts {
                 when_free(|| client.revert(patch))?;
             }
             // Its memory stays, because names may still lead there.
-            self.enabled.remove(at);
+            let owner = self.enabled.remove(at).key;
+            places.forget_memory(|o| o == owner);
         }
         Ok(())
     }
@@ -352,6 +355,7 @@ impl Scripts {
         match result {
             Ok(mut enabled) => {
                 enabled.memory = blocks.iter().filter(|(_, shared)| !shared).map(|(r, _)| r.clone()).collect();
+                job.view.places.add_memory(enabled.key, &enabled.allocations);
                 self.enabled.push(enabled);
                 Ok(())
             }
@@ -428,7 +432,7 @@ impl Scripts {
         let fresh: Vec<Range<u64>> = blocks.iter().map(|(r, _)| r.clone()).collect();
         let from_lua = matches!(job.key, Owner::Lua(_));
         if from_lua {
-            self.take_over(&linked.chunks, client)?;
+            self.take_over(&linked.chunks, &view.places, client)?;
         }
         for chunk in &linked.chunks {
             if fresh.iter().any(|b| b.contains(&chunk.addr)) {
@@ -461,7 +465,9 @@ impl Scripts {
         for (name, addr) in &linked.registered {
             view.places.add_symbol(Symbol { owner: Some(job.key), name: name.clone(), addr: *addr });
         }
-        let allocated = resolved.allocs.iter().filter(|a| !a.global).map(|a| a.name.clone()).collect();
+        let own = resolved.allocs.iter().filter(|a| !a.global);
+        let allocations = own.clone().filter_map(|a| known.get(&a.name).map(|at| *at..*at + a.size)).collect();
+        let allocated = own.map(|a| a.name.clone()).collect();
         Ok(Enabled {
             key: job.key,
             by_lua: job.by_lua,
@@ -470,6 +476,7 @@ impl Scripts {
             patch,
             replaced,
             memory: Vec::new(),
+            allocations,
             has_calls: linked.has_calls,
             known: linked.known,
             allocated,
@@ -482,6 +489,8 @@ impl Scripts {
         let Prepared { job, place, resolved } = prepared;
         let Some(at) = self.enabled.iter().position(|e| e.key == job.key) else { return Ok(Vec::new()) };
         let view = &job.view;
+        // First of all, so that Lua does not write to it from now on.
+        view.places.forget_memory(|owner| owner == job.key);
         let mut notes = Vec::new();
         // Before anything is put back: `[DISABLE]` may read the bytes that enabling has left.
         let link = |r: Resolved| r.link(&Known::new(), view).map_err(|problems| place.place(problems));
@@ -503,7 +512,11 @@ impl Scripts {
                 Err(e) if e.is(FailKind::Conflict) => {
                     notes.push("Somebody else has changed the same code, so a part of it was left as it is.".into());
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // It is still on.
+                    view.places.add_memory(job.key, &self.enabled[at].allocations);
+                    return Err(e.into());
+                }
             }
         }
         let enabled = self.enabled.remove(at);

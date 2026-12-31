@@ -285,9 +285,10 @@ fn dangerous_parts_of_lua_are_missing() {
             "nil\tnil\tnil\tnil",
         ),
         ("print(rawget(_G, 'dofile'), rawget(_G, 'loadfile'), string.dump)", "nil\tnil\tnil"),
-        ("local n = 0 for k in pairs(os) do n = n + 1 end print(n, os.clock ~= nil, os.execute, os.getenv)", {
-            "3\ttrue\tnil\tnil"
-        }),
+        (
+            "local n = 0 for k in pairs(os) do n = n + 1 end print(n, os.clock ~= nil, pcall(function() os.execute('x') end))",
+            "3\ttrue\tfalse\tTable script:1: os.execute: scripts have no access to the system",
+        ),
         ("print(os.date('!%Y', 0), type(os.date()), type(os.time()))", "1970\tstring\tnumber"),
         ("print(load('return 1 + 1')(), loadstring('return 3')())", "2\t3"),
         // The start of bytecode, whatever mode the script asks for.
