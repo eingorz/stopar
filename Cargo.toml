@@ -15,6 +15,7 @@ publish = false
 futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 # The API changes quickly, so the version is exact. It selects GPUI 0.3.0.
 gpui-kit = "=1.2.0"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "nasm"] }
 libc = "0.2.192"
 libtest-mimic = "0.8.2"
 lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
@@ -23,6 +24,7 @@ memmap2 = "0.9.12"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 stopar-app = { path = "crates/stopar-app" }
+stopar-asm = { path = "crates/stopar-asm" }
 stopar-core = { path = "crates/stopar-core" }
 stopar-helper = { path = "crates/stopar-helper" }
 stopar-table = { path = "crates/stopar-table" }
@@ -34,6 +36,9 @@ unsafe_op_in_unsafe_fn = "deny"
 
 # Tests scan megabytes of memory; without optimization that takes minutes.
 [profile.dev.package.stopar-core]
+opt-level = 2
+
+[profile.dev.package.stopar-asm]
 opt-level = 2
 
 [profile.dev.package.lz4_flex]
