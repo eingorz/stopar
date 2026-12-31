@@ -2,6 +2,8 @@
 
 `screens/*.html` are static mockups, `png/` holds their pictures at 1440×900 and 1100×700. `./shots.sh` regenerates everything including the banner (Python, Firefox, ImageMagick; it takes the Lucide icons from the cargo cache after the spike is built). The data is made up. The UI is in English.
 
+Screens 01, 04, 05, 06 and 07 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: parts that do not work yet (Memory, Pointers, Speed, "Written by", scripts) are not shown at all, and dialogs for entries, access and anti-cheat were added in the same style.
+
 | Screen | What it shows |
 |---|---|
 | 01-main | scan, results with a filter and several value types side by side, address table, detail |

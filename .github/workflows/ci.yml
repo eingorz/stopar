@@ -24,12 +24,14 @@ jobs:
       # A 64-bit C compiler comes with the runner image; no other packages are installed.
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      # The window links libxcb, libxkbcommon and libxkbcommon-x11, whose development files are not on the
+      # runner. It is left out here until they are, and the summary says so.
+      - run: cargo clippy --locked --workspace --exclude stopar --all-targets -- -D warnings
       # Tests that cannot run here (32-bit, Wine, Proton) show up as ignored, each with its reason.
       - name: cargo test
         run: |
           set -o pipefail
-          cargo test --locked 2>&1 | tee test.log
+          cargo test --locked --workspace --exclude stopar 2>&1 | tee test.log
       - name: List skipped tests
         if: always()
         run: |
@@ -37,5 +39,6 @@ jobs:
             echo "### Skipped tests"
             echo '```'
             grep -E '\.\.\. ignored' test.log || echo "none"
+            echo "crates/stopar (the window) [libxkbcommon-x11 is not on the runner]"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

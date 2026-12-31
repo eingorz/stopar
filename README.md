@@ -1,47 +1,78 @@
 <h1><img src="docs/banner.png" alt="Stopar: open-source memory scanner and debugger for single-player Linux and Proton games" width="100%"></h1>
 
 > [!IMPORTANT]
-> **There is no usable program yet.** Stopar is in early development: access to
-> processes and the value scanner exist as tested libraries, but there is no
-> window and nothing to install. The images on this page are UI designs with
-> sample data, not screenshots of a running program.
+> **Early development.** Stopar can find, change and freeze values and edit `.CT`
+> tables. Scripts, pointer scan, the memory view and the speedhack do not exist
+> yet. It has only been tried on a small test program, not on a real game, and
+> there are no packages: you build it from source.
 
-Stopar will be a native memory scanner and debugger for single-player games on
-Linux: find a value such as health, change or freeze it, and find the code that
+Stopar is a native memory scanner and debugger for single-player games on
+Linux: find a value such as health, change or freeze it and, later, find the code that
 writes it. It is written in Rust.
 
 - **Open source.** All of it, under the MIT licence.
-- **Made to open `.CT` tables.** The goal is to load Cheat Engine tables, run what
-  is supported, name what is not, and save the file without losing data.
+- **Opens `.CT` tables.** It loads Cheat Engine tables, uses what is supported,
+  names what is not, and saves the file without losing data.
 - **Proton from the start.** Finding the real game process, Windows modules and
   32-bit games under Wine is part of the core design.
 
-## Planned interface
+## The window
 
-![Design of the main window: a value scan, its results, the address table and details of one address](design/png/01-main-1440x900.png)
+![The main window: a finished value scan, its results, the address table with a frozen value and details of one address](docs/screens/01-main.png)
 
-*Design, sample data. Scan on the left, results in the middle, the address table
-below. Entries that Stopar cannot run say why.*
+*Screenshot, with a test program running in Proton. Scan on the left, results in
+the middle, the address table below. Entries that Stopar cannot use say why.*
+
+![Comparison of snapshots taken before and after an action](docs/screens/07-snapshots.png)
+
+*Screenshot. Snapshots before and after taking damage leave two addresses: the
+health as a float and as a whole number.*
+
+![The start screen: recent tables on the left, running games on the right](docs/screens/05-start.png)
+
+*Screenshot. Open a table, or pick a running game.*
+
+Everything works from the keyboard: `Ctrl K` lists all commands. More pictures are
+in [docs/screens](docs/screens).
+
+### Planned views
 
 ![Design of the memory view: disassembly, instructions that write an address, registers, a script and a hex view](design/png/02-memory-1440x900.png)
 
-*Design, sample data. The code that writes a value, next to the script that
-changes it.*
+*Design with sample data, not a screenshot. The code that writes a value, next to
+the script that changes it.*
 
 ![Design of the pointer scan: steps on the left, pointer paths sorted by stability on the right](design/png/03-pointer-scan-1440x900.png)
 
-*Design, sample data. Pointer paths, sorted by how many game restarts they
-survived.*
+*Design with sample data, not a screenshot. Pointer paths, sorted by how many game
+restarts they survived.*
 
-More screens are in [design/png](design/png).
+## Build and run
+
+You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101 and the
+development files of `libxcb`, `libxkbcommon` and `libxkbcommon-x11`. On Arch these
+are the packages `libxcb`, `libxkbcommon` and `libxkbcommon-x11`; other
+distributions have not been tried. A C compiler builds the test program.
+
+```sh
+cargo run --release                                  # the window
+cargo run --release -- my-table.CT                   # with a table
+cargo run --release -p stopar --example test_game    # a test program to try it on
+```
+
+The first build takes a few minutes. Proton games can be opened directly. Native
+games and plain Wine need the [helper](packaging/README.md), which asks for a
+password.
+
+The window has been tested under X11 only. **It has not been verified on Wayland
+yet**, although it uses Wayland when it is available; at start it prints which of
+them it runs on.
 
 ## Status and roadmap
 
-Steps 1 and 2 are done. The password-protected helper was reworked after a review
-and has yet to be tested again with a real password, see
-[Safety and limits](#safety-and-limits).
+Steps 1 to 3 are done, except for a check of the window on Wayland.
 
-What works, so far only as commands for the future window:
+What works:
 
 - **Value scan:** first and next scans with undo, for integers of 1 to 8 bytes,
   floats, text, byte patterns with wildcards, or all numeric types at once.
@@ -52,6 +83,12 @@ What works, so far only as commands for the future window:
   can be hidden and shown again.
 - **Snapshot groups:** take snapshots before and after an action, and keep
   addresses that are the same within each group and differ between them.
+- **Address table:** groups, pointers (`game.exe+offset` and offsets), freezing,
+  and undo for edits and written values. An address that cannot be read says why.
+- **`.CT` files:** an edit changes only the bytes of that value. Scripts and
+  anything unknown stay in the file. A table without edits is saved byte for byte.
+- **Results:** live values as several types side by side, a filter, and a list that
+  stays quick with millions of rows.
 - **The game keeps running** during a scan. Memory that disappears meanwhile is
   skipped and reported.
 
@@ -60,6 +97,9 @@ It also checks these things on small programs built for the purpose, 64-bit and
 32-bit, running natively, under Wine and under Proton:
 
 - the scans, filters and snapshots above
+- the whole way: find a value, add it to the table, freeze it, save the table and
+  open it again after a restart
+- frozen values are released when Stopar is killed
 - reading and writing memory, and listing ELF and Windows modules
 - finding the game process behind a launcher (Wine and Proton)
 - a hardware watchpoint that reports the writing instruction without stopping
@@ -101,7 +141,7 @@ Version 1 is planned in this order:
 1. ~~Test programs, access to game memory, and checks of watchpoints and code
    injection under Wine~~
 2. ~~Value scan, filter for values that change on their own, snapshot comparison~~
-3. Main window, address table, freezing values, `.CT` files
+3. ~~Main window, address table, freezing values, `.CT` files~~
 4. Pointer scan
 5. Disassembler, hex view, "find what writes" and "find what accesses"
 6. Auto Assembler scripts, code injection, speedhack
@@ -114,10 +154,11 @@ read only by default, and ask before every write.
 
 The full plan is in [SPEC.md](SPEC.md).
 
-## Planned architecture
+## Architecture
 
 ```mermaid
 flowchart TD
+    %% Lua, pointers, assembler and speedhack are planned.
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
@@ -132,27 +173,29 @@ flowchart TD
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-The window and the scripts are to use the same commands. Each write is to be
-recorded with the original bytes, so that it can be undone.
+Lua, pointers, the assembler and the speedhack are planned. The window uses, and
+scripts will use, the same commands. Each write is recorded with the original
+bytes, so that it can be undone.
 
 ## Safety and limits
 
-These are design rules for version 1:
+Rules for version 1; those about scripts and the speedhack are plans:
 
 - **Made for single-player.** Stopar will not bypass, disable or hide from
   anti-cheat, and there is no Windows kernel driver. If a process has a known
-  anti-cheat, Stopar will warn once that the account may be banned or the game may
-  crash, and leave the choice to you. If access is refused, it will say so and
-  stop.
+  anti-cheat, Stopar warns before attaching that the account may be banned or the
+  game may crash, and leaves the choice to you. If access is refused, it says so
+  and stops.
 - **The window never runs as root.** If the system denies access to a game, a
   small helper asks for a password. System-wide protection stays as it is.
 - **The helper keeps one right.** After the password it switches back to your user
   and keeps only the permission to debug processes. It serves one game, so each
   attached game needs the password again. It refuses programs of other users and
   programs that protect themselves, such as `ssh-agent`.
-- **The password path is not verified yet.** The findings of a review are fixed and
-  tested without a password. A test through the real `pkexec` and with an
-  [installed helper](packaging/README.md) is still missing.
+- **The password path is verified on one machine only:** through the real `pkexec`
+  with a 64-bit native and a 32-bit Wine program. An
+  [installed helper](packaging/README.md) with its policy has not been tested, and
+  nobody independent has checked the fixes made after a review.
 - **Table scripts are untrusted.** Lua will run only after consent, without access
   to files or the network. Code that a script injects into the game is outside
   that sandbox and can do anything your account can, so only open tables from
@@ -164,8 +207,8 @@ These are design rules for version 1:
 
 Stopar is MIT licensed, see [LICENSE](LICENSE). The bundled fonts are under the
 SIL Open Font License 1.1: [Inter](assets/fonts/Inter-LICENSE.txt) and
-[JetBrains Mono](assets/fonts/JetBrainsMono-OFL.txt). Icons in the designs are
-from [Lucide](design/LICENSE-LUCIDE.txt).
+[JetBrains Mono](assets/fonts/JetBrainsMono-OFL.txt). Hinting was removed from the
+Inter files, because it distorts small text. Icons are from [Lucide](design/LICENSE-LUCIDE.txt).
 
 Stopar is an independent project. It is not affiliated with or endorsed by Cheat
 Engine, Valve or the makers of any game named here.

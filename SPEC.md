@@ -67,7 +67,7 @@ Procedure: try direct access first and offer the helper if it is denied. The hel
 - **Order:** the helper opens a pidfd and the `/proc/PID` directory, checks the owner, stops the process, checks again and only then opens its memory. These descriptors stay open, so a reused PID or an `exec` never leads it to another program. The watchdog gets the same descriptors.
 - **Refused:** a process in which any UID or GID differs from the user's, one with capabilities, one that disabled dumps, and one in a user namespace that somebody else created.
 
-**Verified** without a password as root of a separate user namespace, natively and in Wine, 64-bit and 32-bit; the refusals natively only. After these changes, the path through the real `pkexec` and the installed policy is **not verified yet**. Two password prompts: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1`.
+**Verified** without a password as root of a separate user namespace, natively and in Wine, 64-bit and 32-bit; the refusals natively only. After these changes, the path through the real `pkexec` was **verified on one machine**, native 64-bit and Wine 32-bit. The installed helper with its policy and an independent check of the fixes are **not verified yet**. Two password prompts: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1`.
 
 ## Breakpoints and injection
 
@@ -166,13 +166,13 @@ Measured on kernel 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 and Proton Exper
 | Allocation, hook, restoring bytes, the program runs on | yes | yes, only a few pages for 32-bit | yes |
 | `kill -9` of the helper, the UI and the watchpoint | runs on | runs on | runs on |
 | Helper with root rights, simulated in a user namespace | yes | yes | not needed |
-| Helper with a password through `pkexec`, before the fixes from the review | yes, 64-bit only | yes, 32-bit only | not needed |
+| Helper with a password through `pkexec`, also after the fixes from the review | yes, 64-bit only | yes, 32-bit only | not needed |
 
 **Not verified:** a real game, Proton started by the Steam client, other versions of Proton and the runtime, Steam in Flatpak, Intel CPUs, other distributions, and running alongside an application that `wineserver` is just debugging.
 
 ## Results of step 2
 
-The scan commands are in `stopar-app`, there is no window yet. `cargo test` compares the scan with a slow reference implementation on random data and checks it on test programs natively, in Wine and in Proton, 64-bit and 32-bit. Measured times are in the [README](README.md#scan-speed).
+The scan commands are in `stopar-app`. `cargo test` compares the scan with a slow reference implementation on random data and checks it on test programs natively, in Wine and in Proton, 64-bit and 32-bit. Measured times are in the [README](README.md#scan-speed).
 
 - **The game runs on:** the scan does not use ptrace, it only reads `/proc/pid/mem` on half of the CPU threads with a lower priority. So the data does not come from a single moment.
 - **Memory that disappeared:** `/proc/pid/mem` also reads mappings without any rights, as zeros. Wine turns freed memory into them, so only what `/proc/pid/maps` lists as readable at the start of the scan is read. The summary says how many bytes were read, how many were not, and how many results were dropped because of that.
@@ -187,11 +187,28 @@ The scan commands are in `stopar-app`, there is no window yet. `cargo test` comp
 
 **Not verified:** a real game, memory larger than about 1 GB, another CPU and a slow disk. CI on GitHub has only 64-bit native tests and has not run yet.
 
+## Results of step 3
+
+The window (`stopar`), the `.CT` reader (`stopar-table`) and the table, freezing and settings (`stopar-app`) exist. `cargo test` runs the whole way natively, in Wine and in Proton, 64-bit and 32-bit: attach, find a value, add it to the table, freeze, save, start the program again, open the table. The same way was clicked through in the window with keys only, 64-bit in all three environments; pictures are in [docs/screens](docs/screens).
+
+- **Wayland is not verified.** The window ran under X11 (Xvfb, also at a scale of 1.25). At start it prints the display system, the GPU and the scale.
+- **The window never waits:** the session has a thread of its own, starting the helper and listing processes another. The window asks for the visible rows ten times a second.
+- **Freezing** is a thread that writes the value every 50 ms (can be set) and only if it differs. Nothing is changed in the code of the game, so the end or a crash of Stopar releases it; verified with `kill -9`. Between two writes the game sees its own value.
+- **`.CT`:** all 160 downloaded tables open; renaming an entry and back, or adding and removing one, does not change others. Limits: 64 MB, 256 nested elements, 2 million elements; document type declarations are refused. Text in an encoding other than UTF-8 stays as it is, only its display may be wrong.
+- **Saving** goes through a temporary file and `rename`. If another program has changed the file, Stopar asks.
+- **Addresses:** modules, hexadecimal arithmetic, `[pointers]` and addresses relative to the parent. Symbols that scripts define are reported as not loaded.
+- **Undo** covers writes and edits of the table in one order. If the game has changed the value since, Stopar asks first.
+- **Filter of results** collects at most 100,000 rows.
+- **Without a system file dialog** the path is typed into the window.
+- **CI** leaves the window out, because the runner lacks development files of `libxkbcommon-x11`. Proposal: a visible step that installs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev`.
+
+**Not verified:** Wayland, a real game, the system file dialog, dropping a file, AMD and Intel graphics, the password path from the window.
+
 ## Order of steps
 
-1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. The findings of the helper review are fixed; the path through `pkexec` has to be verified again.
+1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. The findings of the helper review are fixed and the path through `pkexec` was verified again.
 2. **Done:** scan, filter for fluctuating values, snapshot groups.
-3. UI: process picker, scan, results, table, freezing; `.CT`.
+3. **Done, except for a check on Wayland:** UI: process picker, scan, results, table, freezing; `.CT`.
 4. Pointer scan, search for the base address, comparison after a restart.
 5. Disassembler, hex view, find what writes/accesses.
 6. Auto Assembler, injection, speedhack. First, allocation through Wine for 32-bit programs.
