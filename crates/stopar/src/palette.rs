@@ -220,6 +220,13 @@ impl Main {
         add(attached || table, "Undo last write or edit", "Edit", "Ctrl Z", |_, w, cx| {
             w.dispatch_action(Box::new(UndoLast), cx);
         });
+        add(attached, "Set the speed of the game", "Speed", "Alt S", |t, w, cx| t.open_speed(w, cx));
+        let speed = self.speed.speed;
+        add(attached && speed < 5., "Make the game faster", "Speed", "Alt +", |t, w, cx| t.step_speed(true, w, cx));
+        add(attached && speed > 0.25, "Make the game slower", "Speed", "Alt -", |t, w, cx| t.step_speed(false, w, cx));
+        add(attached && speed != 1., "Real speed of the game", "Speed", "Alt 0", |t, w, cx| t.set_speed(1., w, cx));
+        let on = self.speed.state == stopar_app::SpeedState::On;
+        add(attached && on, "Turn off the speed control", "Speed", "", |t, w, cx| t.stop_speed(w, cx));
         add(!self.at_start(), "Go to scan", "Window", "Alt 1", |_, w, cx| {
             w.dispatch_action(Box::new(FocusScan), cx);
         });

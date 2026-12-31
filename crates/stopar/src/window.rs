@@ -25,8 +25,8 @@ use std::{
 };
 use stopar_app::{
     BytesView, CodeView, Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key,
-    Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, Status, TableInfo, Undone, ValueKind, WatchInfo,
-    Watching, Worker,
+    Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, SpeedInfo, Status, TableInfo, Undone, ValueKind,
+    WatchInfo, Watching, Worker,
     core::{Kind, Relation, ValueType},
 };
 
@@ -100,6 +100,7 @@ pub struct Main {
     pub info: Option<ScanInfo>,
     pub job: JobState,
     pub table: Option<TableInfo>,
+    pub speed: SpeedInfo,
     pub rows: (usize, Vec<ResultRow>),
     pub values: HashMap<Key, EntryValue>,
     pub detail: Option<Inspected>,
@@ -180,6 +181,7 @@ struct Got {
     code: Option<CodeView>,
     bytes: Option<BytesView>,
     watches: Vec<WatchInfo>,
+    speed: SpeedInfo,
 }
 
 pub fn ask(worker: &Worker, command: Command) -> impl Future<Output = Result<Reply, Error>> + use<> {
@@ -233,6 +235,7 @@ async fn read(worker: &Worker, wants: Wants) -> Got {
     Got {
         code,
         bytes,
+        speed: get!(Command::SpeedInfo, Reply::Speed(speed) => speed, SpeedInfo::off()),
         watches: get!(Command::Watches, Reply::Watches(all) => all, Vec::new()),
         // The state comes last, so that rows never belong to a newer version than it says.
         table: get!(Command::TableInfo, Reply::Table(t) => Some(t), None),
@@ -297,6 +300,7 @@ impl Main {
             info: None,
             job: JobState::Idle,
             table: None,
+            speed: SpeedInfo::off(),
             rows: (0, Vec::new()),
             values: HashMap::new(),
             detail: None,
@@ -438,6 +442,7 @@ impl Main {
         self.info = got.info;
         self.job = got.job;
         self.accept_paths(got.paths, got.path_rows);
+        changed |= self.accept_speed(got.speed, cx);
         changed |= self.accept_memory(got.code, got.bytes, got.watches, window, cx);
         if table_changed {
             self.table_changed();
@@ -1160,6 +1165,10 @@ impl Render for Main {
             .on_action(cx.listener(|this, _: &Assemble, window, cx| this.edit_bytes(true, window, cx)))
             .on_action(cx.listener(|this, _: &CreateScript, window, cx| this.create_script(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleScript, window, cx| this.toggle_current_script(window, cx)))
+            .on_action(cx.listener(|this, _: &Speed, window, cx| this.open_speed(window, cx)))
+            .on_action(cx.listener(|this, _: &Faster, window, cx| this.step_speed(true, window, cx)))
+            .on_action(cx.listener(|this, _: &Slower, window, cx| this.step_speed(false, window, cx)))
+            .on_action(cx.listener(|this, _: &SpeedReal, window, cx| this.set_speed(1., window, cx)))
             .on_action(cx.listener(|this, _: &FindWrites, window, cx| {
                 this.find_access(Watching::Write, window, cx);
             }))

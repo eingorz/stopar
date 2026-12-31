@@ -37,6 +37,7 @@ impl Main {
             .font_weight(FontWeight::SEMIBOLD)
             .child(div().relative().size(px(16.)).child(mark(MARK_LIGHT, TEXT)).child(mark(MARK_BLUE, ACCENT)))
             .child("Stopar");
+        let short = window.viewport_size().width < px(1000.);
         let chip = row()
             .id("process")
             .role(Role::Button)
@@ -58,7 +59,9 @@ impl Main {
                     let color = if status.running { OK } else { ERROR };
                     this.child(div().size(px(6.)).rounded(px(3.)).flex_shrink_0().bg(rgb(color)))
                         .child(mono(status.process.file.clone()).max_w(px(300.)))
-                        .child(div().text_color(rgb(TEXT_3)).child(status.process.pid.to_string()))
+                        .when(!short, |this| {
+                            this.child(div().text_color(rgb(TEXT_3)).child(status.process.pid.to_string()))
+                        })
                         .child(
                             line(if status.running {
                                 runtime(status.process.runtime, Some(status.bits))
@@ -158,6 +161,7 @@ impl Main {
             .child(div().min_w_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(chip))
             .children(views)
             .child(space())
+            .children(self.speed_button(short, cx))
             .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(search))
             .when(own_frame, |this| {
                 this.child(
@@ -176,7 +180,9 @@ impl Main {
 
     pub fn status_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let running = self.status.as_ref().is_some_and(|s| s.running);
-        let keys: &[(&str, &str)] = if self.modal.is_some() {
+        let keys: &[(&str, &str)] = if matches!(self.modal, Some(Modal::Speed(_))) {
+            &[("Enter", "Set"), ("Tab", "Next"), ("Esc", "Close"), ("Alt +", "Faster"), ("Alt -", "Slower")]
+        } else if self.modal.is_some() {
             &[("Enter", "Confirm"), ("Esc", "Cancel"), ("Tab", "Next")]
         } else if self.at_start() {
             &[("↑ ↓", "Select"), ("Tab", "Next"), ("Enter", "Open"), ("Ctrl K", "Commands")]

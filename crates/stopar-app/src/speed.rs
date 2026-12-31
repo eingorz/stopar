@@ -75,7 +75,8 @@ pub enum Heard {
 }
 
 impl SpeedInfo {
-    pub(crate) fn off() -> Self {
+    /// Nothing is changed.
+    pub fn off() -> Self {
         Self { speed: 1., state: SpeedState::Off, heard: Heard::Waiting, ahead: 0., problem: None }
     }
 }

@@ -54,6 +54,8 @@ pub enum Modal {
     },
     /// A script from somebody else is to be turned on.
     Consent(crate::script::Consent),
+    /// The speed of time in the game.
+    Speed(crate::speed::SpeedForm),
     /// Write bytes, or change code.
     Bytes(crate::memory::BytesForm),
     /// A path typed by hand, when the system has no file dialog.
@@ -120,6 +122,7 @@ impl Modal {
             Modal::Palette(p) => &p.focus,
             Modal::Entry(e) => &e.focus,
             Modal::Bytes(b) => &b.focus,
+            Modal::Speed(s) => &s.focus,
             Modal::Consent(c) => &c.focus,
             Modal::Name { focus, .. }
             | Modal::Value { focus, .. }
@@ -186,6 +189,7 @@ impl Main {
             Some(Modal::Value { .. }) => self.save_value(window, cx),
             Some(Modal::Path { .. }) => self.use_path(window, cx),
             Some(Modal::Bytes(_)) => self.save_bytes(window, cx),
+            Some(Modal::Speed(_)) => self.set_typed_speed(window, cx),
             // Buttons react to Enter themselves.
             _ => {}
         }
@@ -595,6 +599,7 @@ impl Main {
         let focus = modal.focus().clone();
         let top = match modal {
             Modal::Palette(_) => 96.,
+            Modal::Speed(_) => 42.,
             _ => 120.,
         };
         let content = match modal {
@@ -605,6 +610,7 @@ impl Main {
             Modal::Value { .. } => self.value_view(window, cx),
             Modal::Path { .. } => self.path_view(window, cx),
             Modal::Bytes(_) => self.bytes_view(window, cx),
+            Modal::Speed(_) => self.speed_view(window, cx),
             Modal::Consent(_) => self.consent_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
             Modal::Access { .. } => self.access_view(cx),
@@ -632,16 +638,18 @@ impl Main {
                 inset: false,
             }])
             .child(content);
-        let cheap = matches!(self.modal, Some(Modal::Picker(_) | Modal::Palette(_)));
+        let cheap = matches!(self.modal, Some(Modal::Picker(_) | Modal::Palette(_) | Modal::Speed(_)));
+        // The speed belongs to its button, and values in the window show what it does.
+        let hangs = matches!(self.modal, Some(Modal::Speed(_)));
         let layer = div()
             .id("scrim")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(scrim())
+            .when(!hangs, |this| this.bg(scrim()))
             .flex()
             .flex_col()
-            .items_center()
+            .map(|this| if hangs { this.items_end().pr(Self::speed_place(window)) } else { this.items_center() })
             .pt(px(top))
             .on_click(cx.listener(move |this, _, window, cx| {
                 // A click beside a dialog must not throw away what was typed.

@@ -17,6 +17,7 @@ mod pointers;
 mod results;
 mod scan;
 mod script;
+mod speed;
 mod start;
 mod table;
 mod theme;

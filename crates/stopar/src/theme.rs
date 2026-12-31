@@ -41,7 +41,7 @@ pub const NARROW: Pixels = px(1240.);
 pub const LOW: Pixels = px(760.);
 
 gpui_kit::assets::icon_assets!(pub Icons, [
-    ArrowLeft, ArrowRight, Binary, Check, ChevronDown, ChevronRight, CodeXml, Crosshair, Folder, ListFilter, Lock, Minus, Plus, Route, Search, Square, TriangleAlert, Undo2, X,
+    ArrowLeft, ArrowRight, Binary, Check, ChevronDown, ChevronRight, CodeXml, Crosshair, Folder, Gauge, ListFilter, Lock, Minus, Plus, Route, Search, Square, TriangleAlert, Undo2, X,
 ]);
 
 pub fn icon(name: &str) -> Svg {
