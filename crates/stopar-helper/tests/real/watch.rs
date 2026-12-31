@@ -319,7 +319,7 @@ pub fn narrows_the_pointer_scan(kind: Kind) -> Outcome {
     let tried = |r: &PathRow, o: &PathOptions| {
         let reach = if o.negative { -i64::from(o.max_offset) } else { 0 }..=i64::from(o.max_offset);
         let near = r.offsets.iter().all(|offset| reach.contains(&i64::from(*offset)));
-        near && r.offsets.len() <= o.depth && (o.modules == PathModules::All || *r.module == *exe)
+        near && r.offsets.len() <= o.depth && (o.modules != PathModules::Main || *r.module == *exe)
     };
     // A counter can look like a pointer for a moment, so it starts a path in one search and not in the other.
     let bases: BTreeSet<u64> = all.iter().chain(&exact).map(|r| r.through[0]).collect();

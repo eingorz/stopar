@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_app::{
-    Command, Error, JobState, Origin, PathModules, PathOptions, PathRow, PathStage, PathsInfo, Reply, Selection,
-    Session,
+    Command, Config, Error, JobState, Narrowing, Origin, PathModules, PathOptions, PathRow, PathStage, PathsInfo,
+    Reply, Selection, Session,
     core::{Compare, FloatMatch, Kind as Number, ValueType},
 };
 use stopar_target::Memory;
@@ -91,6 +91,34 @@ type Known = (String, u64, Vec<i32>);
 
 fn known(rows: &[PathRow]) -> BTreeSet<Known> {
     rows.iter().map(|r| (r.module.to_string(), r.offset, r.offsets.clone())).collect()
+}
+
+/// Paths may start in all modules of the game without those of the system, and too many paths come with advice.
+pub fn leave_out_the_system(kind: Kind) -> Outcome {
+    let few = 1;
+    let keep = config(&format!("pointers-system-{}", kind.name()));
+    let mut u = User::start_with(kind, WORLD, Some(Config { max_paths: few, ..keep }))?;
+    let health = u.rig.addr("player_health");
+    let exe = std::path::Path::new(kind.program()?).file_name().unwrap().to_str().unwrap().to_owned();
+    let find = |u: &mut User, modules| -> Outcome {
+        let options = Some(PathOptions { depth: 4, max_offset: 0x400, negative: true, modules, last: None });
+        u.run(Command::FindPaths { addr: health, kind: FLOAT, name: "Health".into(), options, last: None })?;
+        u.finish_job()
+    };
+    let modules = ask!(u, Command::ListModules, Reply::Modules(m) => m);
+    let native = kind.platform == Platform::Native;
+    let program = ask!(u, Command::Status, Reply::Status(Some(s)) => s.process.program.clone());
+    let own: Vec<_> = modules.iter().filter(|m| !m.is_system(&program, native)).map(|m| m.name.clone()).collect();
+    ensure!(own == [exe.clone()] && modules.len() > 1, "{own:?} of {} modules", modules.len());
+
+    find(&mut u, PathModules::All)?;
+    let info = u.paths()?;
+    let ways: Vec<Narrowing> = info.narrower().into_iter().map(|(way, _)| way).collect();
+    ensure!(info.found == few && ways.starts_with(&[Narrowing::NotNegative, Narrowing::GameModules]), "{info:?}");
+    find(&mut u, PathModules::Game)?;
+    let rows = u.path_rows()?;
+    ensure!(!rows.is_empty() && rows.iter().all(|r| *r.module == *exe), "{rows:?}");
+    Ok(())
 }
 
 pub fn last_after_restarts(kind: Kind) -> Outcome {

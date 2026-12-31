@@ -42,6 +42,9 @@ const MAX_HEADER: u32 = 16 << 20;
 pub enum PathModules {
     /// The program itself, for example `game.exe`.
     Main,
+    /// All that belong to the game, without Wine, drivers and other libraries of the system.
+    Game,
+    /// Those of the system too.
     All,
     Named(String),
 }
@@ -59,6 +62,17 @@ pub struct PathOptions {
     pub last: Option<i32>,
 }
 
+/// One way to make a search that found too much smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Narrowing {
+    NotNegative,
+    /// Without libraries of the system.
+    GameModules,
+    /// Only from the program itself.
+    MainModule,
+    FewerOffsets,
+}
+
 impl Default for PathOptions {
     fn default() -> Self {
         Self { depth: 5, max_offset: 0x1000, negative: false, modules: PathModules::Main, last: None }
@@ -72,9 +86,33 @@ impl PathOptions {
             depth: (self.depth + 1).min(MAX_DEPTH),
             max_offset: self.max_offset.saturating_mul(2).min(0x1_0000),
             negative: true,
-            modules: PathModules::All,
+            modules: if self.modules == PathModules::All { PathModules::All } else { PathModules::Game },
             last: self.last,
         }
+    }
+
+    /// What to try when these found more than Stopar keeps, each change on its own. `complete` is the length up to
+    /// which all paths fit.
+    fn narrower(&self, complete: usize) -> Vec<(Narrowing, Self)> {
+        let mut out = Vec::new();
+        if self.negative {
+            out.push((Narrowing::NotNegative, Self { negative: false, ..self.clone() }));
+        }
+        match self.modules {
+            PathModules::All => {
+                out.push((Narrowing::GameModules, Self { modules: PathModules::Game, ..self.clone() }));
+            }
+            PathModules::Game => {
+                out.push((Narrowing::MainModule, Self { modules: PathModules::Main, ..self.clone() }));
+            }
+            PathModules::Main | PathModules::Named(_) => {}
+        }
+        // Paths with one offset hardly ever exist.
+        let depth = complete.max(2).min(self.depth - 1);
+        if depth >= 2 {
+            out.push((Narrowing::FewerOffsets, Self { depth, ..self.clone() }));
+        }
+        out
     }
 
     fn reach(&self) -> Reach {
@@ -88,8 +126,8 @@ impl PathOptions {
             main(3, 0x400),
             main(4, 0x800),
             main(5, 0x1000),
-            Self { modules: PathModules::All, ..main(4, 0x800) },
-            Self { modules: PathModules::All, negative: true, ..main(5, 0x400) },
+            Self { modules: PathModules::Game, ..main(4, 0x800) },
+            Self { modules: PathModules::Game, negative: true, ..main(5, 0x400) },
         ]
     }
 }
@@ -122,6 +160,8 @@ pub struct PathRound {
 pub struct Suggestion {
     pub addr: u64,
     pub paths: u64,
+    /// Its row in the list of results, `None` when it is not shown there.
+    pub row: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,6 +196,16 @@ pub struct PathsInfo {
     pub not_saved: Option<String>,
     /// Changes whenever the rows do.
     pub version: u64,
+}
+
+impl PathsInfo {
+    /// Ways to a smaller search, when this one was stopped because there is too much to find.
+    pub fn narrower(&self) -> Vec<(Narrowing, PathOptions)> {
+        match self.limit {
+            Some(PathLimit { what: Limited::Paths | Limited::Memory, complete }) => self.options.narrower(complete),
+            _ => Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -584,6 +634,10 @@ impl Pointers {
             let all = modules.iter().enumerate().take(usize::from(u16::MAX));
             let inside = all.filter(|(_, m)| match wanted {
                 PathModules::Main => game.is_main(m),
+                PathModules::Game => {
+                    let native = game.details.runtime == stopar_target::Runtime::Native;
+                    game.is_main(m) || !m.is_system(&game.details.program, native)
+                }
                 PathModules::All => true,
                 PathModules::Named(name) => m.name.eq_ignore_ascii_case(name),
             });
@@ -873,7 +927,13 @@ impl Pointers {
         if self.suggested.is_none_or(|(v, _)| v != version) {
             let mut tried = self.ends.iter().take(TRIED);
             let found = tried.find(|(addr, _)| scan.has_result(*addr));
-            self.suggested = Some((version, found.map(|(addr, paths)| Suggestion { addr: *addr, paths: *paths })));
+            self.suggested = Some((
+                version,
+                found.map(|&(addr, paths)| {
+                    let row = scan.position(addr);
+                    Suggestion { addr, paths, row }
+                }),
+            ));
         }
         self.suggested?.1
     }
@@ -956,6 +1016,29 @@ mod tests {
         let file = file_of(Path::new("/p"), r"C:\One\My Game.exe");
         assert!(file.to_str().unwrap().starts_with("/p/my-game-exe-"), "{file:?}");
         assert_ne!(file, file_of(Path::new("/p"), r"C:\Two\My Game.exe"));
+    }
+
+    #[test]
+    fn a_search_that_found_too_much_gets_smaller_step_by_step() {
+        let wide = PathOptions { depth: 5, negative: true, modules: PathModules::All, ..Default::default() };
+        let ways = |o: &PathOptions, complete| o.narrower(complete).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+        use Narrowing::*;
+        assert_eq!(ways(&wide, 3), [NotNegative, GameModules, FewerOffsets]);
+        // Each of them changes one thing.
+        let all = wide.narrower(3);
+        assert_eq!(all[0].1, PathOptions { negative: false, ..wide.clone() });
+        assert_eq!(all[1].1, PathOptions { modules: PathModules::Game, ..wide.clone() });
+        assert_eq!(all[2].1, PathOptions { depth: 3, ..wide.clone() });
+        assert_eq!(ways(&all[1].1, 3), [NotNegative, MainModule, FewerOffsets]);
+        // It always ends.
+        let mut options = wide;
+        let mut steps = 0;
+        while let Some((_, next)) = options.narrower(0).pop() {
+            options = next;
+            steps += 1;
+        }
+        assert_eq!((steps, options.depth, options.negative), (4, 2, false));
+        assert_eq!(options.modules, PathModules::Main);
     }
 
     #[test]

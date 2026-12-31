@@ -469,6 +469,10 @@ fn filters_and_counts_match_the_rows() {
         let inside: Vec<_> =
             all.iter().filter(|r| ranges.iter().any(|g| (g.start..g.end).contains(&r.addr))).cloned().collect();
         assert_eq!(set.count_in(&ranges), inside.len() as u64);
+        for row in inside.iter().take(3) {
+            let first = all.iter().position(|r| r.addr == row.addr).map(|at| at as u64);
+            assert_eq!(set.position(false, row.addr), first);
+        }
         let floats = |r: &Row| r.kind == Some(Kind::Float);
         let expected: Vec<_> = inside.into_iter().filter(floats).take(40).collect();
         assert_eq!(set.filter(&ranges, false, 40, &control, floats), Some(expected));

@@ -550,6 +550,14 @@ impl Scan {
         set.count_in(&here) > 0
     }
 
+    /// Which of the shown rows is at the address.
+    pub fn position(&self, addr: u64) -> Option<u64> {
+        match &self.filter {
+            Some(filter) => filter.rows.iter().position(|r| r.addr == addr).map(|at| at as u64),
+            None => self.current()?.position(self.hide_self_changing, addr),
+        }
+    }
+
     fn modules(&self) -> Vec<Region> {
         self.places.as_ref().map(|p| p.static_regions()).unwrap_or_default()
     }

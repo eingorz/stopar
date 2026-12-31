@@ -21,8 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_app::{
-    Access, Command, Details, JobState, Key, PathModules, PathOptions, PathRow, PathStage, PathsInfo, Reply,
-    Suggestion, ValueKind,
+    Access, Command, Details, JobState, Key, Narrowing, PathModules, PathOptions, PathRow, PathStage, PathsInfo, Reply,
+    Suggestion, ValueKind, Watching,
     core::{Compare, FloatMatch, Limited, MAX_DEPTH, Value},
 };
 
@@ -50,6 +50,41 @@ pub struct Wanted {
     pub source: Option<String>,
 }
 
+/// Which address after a restart the buttons are about.
+#[derive(Debug, Default)]
+pub struct Pick {
+    /// The results it belongs to.
+    results: u64,
+    /// The user has moved to a row; it stays theirs until there are other results.
+    by_user: bool,
+    /// The suggestion whose row was selected already.
+    followed: Option<Suggestion>,
+}
+
+impl Pick {
+    pub fn by_user(&mut self) {
+        self.by_user = true;
+    }
+
+    /// The row to select, if there is a new suggestion and the user has not chosen anything.
+    fn follow(&mut self, results: u64, suggestion: Option<Suggestion>) -> Option<usize> {
+        if self.results != results {
+            *self = Self { results, ..Self::default() };
+        }
+        if self.by_user || self.followed == suggestion {
+            return None;
+        }
+        self.followed = suggestion;
+        suggestion?.row.map(|row| row as usize)
+    }
+
+    /// The address the main button uses and how many paths lead there. `selected` is that row, `None` while it is
+    /// not loaded.
+    fn chosen(&self, suggestion: Suggestion, selected: Option<(u64, u64)>) -> Option<(u64, u64)> {
+        if self.by_user { selected } else { Some((suggestion.addr, suggestion.paths)) }
+    }
+}
+
 pub struct Paths {
     pub info: Option<PathsInfo>,
     pub rows: (usize, Vec<PathRow>),
@@ -73,10 +108,14 @@ pub struct Paths {
     looked: Option<Instant>,
     /// The message about an address without paths was read.
     missed_read: Option<u64>,
+    pub pick: Pick,
     /// The next step gets the focus once it is known.
     pub focus_next: bool,
     _changes: Subscription,
 }
+
+/// Names of buttons under the main one.
+const ALTERNATIVES: [&str; 5] = ["alternative-1", "alternative-2", "alternative-3", "alternative-4", "alternative-5"];
 
 /// What a button does.
 type Act = fn(&mut Main, &mut Window, &mut Context<Main>);
@@ -87,6 +126,8 @@ enum Step {
     Choose,
     Searching,
     Nothing,
+    /// More paths than Stopar keeps, and what would make the search smaller.
+    Narrow(Vec<(Narrowing, PathOptions)>),
     Restart,
     Quit,
     Start,
@@ -123,6 +164,7 @@ impl Paths {
             again: None,
             looked: None,
             missed_read: None,
+            pick: Pick::default(),
             focus_next: false,
             _changes: changes,
         }
@@ -139,6 +181,7 @@ impl Paths {
         self.restarting = false;
         self.again = None;
         self.missed_read = None;
+        self.pick = Pick::default();
         self.wanted = None;
         self.form = false;
     }
@@ -166,7 +209,10 @@ impl Main {
             _ if self.finding_paths() => Step::Searching,
             _ if info.found == 0 => Step::Nothing,
             PathStage::Checked if self.paths.restarting => Step::Quit,
-            PathStage::Checked => Step::Restart,
+            PathStage::Checked => match info.narrower() {
+                ways if !ways.is_empty() && info.rounds.len() == 1 => Step::Narrow(ways),
+                _ => Step::Restart,
+            },
             PathStage::Waiting => match &self.paths.again {
                 Some(details) => Step::Attach(Box::new(details.clone())),
                 None => Step::Start,
@@ -381,6 +427,7 @@ impl Main {
                 None => self.show_scan(window, cx),
             },
             Step::Nothing => self.search_deeper(None, window, cx),
+            Step::Narrow(ways) => self.narrow(ways[0].0, window, cx),
             Step::Restart if self.paths.trusted() => self.use_best_path(window, cx),
             Step::Restart => self.will_restart(cx),
             Step::Attach(details) => self.attach(*details, window, cx),
@@ -388,9 +435,14 @@ impl Main {
                 this.focus_paths(window, cx);
             }),
             Step::Find(_) => self.scan_again(window, cx),
-            Step::Use(suggestion) => self.compare_paths(suggestion.addr, window, cx),
+            Step::Use(suggestion) => {
+                if let Some((addr, _)) = self.chosen(suggestion) {
+                    self.compare_paths(addr, window, cx);
+                }
+            }
             Step::Missed(addr) => {
                 self.paths.missed_read = Some(addr);
+                self.paths.pick = Pick::default();
                 self.focus_paths(window, cx);
             }
             Step::Searching | Step::Quit | Step::Start => {}
@@ -408,6 +460,19 @@ impl Main {
         let Some(info) = &self.paths.info else { return };
         let Some(addr) = addr.or(info.rounds.last().map(|r| r.address)) else { return };
         let options = info.options.deeper();
+        self.search_with(addr, options, window, cx);
+    }
+
+    /// The same search with one thing less.
+    fn narrow(&mut self, way: Narrowing, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = &self.paths.info else { return };
+        let Some(addr) = info.rounds.last().map(|r| r.address) else { return };
+        let Some((_, options)) = info.narrower().into_iter().find(|(w, _)| *w == way) else { return };
+        self.search_with(addr, options, window, cx);
+    }
+
+    fn search_with(&mut self, addr: u64, options: PathOptions, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = &self.paths.info else { return };
         (self.paths.options, self.paths.custom) = (options.clone(), true);
         let wanted = Wanted {
             addr,
@@ -418,6 +483,14 @@ impl Main {
             source: None,
         };
         self.start_paths(wanted, window, cx);
+    }
+
+    /// Looks for the instruction that writes the value, because it knows the last offset.
+    fn find_last_offset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(info) = &self.paths.info else { return };
+        let Some(addr) = info.rounds.last().map(|r| r.address) else { return };
+        let (kind, name) = (info.kind, info.name.clone());
+        self.watch(addr, kind, name, Watching::Write, window, cx);
     }
 
     fn change_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -548,6 +621,26 @@ impl Main {
         }
     }
 
+    /// The suggested address is the one that is selected, until the user selects another.
+    pub fn follow_suggestion(&mut self) -> bool {
+        if !self.path_candidates() || self.busy() {
+            return false;
+        }
+        let results = self.info.as_ref().map_or(0, |i| i.version);
+        let suggestion = if let Step::Use(s) = self.path_step() { Some(s) } else { None };
+        let row = self.paths.pick.follow(results, suggestion);
+        if let Some(row) = row {
+            self.results.select(row, false);
+            self.refresh();
+        }
+        row.is_some()
+    }
+
+    fn chosen(&self, suggestion: Suggestion) -> Option<(u64, u64)> {
+        let selected = self.row_at(self.results.cursor).map(|r| (r.addr, r.paths.unwrap_or(0)));
+        self.paths.pick.chosen(suggestion, selected)
+    }
+
     pub fn accept_paths(&mut self, info: Option<PathsInfo>, rows: (usize, Vec<PathRow>)) {
         let version = |p: &Option<PathsInfo>| p.as_ref().map(|p| p.version);
         let suggested = |p: &Option<PathsInfo>| p.as_ref().and_then(|p| p.suggestion);
@@ -611,10 +704,12 @@ impl Main {
             _ => {
                 let now = match &options.modules {
                     PathModules::Main => 0,
-                    PathModules::All => 1,
-                    PathModules::Named(name) => self.paths.modules.iter().position(|m| m == name).map_or(0, |i| i + 2),
+                    PathModules::Game => 1,
+                    PathModules::All => 2,
+                    PathModules::Named(name) => self.paths.modules.iter().position(|m| m == name).map_or(0, |i| i + 3),
                 };
-                let fixed = ["The program itself", "All modules"].map(SharedString::from);
+                let fixed =
+                    ["The program itself", "All modules of the game", "System libraries too"].map(SharedString::from);
                 (fixed.into_iter().chain(self.paths.modules.iter().map(|m| m.clone().into())).collect(), now)
             }
         }
@@ -629,8 +724,9 @@ impl Main {
             _ => {
                 options.modules = match index {
                     0 => PathModules::Main,
-                    1 => PathModules::All,
-                    n => self.paths.modules.get(n - 2).map_or(PathModules::Main, |m| PathModules::Named(m.clone())),
+                    1 => PathModules::Game,
+                    2 => PathModules::All,
+                    n => self.paths.modules.get(n - 3).map_or(PathModules::Main, |m| PathModules::Named(m.clone())),
                 }
             }
         }
@@ -794,7 +890,7 @@ impl Main {
         let last = info.and_then(|i| i.rounds.last());
         // How many of the four steps are behind.
         let done = match step {
-            Step::Choose | Step::Nothing => 0,
+            Step::Choose | Step::Nothing | Step::Narrow(_) => 0,
             Step::Searching if info.is_some_and(|i| i.stage == PathStage::FindAgain) => 3,
             Step::Searching => 0,
             Step::Restart if rounds > 1 => 4,
@@ -911,6 +1007,8 @@ impl Main {
         // Label, icon of the key, and whether it can be pressed.
         let mut main: Option<(String, bool)> = None;
         let mut other: Option<(&'static str, Act)> = None;
+        // Other ways to go on, before the last one.
+        let mut ways: Vec<(String, Act)> = Vec::new();
         let best: Act = |t, w, cx| t.use_best_path(w, cx);
         match step {
             Step::Choose if self.paths.wanted.is_none() => {
@@ -945,6 +1043,7 @@ impl Main {
                 let o = info.map(|i| i.options.clone()).unwrap_or_default();
                 let place = match &o.modules {
                     PathModules::Main => format!("that start in {file}"),
+                    PathModules::Game => "that start in any module of the game".into(),
                     PathModules::All => "that start in any module".into(),
                     PathModules::Named(name) => format!("that start in {name}"),
                 };
@@ -961,6 +1060,42 @@ impl Main {
                 });
                 main = Some(("Search deeper".into(), running));
                 other = Some(("Change settings", |t, w, cx| t.change_settings(w, cx)));
+            }
+            Step::Narrow(all) => {
+                let o = info.map(|i| i.options.clone()).unwrap_or_default();
+                text.push(too_wide(&o, info.map_or(0, |i| i.found), &file));
+                text.push(match o.last {
+                    None => "Make the search smaller. An instruction that writes the value helps most, because it \
+                             knows the last offset."
+                        .into(),
+                    Some(_) => "Make the search smaller:".into(),
+                });
+                ways = all
+                    .iter()
+                    .map(|(way, options)| -> (String, Act) {
+                        match way {
+                            Narrowing::NotNegative => {
+                                ("Without negative offsets".into(), |t, w, cx| t.narrow(Narrowing::NotNegative, w, cx))
+                            }
+                            Narrowing::GameModules => {
+                                ("Only modules of the game".into(), |t, w, cx| t.narrow(Narrowing::GameModules, w, cx))
+                            }
+                            Narrowing::MainModule => {
+                                (format!("Only {file}"), |t, w, cx| t.narrow(Narrowing::MainModule, w, cx))
+                            }
+                            Narrowing::FewerOffsets => {
+                                (format!("At most {}", plural(options.depth as u64, "offset")), |t, w, cx| {
+                                    t.narrow(Narrowing::FewerOffsets, w, cx)
+                                })
+                            }
+                        }
+                    })
+                    .collect();
+                main = Some((ways.remove(0).0, running));
+                if o.last.is_none() {
+                    ways.push(("Find what writes the value".into(), |t, w, cx| t.find_last_offset(w, cx)));
+                }
+                other = Some(("Keep these, I will restart", |t, _, cx| t.will_restart(cx)));
             }
             Step::Restart => {
                 let left = info.map_or(0, |i| i.left);
@@ -1054,11 +1189,30 @@ impl Main {
             }
             Step::Use(s) => {
                 value = true;
-                let paths =
-                    if s.paths == 1 { "1 path leads".into() } else { format!("{} paths lead", thousands(s.paths)) };
-                text.push(format!("{paths} to {:X}, which holds this value. That is most likely {name}.", s.addr));
+                let lead = |n: u64| match n {
+                    0 => "No path leads".to_owned(),
+                    1 => "1 path leads".into(),
+                    n => format!("{} paths lead", thousands(n)),
+                };
+                let chosen = self.chosen(*s);
+                text.push(match chosen {
+                    Some((addr, paths)) if addr != s.addr => format!(
+                        "You have selected {addr:X}. {} there, but {} to {:X}, which is more likely {name}.",
+                        lead(paths),
+                        lead(s.paths),
+                        s.addr
+                    ),
+                    _ => format!(
+                        "{} to {:X}, which holds this value. That is most likely {name}.",
+                        lead(s.paths),
+                        s.addr
+                    ),
+                });
                 text.push("If you are not sure, change it in the game and search for the new value.".into());
-                main = Some(("Use this address".into(), true));
+                main = Some(match chosen {
+                    Some((addr, _)) => (format!("Use {addr:X}"), true),
+                    None => ("Use the selected address".into(), false),
+                });
                 other = Some(("Search again", |t, w, cx| t.scan_again(w, cx)));
             }
             Step::Missed(addr) => {
@@ -1129,17 +1283,23 @@ impl Main {
                     .overflow_hidden()
             }))
         };
-        let other = other.filter(|_| !self.busy()).map(|(label, act)| {
-            div().flex().child(
-                Button::new("alternative", label)
-                    .tab(tab)
-                    .build(cx.listener(move |this, _, window, cx| {
-                        act(this, window, cx);
-                        cx.notify();
-                    }))
-                    .flex_1(),
-            )
-        });
+        let others = ways.into_iter().chain(other.map(|(label, act)| (label.to_owned(), act)));
+        let others: Vec<Div> = others
+            .filter(|_| !self.busy())
+            .enumerate()
+            .map(|(i, (label, act))| {
+                div().flex().child(
+                    Button::new(ALTERNATIVES[i], label)
+                        .tab(tab)
+                        .build(cx.listener(move |this, _, window, cx| {
+                            act(this, window, cx);
+                            cx.notify();
+                        }))
+                        .flex_1()
+                        .overflow_hidden(),
+                )
+            })
+            .collect();
         column()
             .flex_shrink_0()
             .p(px(12.))
@@ -1148,7 +1308,7 @@ impl Main {
             .border_color(rgb(LINE))
             .children(text.into_iter().map(|t| div().text_color(rgb(TEXT_2)).child(t)))
             .children(field)
-            .child(column().gap(px(8.)).child(main).children(other))
+            .child(column().gap(px(8.)).child(main).children(others))
     }
 
     /// All results are loaded, and none of them is at the end of a path.
@@ -1217,6 +1377,7 @@ impl Main {
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.results.focus.focus(window, cx);
                         this.results.select(index, false);
+                        this.paths.pick.by_user();
                         if event.click_count() == 2 {
                             this.use_selected_address(window, cx);
                         }
@@ -1491,6 +1652,24 @@ impl Main {
     }
 }
 
+/// Why a search found more paths than Stopar keeps.
+fn too_wide(options: &PathOptions, found: u64, file: &str) -> String {
+    let from = match &options.modules {
+        PathModules::Main => file.to_owned(),
+        PathModules::Game => "all modules of the game".into(),
+        PathModules::All => "all modules, also those of the system".into(),
+        PathModules::Named(name) => name.clone(),
+    };
+    let sign = if options.negative { "±" } else { "" };
+    format!(
+        "The settings are too wide, so Stopar stopped at {}: up to {} up to {sign}{:X}, from {from}. Most of them lead \
+         here only by chance.",
+        plural(found, "path"),
+        plural(options.depth as u64, "offset"),
+        options.max_offset
+    )
+}
+
 fn done_step(info: Option<&PathsInfo>) -> bool {
     info.is_some_and(|i| i.stage == PathStage::FindAgain)
 }
@@ -1528,7 +1707,41 @@ fn rounded(number: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{plural, rounded, signed};
+    use super::{PathModules, PathOptions, Pick, Suggestion, plural, rounded, signed, too_wide};
+
+    #[test]
+    fn the_suggested_address_is_selected_until_the_user_selects_another() {
+        let first = Suggestion { addr: 0x1000, paths: 28, row: Some(2) };
+        let mut pick = Pick::default();
+        assert_eq!(pick.follow(1, None), None);
+        // It comes later than the results, and is selected only once, so that the list can be scrolled.
+        assert_eq!((pick.follow(1, Some(first)), pick.follow(1, Some(first))), (Some(2), None));
+        assert_eq!(pick.chosen(first, Some((0x500, 0))), Some((0x1000, 28)));
+        // Both buttons are about the row of the user, also while it is not loaded.
+        pick.by_user();
+        assert_eq!(pick.chosen(first, Some((0x500, 0))), Some((0x500, 0)));
+        assert_eq!(pick.chosen(first, None), None);
+        let better = Suggestion { addr: 0x2000, paths: 30, row: Some(4) };
+        assert_eq!(pick.follow(1, Some(better)), None);
+        // Other results start again, also when the user was first.
+        assert_eq!(pick.follow(2, Some(better)), Some(4));
+        assert_eq!(pick.chosen(better, None), Some((0x2000, 30)));
+        let mut early = Pick::default();
+        assert_eq!(early.follow(3, None), None);
+        early.by_user();
+        assert_eq!(early.follow(3, Some(first)), None);
+        // A filter may leave it out.
+        assert_eq!(Pick::default().follow(1, Some(Suggestion { row: None, ..first })), None);
+    }
+
+    #[test]
+    fn the_guide_says_what_was_too_wide() {
+        let options = PathOptions { negative: true, modules: PathModules::All, ..PathOptions::default() };
+        let text = too_wide(&options, 5_000_000, "game.exe");
+        assert!(text.contains("5,000,000 paths: up to 5 offsets up to ±1000, from all modules, also"), "{text}");
+        let text = too_wide(&PathOptions::default(), 1, "game.exe");
+        assert!(text.contains("1 path: up to 5 offsets up to 1000, from game.exe."), "{text}");
+    }
 
     #[test]
     fn numbers_are_readable() {

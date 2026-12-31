@@ -392,6 +392,18 @@ impl Main {
             );
             return;
         };
+        self.watch(addr, kind, name, access, window, cx);
+    }
+
+    pub fn watch(
+        &mut self,
+        addr: u64,
+        kind: ValueKind,
+        name: String,
+        access: Watching,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let len = kind.size();
         let command = Command::Watch { addr, len, access, name };
         self.run(command, window, cx, move |this, reply, window, cx| {

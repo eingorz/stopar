@@ -31,6 +31,49 @@ pub struct Module {
     pub in_loader: bool,
 }
 
+impl Module {
+    /// Belongs to the system and not to the game: libraries of Wine and Proton, drivers and what draws the picture.
+    /// `program` is the path of the program, `native` tells that it does not run in Wine.
+    pub fn is_system(&self, program: &str, native: bool) -> bool {
+        // Direct3D is often replaced by a file next to the game.
+        const GRAPHICS: [&str; 13] = [
+            "d3d8.dll",
+            "d3d9.dll",
+            "d3d10.dll",
+            "d3d10_1.dll",
+            "d3d10core.dll",
+            "d3d11.dll",
+            "d3d12.dll",
+            "d3d12core.dll",
+            "dxgi.dll",
+            "ddraw.dll",
+            "opengl32.dll",
+            "vulkan-1.dll",
+            "winevulkan.dll",
+        ];
+        const SYSTEM: [&str; 8] =
+            ["/usr/", "/lib/", "/lib64/", "/lib32/", "/run/host/", "/nix/store/", "/gnu/store/", "/overrides/"];
+        let path = self.path.to_ascii_lowercase();
+        let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+        if self.kind == ModuleKind::Elf {
+            // Windows programs have no such files of their own.
+            let folder = program.rsplit_once('/').map_or("", |(folder, _)| folder);
+            let own = !folder.is_empty() && self.path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'));
+            let runtime = |p: &&str| p.starts_with("steamlinuxruntime") || *p == "steam-runtime";
+            let overlay = self.name.starts_with("gameoverlayrenderer");
+            return !native
+                || overlay
+                || !own && (SYSTEM.iter().any(|s| path.starts_with(s)) || parts.iter().any(runtime));
+        }
+        let name = self.name.to_ascii_lowercase();
+        let follows = |first: fn(&str) -> bool, second: &str| parts.windows(2).any(|w| first(w[0]) && w[1] == second);
+        GRAPHICS.contains(&name.as_str())
+            || name.starts_with("nvapi")
+            || follows(|p| p == "drive_c" || p.ends_with(':'), "windows")
+            || follows(|p| p.starts_with("lib") || p == "share", "wine")
+    }
+}
+
 struct LoaderEntry {
     name: String,
     path: String,
@@ -487,6 +530,47 @@ fn main_image(mem: &Memory, maps: &[Mapping]) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::maps::parse;
+
+    #[test]
+    fn libraries_of_the_system_are_not_of_the_game() {
+        let system = |kind, path: &str, program: &str, native| {
+            let name = path.rsplit(['/', '\\']).next().unwrap().to_owned();
+            let (base, size, bits) = (0, 0, Bits::B64);
+            Module { name, path: path.into(), base, size, kind, bits, in_loader: true }.is_system(program, native)
+        };
+        let windows = |path| system(ModuleKind::Pe, path, r"Z:\games\Some Game\Game.exe", false);
+        for path in [
+            r"C:\windows\system32\kernel32.dll",
+            r"C:\Windows\SysWOW64\user32.dll",
+            "/home/me/pfx/drive_c/windows/system32/nvcuda.dll",
+            "/usr/lib/wine/x86_64-windows/ntdll.dll",
+            "/opt/Proton/files/lib64/wine/dxvk/d3d11.dll",
+            r"Z:\games\Some Game\d3d9.dll",
+            r"Z:\games\Some Game\nvapi64.dll",
+        ] {
+            assert!(windows(path), "{path}");
+        }
+        for path in [
+            r"Z:\games\Some Game\engine.dll",
+            "/games/Some Game/bin/client.dll",
+            r"Z:\home\windows\Some Game\engine.dll",
+            "/home/wine/games/engine.dll",
+            "",
+        ] {
+            assert!(!windows(path), "{path}");
+        }
+        assert!(system(ModuleKind::Elf, "/games/Some Game/libfoo.so", r"Z:\games\Some Game\Game.exe", false));
+
+        let native = |path| system(ModuleKind::Elf, path, "/games/some game/run", true);
+        for path in ["/usr/lib/libc.so.6", "/lib64/ld-linux-x86-64.so.2", "/run/host/usr/lib/libGLX_nvidia.so.0"] {
+            assert!(native(path), "{path}");
+        }
+        assert!(native("/home/me/Steam/ubuntu12_32/steam-runtime/usr/lib/libz.so.1"));
+        assert!(native("/home/me/Steam/ubuntu12_64/gameoverlayrenderer.so"));
+        assert!(!native("/games/some game/bin/libengine.so") && !native("/games/shared/libengine.so"));
+        let packaged = |path| system(ModuleKind::Elf, path, "/usr/lib/some-game/run", true);
+        assert!(!packaged("/usr/lib/some-game/libengine.so") && packaged("/usr/lib/some-game-2/libengine.so"));
+    }
 
     /// A file in RAM stands in for the memory of a program with broken or hostile headers.
     fn memory(name: &str, parts: &[(u64, &[u8])]) -> Memory {

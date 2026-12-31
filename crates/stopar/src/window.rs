@@ -482,6 +482,7 @@ impl Main {
             changed = true;
         }
         self.settle_path_focus(window, cx);
+        changed |= self.follow_suggestion();
         self.ask_snapshot_values(cx);
         self.keep_focus(window, cx);
         // Wayland tells it only after the window is open, and it changes between monitors.
@@ -837,6 +838,9 @@ impl Main {
     pub fn cursor_moved(&mut self, window: &Window) {
         if self.modal.is_none() && self.view == View::Memory {
             self.memory.hits.moved();
+        }
+        if self.path_candidates() && self.results.focus.is_focused(window) {
+            self.paths.pick.by_user();
         }
         if self.modal.is_some() || self.view != View::Scan {
             return;

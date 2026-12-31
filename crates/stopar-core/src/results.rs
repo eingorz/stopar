@@ -231,6 +231,18 @@ impl ResultSet {
         count
     }
 
+    /// Which of the [`rows`](Self::rows) is the first one at the address.
+    pub fn position(&self, hide_self_changing: bool, addr: u64) -> Option<u64> {
+        let end = addr.checked_add(1)?;
+        let (mut before, mut found) = (0, false);
+        self.visit(&[Region { start: 0, end }], hide_self_changing, &mut |_, base, (position, _)| {
+            found = base + position as u64 == addr;
+            before += u64::from(!found);
+            !found
+        });
+        found.then_some(before)
+    }
+
     /// Rows in the regions that `keep` accepts, at most `limit` of them. `None` if it was cancelled.
     pub fn filter(
         &self,

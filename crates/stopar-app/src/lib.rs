@@ -26,7 +26,7 @@ pub use lua::{
 };
 pub use memory::{BytesView, CodeLine, CodeView, Operand};
 pub use places::Place;
-pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, PathsInfo, Suggestion};
+pub use pointers::{Narrowing, PathModules, PathOptions, PathRound, PathRow, PathStage, PathsInfo, Suggestion};
 pub use scan::{Config, FilterInfo, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
 pub use selection::{Rule, Selection};
 pub use settings::Settings;

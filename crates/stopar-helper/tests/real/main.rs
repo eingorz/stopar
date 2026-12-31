@@ -92,6 +92,7 @@ fn trials() -> Vec<Trial> {
         each("table_pointers_groups_and_errors", &None, table::pointers_groups_and_errors);
         each("table_killed_releases_frozen_values", &None, table::killed_releases_frozen_values);
         each("pointers_last_after_restarts", &None, pointers::last_after_restarts);
+        each("pointers_leave_out_the_system", &None, pointers::leave_out_the_system);
         each("worker_describes_and_attaches", &None, table::worker_describes_and_attaches);
         each("watch_finds_instructions", &perf, watch::finds_instructions);
         each("watch_survives_a_flood", &perf, watch::survives_a_flood);
