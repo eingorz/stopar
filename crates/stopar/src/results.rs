@@ -28,6 +28,7 @@ pub enum Which {
     Recent,
     Games,
     Paths,
+    Hits,
     Modal,
 }
 
@@ -56,6 +57,7 @@ impl Main {
             Which::Recent => Some(&mut self.recent),
             Which::Games => Some(&mut self.games),
             Which::Paths => Some(&mut self.paths.list),
+            Which::Hits => Some(&mut self.memory.hits.list),
             Which::Modal => match &mut self.modal {
                 Some(Modal::Picker(p)) => Some(&mut p.list),
                 Some(Modal::Palette(p)) => Some(&mut p.list),
@@ -77,6 +79,7 @@ impl Main {
                 Which::Recent => "recent",
                 Which::Games => "games",
                 Which::Paths => "paths",
+                Which::Hits => "hits",
                 Which::Modal => "choices",
             })
             .relative()

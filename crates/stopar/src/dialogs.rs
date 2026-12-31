@@ -52,6 +52,8 @@ pub enum Modal {
         input: Entity<InputState>,
         error: Option<SharedString>,
     },
+    /// Write bytes, or change code.
+    Bytes(crate::memory::BytesForm),
     /// A path typed by hand, when the system has no file dialog.
     Path {
         focus: FocusHandle,
@@ -115,6 +117,7 @@ impl Modal {
             Modal::Picker(p) => &p.focus,
             Modal::Palette(p) => &p.focus,
             Modal::Entry(e) => &e.focus,
+            Modal::Bytes(b) => &b.focus,
             Modal::Name { focus, .. }
             | Modal::Value { focus, .. }
             | Modal::Path { focus, .. }
@@ -178,6 +181,7 @@ impl Main {
             Some(Modal::Name { .. }) => self.save_name(window, cx),
             Some(Modal::Value { .. }) => self.save_value(window, cx),
             Some(Modal::Path { .. }) => self.use_path(window, cx),
+            Some(Modal::Bytes(_)) => self.save_bytes(window, cx),
             // Buttons react to Enter themselves.
             _ => {}
         }
@@ -594,6 +598,7 @@ impl Main {
             Modal::Name { .. } => self.name_view(window, cx),
             Modal::Value { .. } => self.value_view(window, cx),
             Modal::Path { .. } => self.path_view(window, cx),
+            Modal::Bytes(_) => self.bytes_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
             Modal::Access { .. } => self.access_view(cx),
             Modal::Unsaved { .. } => self.unsaved_view(cx),
@@ -641,7 +646,7 @@ impl Main {
         Some(deferred(layer).with_priority(10).into_any_element())
     }
 
-    fn head(title: impl Into<SharedString>, note: Option<String>) -> Div {
+    pub fn head(title: impl Into<SharedString>, note: Option<String>) -> Div {
         row()
             .flex_shrink_0()
             .h(px(46.))
@@ -654,7 +659,7 @@ impl Main {
             .children(note.map(|note| mono(note).text_color(rgb(TEXT_2))))
     }
 
-    fn cancel_button(cx: &mut Context<Self>) -> Prepared {
+    pub fn cancel_button(cx: &mut Context<Self>) -> Prepared {
         let click = cx.listener(|this, _: &ClickEvent, window, cx| this.close_modal(window, cx));
         Prepared(Button::new("cancel", "Cancel").keys("Esc"), Box::new(click))
     }
@@ -944,16 +949,16 @@ impl Main {
 }
 
 /// A button with what it does, before it is drawn.
-struct Prepared(Button, Click);
+pub struct Prepared(Button, Click);
 type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 impl Prepared {
-    fn build(self) -> Stateful<Div> {
+    pub fn build(self) -> Stateful<Div> {
         self.0.build(self.1)
     }
 }
 
-fn text_input(state: &Entity<InputState>, label: &'static str, code: bool, window: &Window, cx: &App) -> Div {
+pub fn text_input(state: &Entity<InputState>, label: &'static str, code: bool, window: &Window, cx: &App) -> Div {
     let focused = state.read(cx).focus_handle(cx).is_focused(window);
     let input = Input::new(state).appearance(false).aria_label(label).p_0();
     input_frame(focused).child(if code { input.font_family(MONO).text_size(px(12.)) } else { input.text_size(px(13.)) })

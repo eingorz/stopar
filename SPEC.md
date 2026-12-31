@@ -28,7 +28,7 @@ The [spike](spikes/gpui/README.md) on this machine runs natively on Wayland and 
 | `stopar-core` | scan, snapshots, pointer scan, value types; no UI and no syscalls |
 | `stopar-app` | shared commands and session state, independent of the UI |
 | `stopar-target` | processes, memory maps, reading and writing, breakpoints, PE and ELF modules |
-| `stopar-asm` | disassembler (`iced-x86`, MIT), parser and translation of Auto Assembler |
+| `stopar-asm` | disassembler (`iced-x86`, MIT), which instruction touched memory; later the parser and translation of Auto Assembler |
 | `stopar-table` | `.CT`, lossless edits |
 | `stopar-inject` | allocation in the target, hooks, speedhack payloads |
 | `stopar-lua` | a separate process for scripts from tables, without access to the system |
@@ -71,7 +71,7 @@ Procedure: try direct access first and offer the helper if it is denied. The hel
 
 ## Breakpoints and injection
 
-- **Find what writes/accesses:** a hardware watchpoint through `perf_event_open`, which does not stop the game. The kernel requires only the right to read for it, so Yama does not restrict it: **verified**, it works even on a process whose memory we may not open. It shows the address behind the instruction; the disassembler finds the previous one. At most 4 at a time, 8 bytes each. It does not see writes that the kernel makes for the program. Measured with `perf_event_paranoid=2`; a stricter value will probably need the helper. The fallback through debug registers and ptrace is not written yet.
+- **Find what writes/accesses:** a hardware watchpoint through `perf_event_open`, which does not stop the game. The kernel requires only the right to read for it, so Yama does not restrict it: **verified**, it works even on a process whose memory we may not open. The kernel reports the address behind the instruction, `stopar-asm` finds the one that made the access, see the results of step 5. At most 4 at a time, 8 bytes each. It does not see writes that the kernel makes for the program. It needs `perf_event_paranoid` of at most 2. **There is no fallback** through debug registers and ptrace: each hit would stop the game, a crash of the tracer would leave the registers set, and `wineserver` needs ptrace as well. Where `perf` is not available, Stopar says so.
 - **Wine:** `wineserver` uses ptrace as well, and a process can have only one tracer. So we attach briefly and detach right away.
 - **Safe detaching:** the tracer is the helper, not the UI. Before each intervention it records the original bytes and the state of registers. After an error, a timeout or a crash of the UI it restores the bytes, clears the debug registers, detaches and lets the game run on. The kernel removes `perf` watchpoints itself. For a crash of the helper itself, a watchdog process also holds the record. We do not use `PTRACE_O_EXITKILL`. **Verified** with `kill -9` of the UI, of the helper at seven points of an intervention, and of a process with a watchpoint: the program runs on and the code is unchanged. If one part cannot be restored, the others still are, and what remains is reported.
 - **Patches:** two active patches must not overlap. Bytes are restored only when no thread stands inside them; otherwise the helper lets the game run for a moment and tries again for up to half a second. Then the patch stays whole and the helper reports it.
@@ -211,7 +211,7 @@ Pointer scan, the check of paths after a restart, the search for a base address 
 - **Map:** all aligned pointers in writable memory that lead near writable memory go to a temporary file. Then a search goes backwards from the address and notes which places reach it and in how many steps, and paths are followed forwards from the modules only through those places. Shorter paths come first.
 - **What a path is:** at most 10 offsets, no address twice, and no other base on the way, because the rest would be a shorter path of its own. So a path over a pointer into an array of the same module is not listed. Pointers that are not aligned to their size, and paths that start on a stack, are not found.
 - **Modules:** the program itself by default; all modules or one can be chosen. A module that shares its name with another one is left out, because a table could not refer to it.
-- **Search for the base address:** `Ctrl B` on an address tries 3 offsets up to 400, 4 up to 800 and 5 up to 1000, then all modules, then negative offsets, and ends at 50 paths. An address that lies in a module already is refused with that explanation. Search through "find what accesses" needs a watchpoint and belongs to step 5.
+- **Search for the base address:** `Ctrl B` on an address tries 3 offsets up to 400, 4 up to 800 and 5 up to 1000, then all modules, then negative offsets, and ends at 50 paths. An address that lies in a module already is refused with that explanation. The last offset can come from an instruction, see step 5.
 - **Limits:** 5 million paths, 2 GiB of RAM but at most a quarter of what is free, and the disk limit of the scan. When one is reached, the shorter paths are kept and the window says up to which length they are complete.
 - **After a restart:** paths are stored as a module, its offset and offsets, in `~/.local/share/stopar/pointers`, one file for each program. A program is recognized by its file and folder, because Wine may give it another drive. Paths that fail are set aside and can be shown; order is by restarts survived, then by length. If no path leads to the chosen address, nothing is removed. The last check can be undone until Stopar ends.
 - **Finding the value again:** Stopar follows all paths in the new process and counts where they end. The result of the scan with the most paths is suggested; the user confirms it.
@@ -219,13 +219,28 @@ Pointer scan, the check of paths after a restart, the search for a base address 
 
 **Not verified:** a real game, Wayland, the start with OpenGL after a failure of Vulkan, graphics cards other than NVIDIA, and the load on a real desktop.
 
+## Results of step 5
+
+The disassembler, the memory view, "find what writes" and "find what accesses", changes of code, and a pointer scan with a known last offset exist. `cargo test` runs them natively, in Wine and in Proton, 64-bit and 32-bit. The way from a value over the instruction to narrowed pointer paths was clicked through in Proton, 64-bit; pictures are in [docs/screens](docs/screens).
+
+- **Disassembler:** 920,000 instructions of the test programs and of the C library, 64-bit and 32-bit, have the same borders as in `objdump`. Going up, code is read from many starts and the borders most of them agree on win; 3 of 132,000 were wrong. The bitness follows the module, because a 32-bit program under Wine also has 64-bit ones.
+- **Threads:** every thread has an event for each processor, which new threads inherit, so they are watched from their first instruction. In the test, threads that lived for a moment were counted exactly.
+- **Which instruction:** it has to end at the reported address, touch memory, and lead to the watched address with the registers of the hit. Repeated copies (`rep movs`) and calls through memory are recognized. In the C library, 163 of 93,000 accesses were not certain, 3 of those were wrong, and all the certain ones were right. The window marks the uncertain ones. After a `ret` or an indirect `jmp` the instruction is not known, and the window says that too.
+- **Too many hits:** the game bears about 10,000 a second, about 1 % of its time. Above that the watchpoint is on only for a part of the time and the counts are marked as not complete. Measured numbers are in the [README](README.md#cost-of-watching-a-value).
+- **Limits:** the first 8 bytes of a value are watched. One that is not aligned takes more of the 4 watchpoints. Each error says what to do: all are taken, a strict setting, no support (tried on Stopar itself first), limits of open files and locked memory, the end of the game.
+- **Changes of code** always go through the helper, at most 32 bytes at once, only by the user. They go back with undo, with the end of Stopar and with its crash. For games that need no password, Stopar starts the helper that lies next to it. A value in code cannot be frozen.
+- **Last offset:** the distance of the value from the base register of the instruction. The pointer scan then takes only paths that end with it. It is not offered for values on the stack, for addresses from two registers, or when the instruction has overwritten the register.
+- **Registers:** general ones, after the access. `perf` does not report vector registers for watchpoints.
+
+**Not verified:** a real game, Wayland, Intel processors, virtual machines and strict settings (their errors are tested only as texts), processors that come online during a search.
+
 ## Order of steps
 
 1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. The findings of the helper review are fixed and the path through `pkexec` was verified again.
 2. **Done:** scan, filter for fluctuating values, snapshot groups.
 3. **Done, except for a check on Wayland:** UI: process picker, scan, results, table, freezing; `.CT`.
 4. **Done:** pointer scan, search for the base address, comparison after a restart.
-5. Disassembler, hex view, find what writes/accesses, and search for the base address through it.
+5. **Done:** disassembler, hex view, find what writes/accesses, and search for the base address through it.
 6. Auto Assembler, injection, speedhack. First, allocation through Wine for 32-bit programs.
 7. Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
 8. Basic Lua windows: reading `<Forms>`, controls and events, tests of closing and of imitating a dialog.

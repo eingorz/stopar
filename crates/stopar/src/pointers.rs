@@ -45,6 +45,9 @@ pub struct Wanted {
     pub name: String,
     /// `None` leaves the choice to Stopar.
     pub options: Option<PathOptions>,
+    /// The last offset, from an instruction that works with the value, and that instruction.
+    pub last: Option<i32>,
+    pub source: Option<String>,
 }
 
 pub struct Paths {
@@ -190,8 +193,12 @@ impl Main {
     // Actions
 
     pub fn show_pointers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.view == View::Scan {
-            self.paths.wanted = self.selected_address();
+        if self.view != View::Pointers {
+            self.paths.wanted = if self.view == View::Memory {
+                self.wanted_from_hit().or_else(|| self.selected_address())
+            } else {
+                self.selected_address()
+            };
             // What was said about the other view would only cover this one.
             self.notice = self.notice.take().filter(|n| n.error);
         }
@@ -213,7 +220,14 @@ impl Main {
             }
         };
         let name = name.filter(|n| !n.is_empty() && n != crate::results::NO_DESCRIPTION);
-        Some(Wanted { addr, kind, name: name.unwrap_or_else(|| "Value".into()), options: None })
+        Some(Wanted {
+            addr,
+            kind,
+            name: name.unwrap_or_else(|| "Value".into()),
+            options: None,
+            last: None,
+            source: None,
+        })
     }
 
     fn entry_name(&self, key: Key) -> Option<String> {
@@ -245,10 +259,22 @@ impl Main {
             self.continue_paths(window, cx);
             return;
         }
+        if self.view == View::Memory {
+            self.paths_from_hit(window, cx);
+            return;
+        }
         let Some(wanted) = self.selected_address() else {
             self.warn("Select a result or an entry of the table first.", cx);
             return;
         };
+        self.paths_to(wanted, window, cx);
+    }
+
+    /// Goes to the guide and starts there with a value.
+    pub fn paths_to(&mut self, wanted: Wanted, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() || self.busy() || !self.status.as_ref().is_some_and(|s| s.running) {
+            return;
+        }
         self.show_pointers(window, cx);
         if self.paths.info.as_ref().is_some_and(|p| p.stage == PathStage::FindAgain && p.kind == wanted.kind) {
             self.compare_paths(wanted.addr, window, cx);
@@ -268,11 +294,11 @@ impl Main {
     }
 
     fn search_paths(&mut self, wanted: Wanted, window: &mut Window, cx: &mut Context<Self>) {
-        let Wanted { addr, kind, name, options } = wanted.clone();
+        let Wanted { addr, kind, name, options, last, .. } = wanted.clone();
         self.paths.restarting = false;
         self.paths.wanted = Some(wanted);
         self.focus.focus(window, cx);
-        self.run(Command::FindPaths { addr, kind, name, options, last: None }, window, cx, |this, _, _, cx| {
+        self.run(Command::FindPaths { addr, kind, name, options, last }, window, cx, |this, _, _, cx| {
             this.paths_job = true;
             this.paths.form = false;
             this.reset_path_filter(cx);
@@ -287,7 +313,7 @@ impl Main {
             // The same address can be searched again with other settings.
             this.paths.wanted = info.filter(|p| p.stage == PathStage::Checked).and_then(|p| {
                 let addr = p.rounds.last()?.address;
-                Some(Wanted { addr, kind: p.kind, name: p.name, options: None })
+                Some(Wanted { addr, kind: p.kind, name: p.name, options: None, last: p.options.last, source: None })
             });
             match then {
                 Some(wanted) => this.search_paths(wanted, window, cx),
@@ -346,13 +372,14 @@ impl Main {
     /// The main button of the guide, also reached with Enter.
     fn continue_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.path_step() {
-            Step::Choose => {
-                let options = self.paths.custom.then(|| self.paths.options.clone());
-                match self.paths.wanted.clone() {
-                    Some(wanted) => self.start_paths(Wanted { options, ..wanted }, window, cx),
-                    None => self.show_scan(window, cx),
+            Step::Choose => match self.paths.wanted.clone() {
+                Some(wanted) => {
+                    let options = PathOptions { last: wanted.last, ..self.paths.options.clone() };
+                    let options = self.paths.custom.then_some(options);
+                    self.start_paths(Wanted { options, ..wanted }, window, cx);
                 }
-            }
+                None => self.show_scan(window, cx),
+            },
             Step::Nothing => self.search_deeper(None, window, cx),
             Step::Restart if self.paths.trusted() => self.use_best_path(window, cx),
             Step::Restart => self.will_restart(cx),
@@ -382,14 +409,28 @@ impl Main {
         let Some(addr) = addr.or(info.rounds.last().map(|r| r.address)) else { return };
         let options = info.options.deeper();
         (self.paths.options, self.paths.custom) = (options.clone(), true);
-        let wanted = Wanted { addr, kind: info.kind, name: info.name.clone(), options: Some(options) };
+        let wanted = Wanted {
+            addr,
+            kind: info.kind,
+            name: info.name.clone(),
+            last: options.last,
+            options: Some(options),
+            source: None,
+        };
         self.start_paths(wanted, window, cx);
     }
 
     fn change_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(info) = &self.paths.info {
             let addr = info.rounds.last().map_or(0, |r| r.address);
-            self.paths.wanted = Some(Wanted { addr, kind: info.kind, name: info.name.clone(), options: None });
+            self.paths.wanted = Some(Wanted {
+                addr,
+                kind: info.kind,
+                name: info.name.clone(),
+                options: None,
+                last: info.options.last,
+                source: None,
+            });
             (self.paths.options, self.paths.custom) = (info.options.clone(), true);
         }
         self.paths.form = true;
@@ -664,12 +705,50 @@ impl Main {
                 .child(line(name).flex_1().font_weight(FontWeight::MEDIUM))
                 .children(addr.map(|a| mono(format!("{a:X}")).flex_shrink_0().text_color(rgb(TEXT_2))))
         });
+        // What an instruction has told about the way.
+        let last = match (&info, &self.paths.wanted) {
+            (Some(info), _) => info.options.last.map(|last| (last, None)),
+            (None, Some(wanted)) => wanted.last.map(|last| (last, wanted.source.clone())),
+            _ => None,
+        };
+        let ending = last.map(|(last, source)| {
+            let text = match source {
+                Some(source) => format!("Paths end with {}, from {source}", signed(last)),
+                None => format!("Paths end with the known offset {}", signed(last)),
+            };
+            let removable = info.is_none();
+            row()
+                .flex_shrink_0()
+                .min_h(px(36.))
+                .py(px(8.))
+                .px(px(12.))
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text))
+                .when(removable, |this| {
+                    this.child(Button::new("any-offset", "Any").ghost().small().tab(tab).build(cx.listener(
+                        |this, _, window, cx| {
+                            if let Some(wanted) = &mut this.paths.wanted {
+                                wanted.last = None;
+                            }
+                            this.focus_paths(window, cx);
+                            cx.notify();
+                        },
+                    )))
+                })
+        });
         let body = match &info {
             None if *step == Step::Choose => self.settings_form(cx),
             _ => self.steps_list(step, info.as_ref()),
         };
         let foot = self.guide_foot(step, info.as_ref(), window, cx);
-        panel().child(head).children(target).child(body.id("guide").flex_1().min_h_0().overflow_y_scroll()).child(foot)
+        panel()
+            .child(head)
+            .children(target)
+            .children(ending)
+            .child(body.id("guide").flex_1().min_h_0().overflow_y_scroll())
+            .child(foot)
     }
 
     fn settings_form(&mut self, cx: &mut Context<Self>) -> Div {
@@ -846,6 +925,13 @@ impl Main {
                      restarted, a good path does not."
                         .into(),
                 );
+                if self.paths.wanted.as_ref().is_some_and(|w| w.last.is_none()) {
+                    text.push(
+                        "With too many paths, find what accesses the value first (F5). The instruction knows the last \
+                         offset."
+                            .into(),
+                    );
+                }
                 main = Some(("Find paths".into(), running));
                 if self.paths.form && self.paths.info.is_some() {
                     other = Some(("Back", |t, w, cx| {
@@ -1425,7 +1511,7 @@ fn explain(lines: [String; 2]) -> Div {
         .child(div().max_w(px(520.)).text_color(rgb(TEXT_2)).child(second))
 }
 
-fn signed(offset: i32) -> String {
+pub fn signed(offset: i32) -> String {
     if offset < 0 { format!("-{:X}", offset.unsigned_abs()) } else { format!("{offset:X}") }
 }
 

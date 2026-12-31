@@ -53,6 +53,8 @@ pub struct CodeLine {
     pub hit: bool,
     /// Stopar has changed these bytes.
     pub patched: bool,
+    /// The memory can be run, so the helper has to change it.
+    pub code: bool,
 }
 
 impl CodeLine {
@@ -190,7 +192,9 @@ impl Mapped<'_> {
         let hit = notes.hits.get(&line.addr);
         let comments: Vec<&str> =
             [own, hit, other.filter(|_| hit.is_none())].into_iter().flatten().map(|s| &**s).collect();
+        let mapping = self.maps.get(self.maps.partition_point(|m| m.end <= line.addr));
         CodeLine {
+            code: mapping.is_some_and(|m| m.contains(line.addr) && m.exec),
             addr: line.addr,
             len: line.len as u64,
             bytes,

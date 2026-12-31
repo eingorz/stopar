@@ -3,6 +3,7 @@
  *   --hot      also a thread that calls apply_damage without a pause
  *   --fill=MB  also a block of memory with a mix of values, for measurements
  *   --world    also a player whose health is behind pointers, at other addresses in each run
+ *   --crowd=N  also N threads that only sleep
  *   --graph=N  also N thousand objects with pointers to each other, for measurements */
 #include <stdio.h>
 #include <stdlib.h>
@@ -337,10 +338,16 @@ THREAD(sleep_thread) {
     return 0;
 }
 
+THREAD(idle_thread) {
+    (void)arg;
+    for (;;) sleep_ms(100);
+    return 0;
+}
+
 static unsigned long long addr(const volatile void *p) { return (unsigned long long)(size_t)p; }
 
 int main(int argc, char **argv) {
-    int i, hot = 0, fill_mb = 0, world = 0, graph = 0;
+    int i, hot = 0, fill_mb = 0, world = 0, graph = 0, crowd = 0;
     u64 life = 120, start;
     FILE *report = stdout;
     g_argv = argv;
@@ -348,6 +355,7 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);
         if (!strcmp(argv[i], "--world")) world = 1;
+        if (!strncmp(argv[i], "--crowd=", 8)) crowd = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--graph=", 8)) graph = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--fill=", 7)) fill_mb = atoi(argv[i] + 7);
         if (!strncmp(argv[i], "--report=", 9) && !(report = fopen(argv[i] + 9, "w"))) return 1;
@@ -372,6 +380,7 @@ int main(int argc, char **argv) {
     start = now_us();
     SPAWN(sleep_thread);
     if (hot) SPAWN(hot_thread);
+    for (i = 0; i < crowd; i++) SPAWN(idle_thread);
 
     fprintf(report, "STOPAR-TARGET bits=%x hp=%llx hp_float=%llx noise=%llx ticks=%llx elapsed_us=%llx scratch=%llx "
            "chain=%llx hot_ticks=%llx early_sleeps=%llx sleeps=%llx hook_site=%llx ",

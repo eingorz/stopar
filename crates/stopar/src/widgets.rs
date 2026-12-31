@@ -233,15 +233,12 @@ pub fn panel() -> Div {
 }
 
 pub fn panel_head(title: impl Into<SharedString>) -> Div {
-    row()
-        .flex_shrink_0()
-        .h(px(36.))
-        .gap(px(8.))
-        .pl(px(12.))
-        .pr(px(8.))
-        .border_b_1()
-        .border_color(rgb(LINE))
-        .child(line(title).font_weight(FontWeight::SEMIBOLD))
+    panel_bar().child(line(title).font_weight(FontWeight::SEMIBOLD))
+}
+
+/// A head whose title is not just a text.
+pub fn panel_bar() -> Div {
+    row().flex_shrink_0().h(px(36.)).gap(px(8.)).pl(px(12.)).pr(px(8.)).border_b_1().border_color(rgb(LINE))
 }
 
 pub fn table_head() -> Div {

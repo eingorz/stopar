@@ -2,11 +2,15 @@
 //! they return.
 
 mod actions;
+mod code;
 mod detail;
 mod dialogs;
 mod form;
 mod gpu;
+mod hex;
+mod hits;
 mod list;
+mod memory;
 mod palette;
 mod picker;
 mod pointers;

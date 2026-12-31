@@ -6,7 +6,7 @@ use crate::{
     window::{Main, Subject},
 };
 use gpui_kit::{prelude::*, *};
-use stopar_app::{Entry, EntryKind, Live, ValueKind, core::Kind, unsupported};
+use stopar_app::{Entry, EntryKind, Live, ValueKind, Watching, core::Kind, unsupported};
 
 fn section() -> Div {
     column().flex_shrink_0().p(px(12.)).border_b_1().border_color(rgb(LINE))
@@ -123,7 +123,7 @@ impl Main {
                 .id(id)
                 .role(Role::Button)
                 .aria_label(text)
-                .h(px(30.))
+                .h(px(26.))
                 .px(px(12.))
                 .hover(|s| s.bg(rgb(HOVER)))
                 .when(tab, |this| this.tab_index(0).focus_visible(|s| s.bg(rgb(SELECTED))))
@@ -134,7 +134,8 @@ impl Main {
         let is_value = entry.as_ref().is_some_and(|e| matches!(e.kind, EntryKind::Value(_)));
         let frozen = entry.as_ref().and_then(|e| self.values.get(&e.key)).is_some_and(|v| v.frozen);
         // An address in a module needs no pointers.
-        let moves = detail.is_some_and(|d| d.place.module.is_none()) && self.status.as_ref().is_some_and(|s| s.running);
+        let running = self.status.as_ref().is_some_and(|s| s.running);
+        let moves = detail.is_some_and(|d| d.place.module.is_none()) && running;
         let actions = column()
             .py(px(4.))
             .when(is_value, |this| {
@@ -171,6 +172,20 @@ impl Main {
                 this.child(
                     action("detail-paths", "Find pointer paths", "Ctrl B")
                         .on_click(cx.listener(|this, _, window, cx| this.find_paths(window, cx))),
+                )
+            })
+            .when(running && detail.is_some(), |this| {
+                this.child(
+                    action("detail-writes", "Find what writes", "F6")
+                        .on_click(cx.listener(|this, _, window, cx| this.find_access(Watching::Write, window, cx))),
+                )
+                .child(
+                    action("detail-accesses", "Find what accesses", "F5")
+                        .on_click(cx.listener(|this, _, window, cx| this.find_access(Watching::ReadWrite, window, cx))),
+                )
+                .child(
+                    action("detail-memory", "Show in memory", "Ctrl M")
+                        .on_click(cx.listener(|this, _, window, cx| this.show_subject(window, cx))),
                 )
             })
             .when(address.is_some(), |this| {

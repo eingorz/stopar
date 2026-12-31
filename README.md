@@ -1,13 +1,13 @@
 <h1><img src="docs/banner.png" alt="Stopar: open-source memory scanner and debugger for single-player Linux and Proton games" width="100%"></h1>
 
 > [!IMPORTANT]
-> **Early development.** Stopar can find, change and freeze values, find pointer
-> paths that last over restarts, and edit `.CT` tables. Scripts, the memory view
-> and the speedhack do not exist yet. It has only been tried on a small test program, not on a real game, and
+> **Early development.** Stopar can find, change and freeze values, find the code
+> that writes them and pointer paths that last over restarts, and edit `.CT` tables.
+> Scripts and the speedhack do not exist yet. It has only been tried on a small test program, not on a real game, and
 > there are no packages: you build it from source.
 
 Stopar is a native memory scanner and debugger for single-player games on
-Linux: find a value such as health, change or freeze it and, later, find the code that
+Linux: find a value such as health, change or freeze it, and find the code that
 writes it. It is written in Rust.
 
 - **Open source.** All of it, under the MIT licence.
@@ -22,6 +22,12 @@ writes it. It is written in Rust.
 
 *Screenshot, with a test program running in Proton. Scan on the left, results in
 the middle, the address table below. Entries that Stopar cannot use say why.*
+
+![The memory view: disassembly with jump arrows and marks at the instructions that work with the health, its bytes below, the list of these instructions and the registers on the right](docs/screens/02-memory.png)
+
+*Screenshot, with the test program in Proton. The two instructions that use the
+health, found while the program ran. The offset 1A0 of the selected one leads
+straight to pointer paths.*
 
 ![Pointer paths: a guide on the left with the steps that are done, paths sorted by stability on the right, and the selected path step by step below](docs/screens/03-pointer-scan.png)
 
@@ -42,13 +48,6 @@ health as a float and as a whole number.*
 Everything works from the keyboard: `Ctrl K` lists all commands. More pictures are
 in [docs/screens](docs/screens).
 
-### Planned views
-
-![Design of the memory view: disassembly, instructions that write an address, registers, a script and a hex view](design/png/02-memory-1440x900.png)
-
-*Design with sample data, not a screenshot. The code that writes a value, next to
-the script that changes it.*
-
 ## Build and run
 
 You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101, a C compiler,
@@ -58,6 +57,7 @@ You need Linux on x86-64, a graphics card with Vulkan, Rust 1.101, a C compiler,
 tried.
 
 ```sh
+cargo build --release                                # the window and its helper
 cargo run --release                                  # the window
 cargo run --release -- my-table.CT                   # with a table
 cargo run --release -p stopar --example test_game    # a test program to try it on
@@ -73,7 +73,7 @@ them it runs on.
 
 ## Status and roadmap
 
-Steps 1 to 4 are done, except for a check of the window on Wayland.
+Steps 1 to 5 are done, except for a check of the window on Wayland.
 
 What works:
 
@@ -92,7 +92,16 @@ What works:
   (`Ctrl B`). Stopar tries longer and longer paths by itself; the number and size of
   offsets, negative ones and the module can also be set. Stopar notices when the game
   runs again, suggests which address is the value, because most paths lead there, and
-  removes the paths that do not. The paths stay on the disk for the next time.
+  removes the paths that do not. The paths stay on the disk for the next time. An
+  instruction found with `F5` or `F6` gives the exact last offset.
+- **What writes, what accesses:** `F6` and `F5` list the instructions that work with a
+  value, how often, and the registers at the last hit. The game is not stopped, and
+  threads that start later are watched too. Where the instruction is not certain, the
+  window says so.
+- **Memory view:** disassembly for 64-bit and 32-bit code with names from the table,
+  bytes with text and values, live, with a way back and forward. Bytes can be edited
+  and undone. Code is changed by the helper while the game stands still, and is put
+  back when Stopar ends.
 - **`.CT` files:** an edit changes only the bytes of that value. Scripts and
   anything unknown stay in the file. A table without edits is saved byte for byte.
 - **Results:** live values as several types side by side, a filter, and a list that
@@ -113,8 +122,12 @@ It also checks these things on small programs built for the purpose, 64-bit and
 - frozen values are released when Stopar is killed
 - reading and writing memory, and listing ELF and Windows modules
 - finding the game process behind a launcher (Wine and Proton)
-- a hardware watchpoint that reports the writing instruction without stopping
-  the program
+- finding what writes and accesses a value: the right instructions and exact counts
+  for several threads, also short-lived ones, block copies and calls; the watchpoints
+  are gone after `kill -9` of Stopar
+- the disassembler, also against `objdump` on the test programs and the C library, and
+  on random bytes
+- changing code and taking it back
 - a simple code hook, and restoring the original bytes
 - the program keeps running after Stopar's processes are killed mid-operation
 - the helper gives up root and refuses protected processes (native and Wine, the
@@ -164,6 +177,21 @@ RAM is limited to 2 GiB and to a quarter of what is free; with less of it, long 
 are left out and the window says so. To repeat it:
 `cargo run --release -p stopar-app --example pointer_bench`.
 
+### Cost of watching a value
+
+| Writes a second | Speed of the program while watched | Part of the time watched |
+|---|---|---|
+| 1044 million | 98.8 % (98.2–98.8) | 1.5 % |
+| 1 million | 98.8 % (98.8–99.0) | 2.6 % |
+| 10 thousand | 99.0 % (98.9–99.0) | all |
+| 1 thousand | 99.9 % (99.8–99.9) | all |
+
+Median of 7 runs with the lowest and highest, on the same computer, for one native
+thread that computes at full speed. Each access costs the game about a microsecond.
+Above about 10,000 a second, Stopar watches only a part of the time and says that the
+counts are not complete. To repeat it:
+`cargo run --release -p stopar-app --example watch_bench`.
+
 Version 1 is planned in this order:
 
 1. ~~Test programs, access to game memory, and checks of watchpoints and code
@@ -171,7 +199,7 @@ Version 1 is planned in this order:
 2. ~~Value scan, filter for values that change on their own, snapshot comparison~~
 3. ~~Main window, address table, freezing values, `.CT` files~~
 4. ~~Pointer scan, checks of paths after a restart~~
-5. Disassembler, hex view, "find what writes" and "find what accesses"
+5. ~~Disassembler, hex view, "find what writes" and "find what accesses"~~
 6. Auto Assembler scripts, code injection, speedhack
 7. Lua scripts from tables, in a sandbox
 8. Basic windows created by those scripts
@@ -186,14 +214,14 @@ The full plan is in [SPEC.md](SPEC.md).
 
 ```mermaid
 flowchart TD
-    %% Lua, assembler and speedhack are planned.
+    %% Lua, Auto Assembler and speedhack are planned.
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
     app --> table[".CT tables"]
     app --> asm["Disassembler, Auto Assembler"]
     app --> inject["Code injection, speedhack"]
-    app --> target["Processes and memory"]
+    app --> target["Processes, memory, watchpoints"]
     inject -- "always, for ptrace" --> helper["Helper process"]
     target -. "opens memory if access is denied" .-> helper
 ```
@@ -201,7 +229,7 @@ flowchart TD
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-Lua, the assembler and the speedhack are planned. The window uses, and
+Lua, the Auto Assembler and the speedhack are planned. The window uses, and
 scripts will use, the same commands. Each write is recorded with the original
 bytes, so that it can be undone.
 
@@ -228,6 +256,10 @@ Rules for version 1; those about scripts and the speedhack are plans:
   to files or the network. Code that a script injects into the game is outside
   that sandbox and can do anything your account can, so only open tables from
   people you trust.
+- **Watching a value needs the processor.** It has 4 watchpoints of 8 bytes, and a value
+  that is not aligned takes more of them. They do not exist in many virtual machines,
+  and a system with `perf_event_paranoid` above 2 forbids them; Stopar says so and does
+  not change the setting. Writes that the kernel makes for the game are not seen.
 - **Some games are out of reach.** The speedhack will not affect games that read
   the CPU's time counter directly or take their time from a server.
 

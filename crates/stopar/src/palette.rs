@@ -8,14 +8,14 @@ use crate::{
     results::Which,
     theme::*,
     widgets::*,
-    window::{Main, Subject},
+    window::{Main, Subject, View},
 };
 use gpui_kit::{
     component::input::{InputEvent, InputState},
     prelude::*,
     *,
 };
-use stopar_app::{Command, Fields, Reply, ValueKind, core::Kind};
+use stopar_app::{Command, Fields, Reply, ValueKind, WatchState, Watching, core::Kind};
 
 const ROW_HEIGHT: f32 = 34.;
 const SHOWN: usize = 9;
@@ -41,6 +41,7 @@ struct Item {
 #[derive(Clone, Copy)]
 enum Does {
     GoTo,
+    GoToCode,
     Act(fn(&mut Main, &mut Window, &mut Context<Main>)),
 }
 
@@ -150,6 +151,26 @@ impl Main {
         add(idle && subject, "Find pointer paths to the selected address", "Pointers", "Ctrl B", |t, w, cx| {
             t.find_paths(w, cx);
         });
+        let running = attached && !self.at_start();
+        let watchable = running && (subject || self.view == View::Memory);
+        add(watchable, "Find what writes to the selected address", "Memory", "F6", |t, w, cx| {
+            t.find_access(Watching::Write, w, cx);
+        });
+        add(watchable, "Find what accesses the selected address", "Memory", "F5", |t, w, cx| {
+            t.find_access(Watching::ReadWrite, w, cx);
+        });
+        let elsewhere = self.view != View::Memory;
+        add(running && subject && elsewhere, "Show the selected address in memory", "Memory", "Ctrl M", |t, w, cx| {
+            t.show_subject(w, cx);
+        });
+        let memory = running && !elsewhere;
+        add(memory, "Edit the selected bytes", "Memory", "Ctrl E", |t, w, cx| t.edit_bytes(w, cx));
+        add(memory && self.can_go(true), "Back to the previous place", "Memory", "Alt ←", |t, _, cx| {
+            t.go_back(true, cx)
+        });
+        add(memory && self.can_go(false), "Forward again", "Memory", "Alt →", |t, _, cx| t.go_back(false, cx));
+        let search = self.memory.hits.current().is_some_and(|w| w.state == WatchState::Running);
+        add(search, "Stop searching for what works with the address", "Memory", "", |t, w, cx| t.stop_watch(w, cx));
         let paths = self.paths.info.as_ref();
         add(paths.is_some_and(|p| p.left > 0), "Add the best pointer path to the table", "Pointers", "", |t, w, cx| {
             t.use_best_path(w, cx);
@@ -169,6 +190,7 @@ impl Main {
         add(!self.at_start(), "Go to address table", "Window", "Alt 3", |_, w, cx| {
             w.dispatch_action(Box::new(FocusTable), cx);
         });
+        add(!self.at_start(), "Go to memory", "Window", "Alt 5", |t, w, cx| t.show_memory(w, cx));
         add(!self.at_start(), "Go to pointers", "Window", "Alt 4", |t, w, cx| t.show_pointers(w, cx));
         add(true, "Quit", "Window", "Ctrl Q", |t, w, cx| t.quit(w, cx));
         out
@@ -183,9 +205,11 @@ impl Main {
         if self.status.is_some() && looks_like_address(&text) {
             let item =
                 Item { label: format!("Go to address {text}").into(), group: "Memory", keys: "", does: Does::GoTo };
+            let code = Item { label: format!("Show code at {text}").into(), does: Does::GoToCode, ..item.clone() };
             // A word such as "add" is also a hexadecimal number.
             let at = if text.bytes().any(|b| b.is_ascii_digit()) { 0 } else { items.len() };
             items.insert(at, item);
+            items.insert(at + 1, code);
         }
         let Some(Modal::Palette(palette)) = &mut self.modal else { return };
         palette.list.reset();
@@ -205,7 +229,12 @@ impl Main {
         }
         match item.does {
             Does::Act(act) => act(self, window, cx),
+            Does::GoTo if self.view == View::Memory => self.go_to_typed(text, true, window, cx),
             Does::GoTo => self.go_to(text, window, cx),
+            Does::GoToCode => {
+                self.go_to_typed(text, false, window, cx);
+                self.show_memory(window, cx);
+            }
         }
     }
 

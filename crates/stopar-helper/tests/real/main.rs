@@ -96,6 +96,7 @@ fn trials() -> Vec<Trial> {
         each("memory_shows_code_and_bytes", &None, watch::shows_memory);
         each("memory_changes_code", if proton { &None } else { &unshare }, watch::changes_code);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
+            each("watch_many_threads", &perf, watch::many_threads);
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);
         }
         if kind.bits == 64 {

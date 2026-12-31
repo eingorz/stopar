@@ -71,7 +71,11 @@ impl Main {
                 }
             })
             .child(icon("chevron-down").text_color(rgb(TEXT_3)));
-        let views = [(View::Scan, "Scan", "crosshair"), (View::Pointers, "Pointers", "route")];
+        let views = [
+            (View::Scan, "Scan", "crosshair"),
+            (View::Memory, "Memory", "binary"),
+            (View::Pointers, "Pointers", "route"),
+        ];
         let views = views.map(|(view, label, name)| {
             let on = self.view == view;
             row()
@@ -89,6 +93,7 @@ impl Main {
                 .when(self.tab(), |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
                 .on_click(cx.listener(move |this, _, window, cx| match view {
                     View::Scan => this.show_scan(window, cx),
+                    View::Memory => this.show_memory(window, cx),
                     View::Pointers => this.show_pointers(window, cx),
                 }))
                 .child(icon(name).text_color(rgb(if on { TEXT } else { TEXT_2 })))
@@ -177,6 +182,8 @@ impl Main {
             &[("↑ ↓", "Select"), ("Tab", "Next"), ("Enter", "Open"), ("Ctrl K", "Commands")]
         } else if self.editing.is_some() {
             &[("Enter", "Write value"), ("Esc", "Cancel")]
+        } else if self.view == View::Memory {
+            self.memory_keys(window)
         } else if self.view == View::Pointers {
             self.path_keys(window)
         } else if self.results.focus.is_focused(window) {
@@ -210,6 +217,10 @@ impl Main {
     fn summary(&self, _: &mut Context<Self>) -> String {
         if self.view == View::Pointers {
             return self.path_summary();
+        }
+        if self.view == View::Memory {
+            let running = self.status.as_ref().is_some_and(|s| s.running);
+            return if running { "Reading live".into() } else { "The game does not run".into() };
         }
         if self.status.is_none() {
             return String::new();
@@ -306,6 +317,14 @@ impl Main {
                 (RELATIONS.iter().map(|(_, label)| (*label).into()).collect(), now)
             }
             MenuOf::PathSearch | MenuOf::PathDepth | MenuOf::PathOffset | MenuOf::PathModules => self.path_menu(of),
+            MenuOf::HexColumns => {
+                let now = crate::hex::COLUMNS.iter().position(|(kind, _)| *kind == self.memory.hex.columns);
+                (crate::hex::COLUMNS.iter().map(|(_, name)| (*name).into()).collect(), now.unwrap_or(0))
+            }
+            MenuOf::Watches => {
+                let hits = &self.memory.hits;
+                (hits.all.iter().map(|w| crate::hits::title(w).into()).collect(), hits.position())
+            }
             MenuOf::Columns => (NUMBERS[..6].iter().map(|n| (*n).into()).collect(), usize::MAX),
             MenuOf::EntryType | MenuOf::EntryGroup => match &self.modal {
                 Some(Modal::Entry(entry)) if of == MenuOf::EntryType => {
@@ -341,6 +360,8 @@ impl Main {
             MenuOf::PathSearch | MenuOf::PathDepth | MenuOf::PathOffset | MenuOf::PathModules => {
                 self.choose_path_option(of, index);
             }
+            MenuOf::HexColumns => self.memory.hex.columns = crate::hex::COLUMNS[index].0,
+            MenuOf::Watches => self.memory.hits.show(index),
             MenuOf::Columns => {
                 let name = NUMBERS[index];
                 match self.settings.columns.iter().position(|c| c == name) {
@@ -507,18 +528,28 @@ impl Main {
 
     /// The menu of columns under its own button.
     pub fn columns_button(&self, cx: &mut Context<Self>) -> Div {
+        self.menu_button("columns", "Types", MenuOf::Columns, cx)
+    }
+
+    pub fn menu_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        of: MenuOf,
+        cx: &mut Context<Self>,
+    ) -> Div {
         column()
             .relative()
             .child(
-                Button::new("columns", "Types")
+                Button::new(id, label)
                     .ghost()
                     .small()
                     .icon("chevron-down")
                     .tab(self.tab())
-                    .build(cx.listener(|this, _, window, cx| this.toggle_menu(MenuOf::Columns, window, cx)))
+                    .build(cx.listener(move |this, _, window, cx| this.toggle_menu(of, window, cx)))
                     .flex_row_reverse(),
             )
-            .children(self.menu(MenuOf::Columns, cx))
+            .children(self.menu(of, cx))
     }
 
     pub fn run_simple(&mut self, command: Command, window: &Window, cx: &mut Context<Self>) {

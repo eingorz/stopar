@@ -155,6 +155,32 @@ pub fn finds_instructions(kind: Kind) -> Outcome {
     runs(&u.rig)
 }
 
+/// Games have hundreds of threads. All watchpoints at once must still open quickly and miss nothing.
+pub fn many_threads(kind: Kind) -> Outcome {
+    let _turn = Turn::take();
+    let mut u = User::start_with(kind, &["--crowd=300"], None)?;
+    let threads = std::fs::read_dir(format!("/proc/{}/task", u.rig.pid))?.count();
+    ensure!(threads > 300, "{threads} threads");
+    let value = u.rig.addr("poked");
+    let started = Instant::now();
+    let id = u.watch(value, 4, Watching::Write)?;
+    for i in 1..4 {
+        u.watch(value + 4 * i, 4, Watching::Write)?;
+    }
+    let opened = started.elapsed();
+    u.poke()?;
+    let info = u.watched(id)?;
+    let store = u.rig.addr("poke_write");
+    ensure!(row(&info, store)?.count == WRITES && !info.incomplete, "{info:?}");
+    let started = Instant::now();
+    u.run(Command::NewTable)?;
+    u.session = Session::new(config(&format!("many-{}", u.rig.id)));
+    let closed = started.elapsed();
+    eprintln!("{threads} threads: 4 watchpoints opened in {opened:.0?}, closed in {closed:.0?}");
+    ensure!(opened < Duration::from_secs(5) && closed < Duration::from_secs(5), "{opened:?}, {closed:?}");
+    runs(&u.rig)
+}
+
 /// Rounds of the busy thread in a second.
 fn speed(rig: &Rig) -> Result<f64, Failed> {
     let (start, before) = (Instant::now(), rig.mem.read_u64(rig.addr("hot_ticks"))?);

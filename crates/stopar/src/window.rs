@@ -5,6 +5,7 @@ use crate::{
     dialogs::Modal,
     form::{self, How, Mode},
     list::ListView,
+    memory::{MemoryView, Step},
     pointers::Paths,
     theme::*,
     widgets::*,
@@ -22,8 +23,9 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_app::{
-    Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key, Origin, PathRow,
-    PathsInfo, Reply, ResultRow, ScanInfo, Settings, Status, TableInfo, Undone, ValueKind, Worker,
+    BytesView, CodeView, Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key,
+    Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, Status, TableInfo, Undone, ValueKind, WatchInfo,
+    Watching, Worker,
     core::{Kind, Relation, ValueType},
 };
 
@@ -68,12 +70,15 @@ pub enum MenuOf {
     PathDepth,
     PathOffset,
     PathModules,
+    HexColumns,
+    Watches,
 }
 
 /// What fills the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     Scan,
+    Memory,
     Pointers,
 }
 
@@ -106,6 +111,7 @@ pub struct Main {
     pub password_missing: Option<SharedString>,
 
     pub view: View,
+    pub memory: MemoryView,
     pub paths: Paths,
     /// The job that runs or ran last works on paths.
     pub paths_job: bool,
@@ -155,6 +161,8 @@ struct Wants {
     keys: Vec<Key>,
     detail: Option<(u64, ValueKind)>,
     paths: (usize, usize),
+    code: Option<(u64, usize, usize)>,
+    bytes: Option<(u64, usize)>,
 }
 
 struct Got {
@@ -167,6 +175,9 @@ struct Got {
     detail: Option<Inspected>,
     paths: Option<PathsInfo>,
     path_rows: (usize, Vec<PathRow>),
+    code: Option<CodeView>,
+    bytes: Option<BytesView>,
+    watches: Vec<WatchInfo>,
 }
 
 pub fn ask(worker: &Worker, command: Command) -> impl Future<Output = Result<Reply, Error>> + use<> {
@@ -207,7 +218,20 @@ async fn read(worker: &Worker, wants: Wants) -> Got {
     } else {
         Vec::new()
     };
+    let code = match wants.code {
+        Some((addr, before, after)) => {
+            get!(Command::Disassemble { addr, before, after }, Reply::Code(view) => Some(view), None)
+        }
+        None => None,
+    };
+    let bytes = match wants.bytes {
+        Some((addr, len)) => get!(Command::ViewMemory { addr, len }, Reply::Memory(view) => Some(view), None),
+        None => None,
+    };
     Got {
+        code,
+        bytes,
+        watches: get!(Command::Watches, Reply::Watches(all) => all, Vec::new()),
         // The state comes last, so that rows never belong to a newer version than it says.
         table: get!(Command::TableInfo, Reply::Table(t) => Some(t), None),
         job: get!(Command::JobStatus, Reply::Job(j) => j, JobState::Idle),
@@ -229,6 +253,7 @@ impl Main {
         cx: &mut Context<Self>,
     ) -> Self {
         let config = Config {
+            helper: helper(),
             disk_limit: settings.disk_limit_gb << 30,
             freeze_interval: Duration::from_millis(settings.freeze_interval_ms),
             ..Config::default()
@@ -279,6 +304,7 @@ impl Main {
             processes_asked: None,
             password_missing: stopar_app::password_available().err().map(|e| e.to_string().into()),
             view: View::Scan,
+            memory: MemoryView::new(window, cx),
             paths: Paths::new(window, cx),
             paths_job: false,
             mode: Mode::Value,
@@ -366,9 +392,16 @@ impl Main {
         // Only what the view shows has to be read.
         if self.view == View::Pointers {
             let rows = if self.path_candidates() { (start, end - start) } else { (0, 0) };
-            return Wants { rows, keys: Vec::new(), detail: None, paths: self.paths.wants(AROUND) };
+            let paths = self.paths.wants(AROUND);
+            return Wants { rows, keys: Vec::new(), detail: None, paths, code: None, bytes: None };
         }
-        Wants { rows: (start, end - start), keys, detail: self.subject_address(), paths: (0, 0) }
+        if self.view == View::Memory {
+            let (code, bytes) = (self.memory.code.wants(), self.memory.hex.wants());
+            // The entries give names to addresses.
+            return Wants { rows: (0, 0), keys, detail: None, paths: (0, 0), code, bytes };
+        }
+        let detail = self.subject_address();
+        Wants { rows: (start, end - start), keys, detail, paths: (0, 0), code: None, bytes: None }
     }
 
     fn accept(&mut self, got: Got, window: &mut Window, cx: &mut Context<Self>) {
@@ -401,6 +434,7 @@ impl Main {
         self.info = got.info;
         self.job = got.job;
         self.accept_paths(got.paths, got.path_rows);
+        changed |= self.accept_memory(got.code, got.bytes, got.watches, window, cx);
         if table_changed {
             self.table_changed();
             changed = true;
@@ -436,6 +470,24 @@ impl Main {
         if changed {
             cx.notify();
         }
+    }
+
+    fn accept_memory(
+        &mut self,
+        code: Option<CodeView>,
+        bytes: Option<BytesView>,
+        watches: Vec<WatchInfo>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (hits, first) = self.memory.hits.accept(watches);
+        let code = self.memory.code.accept(code);
+        let bytes = self.memory.hex.accept(bytes);
+        if let Some(addr) = first.filter(|_| self.view == View::Memory) {
+            self.show_code(addr, window, cx);
+        }
+        self.show_addresses(window, cx);
+        self.view == View::Memory && (hits || code || bytes)
     }
 
     /// When the focused element disappears, shortcuts would stop working.
@@ -734,9 +786,16 @@ impl Main {
             Some(_) => return None,
             None => {}
         }
-        [&mut self.results, &mut self.entries, &mut self.recent, &mut self.games, &mut self.paths.list]
-            .into_iter()
-            .find(|list| list.focus.is_focused(window))
+        [
+            &mut self.results,
+            &mut self.entries,
+            &mut self.recent,
+            &mut self.games,
+            &mut self.paths.list,
+            &mut self.memory.hits.list,
+        ]
+        .into_iter()
+        .find(|list| list.focus.is_focused(window))
     }
 
     fn move_cursor(&mut self, window: &mut Window, cx: &mut Context<Self>, step: impl FnOnce(&mut ListView)) {
@@ -751,7 +810,10 @@ impl Main {
 
     /// The detail follows the cursor.
     pub fn cursor_moved(&mut self, window: &Window) {
-        if self.modal.is_some() || self.view == View::Pointers {
+        if self.modal.is_none() && self.view == View::Memory {
+            self.memory.hits.moved();
+        }
+        if self.modal.is_some() || self.view != View::Scan {
             return;
         }
         if self.results.focus.is_focused(window) {
@@ -808,6 +870,7 @@ impl Main {
     pub fn focus_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.view {
             View::Scan => self.focus_scan(window, cx),
+            View::Memory => self.focus_memory(window, cx),
             View::Pointers => self.focus_paths(window, cx),
         }
     }
@@ -856,6 +919,8 @@ impl Main {
             self.finish_editing(window, cx);
         } else if self.view == View::Pointers && !self.at_start() {
             self.confirm_paths(window, cx);
+        } else if self.view == View::Memory && !self.at_start() {
+            self.confirm_memory(window, cx);
         } else if self.results.focus.is_focused(window) {
             self.add_results(window, cx);
         } else if self.entries.focus.is_focused(window) {
@@ -901,6 +966,9 @@ impl Main {
         if self.view == View::Pointers {
             return self.pointers_view(narrow, window, cx).into_any_element();
         }
+        if self.view == View::Memory {
+            return self.memory_view(narrow, window, cx).into_any_element();
+        }
         let low = size.height < LOW;
         // Proportions of the grid in the design.
         let top = match (narrow, low, self.mode) {
@@ -930,6 +998,12 @@ impl Main {
             .when(!narrow, |this| this.child(self.detail_panel(cx).w(px(312.)).flex_shrink_0()))
             .into_any_element()
     }
+}
+
+/// The helper for games that need no password: the one built together with this program, or the installed one.
+fn helper() -> PathBuf {
+    let own = std::env::current_exe().ok().map(|path| path.with_file_name("stopar-helper"));
+    own.filter(|path| path.is_file()).unwrap_or(Config::default().helper)
 }
 
 /// Space around the frame that some desktops use for a shadow.
@@ -1008,17 +1082,35 @@ impl Render for Main {
             .on_action(cx.listener(Self::undo_last))
             .on_action(cx.listener(|this, _: &Next, window, cx| this.next(true, window, cx)))
             .on_action(cx.listener(|this, _: &Previous, window, cx| this.next(false, window, cx)))
-            .on_action(cx.listener(|this, _: &Up, window, cx| this.move_cursor(window, cx, |l| l.step(-1, false))))
-            .on_action(cx.listener(|this, _: &Down, window, cx| this.move_cursor(window, cx, |l| l.step(1, false))))
-            .on_action(cx.listener(|this, _: &ExtendUp, window, cx| this.move_cursor(window, cx, |l| l.step(-1, true))))
-            .on_action(
-                cx.listener(|this, _: &ExtendDown, window, cx| this.move_cursor(window, cx, |l| l.step(1, true))),
-            )
+            .on_action(cx.listener(|this, _: &Up, window, cx| {
+                if !this.move_in_memory(Step::Rows(-1), false, window, cx) {
+                    this.move_cursor(window, cx, |l| l.step(-1, false));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Down, window, cx| {
+                if !this.move_in_memory(Step::Rows(1), false, window, cx) {
+                    this.move_cursor(window, cx, |l| l.step(1, false));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExtendUp, window, cx| {
+                if !this.move_in_memory(Step::Rows(-1), true, window, cx) {
+                    this.move_cursor(window, cx, |l| l.step(-1, true));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExtendDown, window, cx| {
+                if !this.move_in_memory(Step::Rows(1), true, window, cx) {
+                    this.move_cursor(window, cx, |l| l.step(1, true));
+                }
+            }))
             .on_action(cx.listener(|this, _: &PageUp, window, cx| {
-                this.move_cursor(window, cx, |l| l.step(-l.page_rows(), false));
+                if !this.move_in_memory(Step::Pages(-1), false, window, cx) {
+                    this.move_cursor(window, cx, |l| l.step(-l.page_rows(), false));
+                }
             }))
             .on_action(cx.listener(|this, _: &PageDown, window, cx| {
-                this.move_cursor(window, cx, |l| l.step(l.page_rows(), false));
+                if !this.move_in_memory(Step::Pages(1), false, window, cx) {
+                    this.move_cursor(window, cx, |l| l.step(l.page_rows(), false));
+                }
             }))
             .on_action(cx.listener(|this, _: &First, window, cx| this.move_cursor(window, cx, |l| l.select(0, false))))
             .on_action(cx.listener(|this, _: &Last, window, cx| {
@@ -1047,14 +1139,42 @@ impl Render for Main {
                     this.show_pointers(window, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &FocusMemory, window, cx| {
+                if this.tab() {
+                    this.show_memory(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ShowMemory, window, cx| this.show_subject(window, cx)))
+            .on_action(cx.listener(|this, _: &Back, _, cx| this.go_back(true, cx)))
+            .on_action(cx.listener(|this, _: &Forward, _, cx| this.go_back(false, cx)))
+            .on_action(cx.listener(|this, _: &GoTo, window, cx| this.focus_address(window, cx)))
+            .on_action(cx.listener(|this, _: &EditBytes, window, cx| this.edit_bytes(window, cx)))
+            .on_action(cx.listener(|this, _: &FindWrites, window, cx| {
+                this.find_access(Watching::Write, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindAccesses, window, cx| {
+                this.find_access(Watching::ReadWrite, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &AddGroup, window, cx| this.add_group(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFreeze, window, cx| this.toggle_freeze(window, cx)))
             .on_action(cx.listener(|this, _: &EditValue, window, cx| this.edit_value(window, cx)))
             .on_action(cx.listener(|this, _: &EditEntry, window, cx| this.edit_entry(window, cx)))
             .on_action(cx.listener(|this, _: &Remove, window, cx| this.remove_entry(window, cx)))
-            .on_action(cx.listener(|this, _: &Collapse, window, cx| this.fold(true, window, cx)))
-            .on_action(cx.listener(|this, _: &Expand, window, cx| this.fold(false, window, cx)))
-            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_address(cx)))
+            .on_action(cx.listener(|this, _: &Collapse, window, cx| {
+                if !this.move_in_memory(Step::Cells(-1), false, window, cx) {
+                    this.fold(true, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Expand, window, cx| {
+                if !this.move_in_memory(Step::Cells(1), false, window, cx) {
+                    this.fold(false, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Copy, window, cx| {
+                if !this.copy_memory(window, cx) {
+                    this.copy_address(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &FocusScan, window, cx| {
                 if this.tab() {
                     this.show_scan(window, cx);
@@ -1079,7 +1199,9 @@ impl Render for Main {
                 }
             }))
             .on_action(cx.listener(|this, _: &Filter, window, cx| {
-                if this.tab() && !this.at_start() {
+                if this.view == View::Memory && this.tab() {
+                    this.focus_address(window, cx);
+                } else if this.tab() && !this.at_start() {
                     let filter = if this.view == View::Pointers { &this.paths.filter } else { &this.filter };
                     filter.clone().update(cx, |input, cx| input.focus(window, cx));
                 }
