@@ -17,3 +17,14 @@ mlua.workspace = true
 seccompiler.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+libtest-mimic.workspace = true
+
+[[test]]
+name = "sandbox"
+harness = false
+
+[[test]]
+name = "scripts"
+harness = false

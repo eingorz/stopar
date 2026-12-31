@@ -3,9 +3,10 @@
 > [!IMPORTANT]
 > **Early development.** Stopar can find, change and freeze values, find the code
 > that writes them and pointer paths that last over restarts, edit `.CT` tables, run
-> their Auto Assembler scripts, and make a game faster or slower. Lua does not exist yet.
-> It has only been tried on a small test program, not on a real game, and there are no
-> packages: you build it from source.
+> their Auto Assembler and Lua scripts, and make a game faster or slower. Windows made by
+> Lua scripts do not exist yet. Almost all of it has only been tried on a small test
+> program; on a real game, only the speed control has, by one person on one computer.
+> There are no packages: you build it from source.
 
 Stopar is a native memory scanner and debugger for single-player games on
 Linux: find a value such as health, change or freeze it, and find the code that
@@ -33,6 +34,16 @@ code, and the health no longer falls.*
 ![The question before a script from a table runs: what it does on the left, its text on the right, a warning, and Keep it off as the default](docs/screens/08-script-consent.png)
 
 *Screenshot. A script from somebody else is shown before it runs for the first time.*
+
+![The question before Lua from a table runs: what the scripts use, what is blocked, their text, a warning, and Open without Lua as the default](docs/screens/08-lua-consent.png)
+
+*Screenshot. Lua from a table runs only after you allow it. What the question does not
+list, the scripts do not get.*
+
+![Lua is running: Stop next to the name of the table, a script turned on by a key, and the output of Lua below the entries](docs/screens/10-lua-2-running.png)
+
+*Screenshot, with the test program in Proton. The script keeps the health above 50, and
+F9 turns on the entry No damage. Stop ends all of that at once.*
 
 ![The speed of the game at 0.25: the dialog under its button in the title bar, with quick choices, a field for another speed, and what the game does with it](docs/screens/09-speed.png)
 
@@ -84,7 +95,7 @@ them it runs on.
 
 ## Status and roadmap
 
-Steps 1 to 6 are done.
+Steps 1 to 7 are done.
 
 What works:
 
@@ -124,7 +135,17 @@ What works:
   not, Stopar says so after three seconds. Waits follow the speed too, so they do not get
   stuck. "Turn off" lets time return to the real one without a jump and then puts the
   original code back. [How it works](SPEC.md#speedhack).
-- **`.CT` files:** an edit changes only the bytes of that value. Lua and
+- **Lua from tables:** the script of the table, `{$lua}` and `luacall` in Auto Assembler,
+  timers, keys, messages, and the usual [functions](SPEC.md#lua-in-v1) for memory,
+  addresses and entries. Lua runs in a process of its own without files, network and
+  other programs. "Stop" also ends a script that is stuck, together with its timers, keys,
+  frozen values and scripts. A function that does not exist here ends the script with its
+  name and line. Windows, menus and Mono are not supported.
+- **Keys of scripts** work in the game under X11. On Wayland they should work in games that
+  run through XWayland, as Proton games usually do, but that has **not been tried**. Letters
+  and digits without Ctrl or Alt work only in the window of Stopar, so that a script cannot
+  read what you type. The window says which case it is.
+- **`.CT` files:** an edit changes only the bytes of that value. Forms and
   anything unknown stay in the file. A table without edits is saved byte for byte.
 - **Results:** live values as several types side by side, a filter, and a list that
   stays quick with millions of rows.
@@ -156,15 +177,23 @@ It also checks these things on small programs built for the purpose, 64-bit and
 - the speed of the game by every clock at 0.25×, 0.5×, 2×, 5× and back at 1×; time that
   never goes back while many threads read it and change the speed; and `kill -9` of Stopar
   and its helper, after which the program goes on at its real pace
+- Lua on the test programs: all types of values, patterns, names, scripts turned on and off,
+  timers, the speed, stopping it in the middle, and `kill -9` of its process and of Stopar
+- the sandbox of Lua from the inside: files, network, programs, bytecode, endless loops,
+  and scripts that take all memory; damaged and random messages from both sides
 - a simple code hook, and restoring the original bytes
 - the program keeps running after Stopar's processes are killed mid-operation
 - the helper gives up root and refuses protected processes (native and Wine, the
   refusals native only; root is simulated in a user namespace)
 
 With the default `ptrace_scope=1`, a Proton program could be opened directly. A
-plain Wine or native program could not, unless Stopar started it. No real game
-has been tested yet. Of 215 scripts in 160 public tables, 171 can be read and
-translated; most of the others need Lua. None of them was run. Tests that cannot run on a machine are listed as ignored,
+plain Wine or native program could not, unless Stopar started it.
+
+The speed control has been used on one real game, Forgive Me Father 2 through Proton, by
+one person on one computer. It worked; nothing was measured. Scanning, pointers, scripts,
+Lua and the rest have not been confirmed on a real game. Of 215 scripts in 160 public tables, 171 can be read and
+translated; most of the others need Lua. Of 442 public tables with Lua from 244 repositories, 78 (18 %)
+only use what Stopar has; many of the others work in part. None of them was run. Tests that cannot run on a machine are listed as ignored,
 with the reason.
 
 ### Scan speed
@@ -229,7 +258,7 @@ Version 1 is planned in this order:
 4. ~~Pointer scan, checks of paths after a restart~~
 5. ~~Disassembler, hex view, "find what writes" and "find what accesses"~~
 6. ~~Auto Assembler scripts, code injection, speedhack~~
-7. Lua scripts from tables, in a sandbox
+7. ~~Lua scripts from tables, in a sandbox~~
 8. Basic windows created by those scripts
 9. A full run on a real Proton game
 
@@ -242,7 +271,6 @@ The full plan is in [SPEC.md](SPEC.md).
 
 ```mermaid
 flowchart TD
-    %% Lua is planned.
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
@@ -257,12 +285,13 @@ flowchart TD
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-Lua is planned. The window uses, and scripts will use, the same commands. Each write is
+The window and Lua scripts use the same commands; the process with Lua cannot reach the game
+or the helper itself. Each write is
 recorded with the original bytes, so that it can be undone.
 
 ## Safety and limits
 
-Rules for version 1; those about Lua are plans:
+Rules for version 1:
 
 - **Made for single-player.** Stopar will not bypass, disable or hide from
   anti-cheat, and there is no Windows kernel driver. If a process has a known
@@ -284,8 +313,13 @@ Rules for version 1; those about Lua are plans:
 - **Table scripts are untrusted.** Stopar shows a script from a table before it is
   turned on for the first time, and again after any change of it. Code that a script
   adds to the game can do anything your account can, so turn on only scripts from
-  people you trust. Lua will also need consent and will have no access to files or the
-  network.
+  people you trust.
+- **Lua asks first.** The question lists what the scripts can do, and Stopar refuses them
+  everything else. The default is to open the table without Lua, and a changed file asks
+  again. If the system does not allow the sandbox (it needs Landlock and seccomp), Lua does
+  not run and Stopar says why.
+- **The sandbox does not cover the game.** A script that may add code to the game can do
+  anything your account can through it. **Nobody independent has checked the sandbox yet.**
 - **Watching a value needs the processor.** It has 4 watchpoints of 8 bytes, and a value
   that is not aligned takes more of them. They do not exist in many virtual machines,
   and a system with `perf_event_paranoid` above 2 forbids them; Stopar says so and does

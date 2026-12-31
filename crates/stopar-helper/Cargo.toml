@@ -20,6 +20,7 @@ stopar-target.workspace = true
 libtest-mimic.workspace = true
 stopar-app.workspace = true
 stopar-asm.workspace = true
+stopar-lua.workspace = true
 stopar-testprogs.workspace = true
 
 [[test]]

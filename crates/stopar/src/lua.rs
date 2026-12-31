@@ -543,6 +543,19 @@ impl Main {
         };
         let (blocked, unsupported) = (missing(true), missing(false));
         let possible = possible(uses);
+        let shown_uses = uses_shown(uses);
+        // Long lists of names take two lines.
+        let of_use = |(_, names): &(_, Vec<String>)| if names.join(", ").len() > 36 { 65. } else { 47. };
+        let list_height = 50.
+            + shown_uses.iter().map(of_use).sum::<f32>()
+            + if possible.is_empty() { 0. } else { 55. + 22. * possible.len() as f32 }
+            + if unsupported.is_empty() { 0. } else { 58. };
+        let blocked_height = if blocked.is_empty() { 60. } else { 80. };
+        let lines = question.scripts.iter().map(|s| s.text.matches('\n').count() + 1).max().unwrap_or(1);
+        let wanted = (lines as f32 * 19. + 60.).max(list_height + blocked_height).max(230.);
+        // Around it are the title bar, and the head and the foot of the dialog.
+        let height = (f32::from(window.viewport_size().height) - 300.).clamp(140., 560.).min(wanted);
+        let is_cut = list_height + blocked_height > height;
         let list = column()
             .id("lua-uses")
             .flex_1()
@@ -550,7 +563,17 @@ impl Main {
             .p(px(12.))
             .gap(px(10.))
             .overflow_y_scroll()
-            .child(small("What the scripts use"))
+            .child(
+                row()
+                    .child(small("What the scripts use"))
+                    .child(space())
+                    // The user must not miss that there is more.
+                    .when(is_cut, |this| {
+                        let all = shown_uses.len() + possible.len();
+                        let text = format!("scroll to see all {all}");
+                        this.child(div().text_size(px(12.)).text_color(rgb(CHANGED)).child(text))
+                    }),
+            )
             .children(uses_shown(uses).iter().map(|(title, all)| column().gap(px(1.)).child(*title).child(names(all))))
             .when(uses_shown(uses).is_empty() && possible.is_empty(), |this| {
                 this.child(div().text_color(rgb(TEXT_2)).child("Nothing in the game"))
@@ -630,15 +653,9 @@ impl Main {
                     .child(step("later-script", "arrow-right", "Next script", Some(shown + 1).filter(|n| *n < count)))
             },
         );
-        let lines = script.text.matches('\n').count() + 1;
         let code = numbered("lua-code", &script.text, colors(&script.text, script.entry.is_some()), &consent.scroll);
         let right =
             column().flex_1().min_w_0().p(px(12.)).gap(px(8.)).child(head).child(div().flex_1().min_h_0().child(code));
-        let height = f32::from(window.viewport_size().height);
-        let wanted = (lines as f32 * 19. + 60.)
-            .max(if unsupported.is_empty() { 120. } else { 175. } + 50. * uses_shown(uses).len() as f32)
-            .max(230.);
-        let height = (height - 330.).clamp(140., 500.).min(wanted);
         let warning = if uses.may(Ability::Code) {
             "Code added to the game is not blocked. It can do anything your account can, so run only tables you trust."
         } else {

@@ -5,6 +5,7 @@
 #[allow(dead_code)]
 mod sandbox;
 
+use libtest_mimic::{Arguments, Trial};
 use std::{
     ffi::CString,
     os::{
@@ -28,6 +29,8 @@ enum End {
     Denied,
     /// The kernel ended the process.
     Killed,
+    /// The sandbox cannot be turned on here.
+    Missing,
 }
 
 fn result(value: i64) -> bool {
@@ -125,7 +128,6 @@ fn attempt(name: &str) -> bool {
 fn run(name: &str) -> End {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
-        .args(["the_child", "--exact", "--test-threads=1"])
         .env(TRY, name)
         .stdin(Stdio::from(OwnedFd::from(theirs)))
         .stdout(Stdio::null())
@@ -137,27 +139,23 @@ fn run(name: &str) -> End {
         (Some(ALLOWED), _) => End::Allowed,
         (Some(DENIED), _) => End::Denied,
         (_, Some(libc::SIGSYS)) => End::Killed,
-        (Some(NO_SANDBOX), _) => panic!("the sandbox cannot be turned on here"),
+        (Some(NO_SANDBOX), _) => End::Missing,
         other => panic!("{name}: {other:?}"),
     }
 }
 
-/// Runs only when another test here starts it.
-#[test]
-fn the_child() {
-    let Ok(name) = std::env::var(TRY) else { return };
+/// The process that turns the sandbox on and tries one thing.
+fn the_child(name: &str) -> ! {
     // SAFETY: ends this process only.
-    let exit = |code| unsafe { libc::_exit(code) };
+    let exit = |code| -> ! { unsafe { libc::_exit(code) } };
     // SAFETY: reads who started this process.
     let parent = unsafe { libc::getppid() };
-    // The harness has its own threads, but Landlock is for the one that asks and the filter for all of them.
     if sandbox::prepare(parent).and_then(|()| sandbox::close()).is_err() {
         exit(NO_SANDBOX);
     }
-    exit(if attempt(&name) { ALLOWED } else { DENIED });
+    exit(if attempt(name) { ALLOWED } else { DENIED });
 }
 
-#[test]
 fn nothing_of_the_system_can_be_reached() {
     assert_eq!(run("nothing"), End::Allowed);
     assert_eq!(run("date"), End::Allowed, "the time zone was read before");
@@ -192,4 +190,21 @@ fn nothing_of_the_system_can_be_reached() {
         assert_eq!(run(name), End::Killed, "{name}");
     }
     assert!(!std::path::Path::new("/tmp/stopar-must-not-exist").exists());
+}
+
+fn main() {
+    if let Ok(name) = std::env::var(TRY) {
+        the_child(&name);
+    }
+    let missing = run("nothing") == End::Missing;
+    let tests: Vec<(&str, fn())> = vec![("nothing_of_the_system_can_be_reached", nothing_of_the_system_can_be_reached)];
+    let trial = |(name, test): (&str, fn())| {
+        let reason = if missing { " [Landlock or seccomp is not available]" } else { "" };
+        let run = move || {
+            test();
+            Ok(())
+        };
+        Trial::test(format!("{name}{reason}"), run).with_ignored_flag(missing)
+    };
+    libtest_mimic::run(&Arguments::from_args(), tests.into_iter().map(trial).collect()).exit();
 }

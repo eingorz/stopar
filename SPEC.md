@@ -31,7 +31,7 @@ The [spike](spikes/gpui/README.md) on this machine runs natively on Wayland and 
 | `stopar-asm` | disassembler (`iced-x86`, MIT), which instruction touched memory, the parser and translation of Auto Assembler |
 | `stopar-table` | `.CT`, lossless edits |
 | `stopar-inject` | the code that changes the speed of time in a game (C, built for 64-bit and 32-bit) and the same computation in Rust; allocation in the target and jumps are in `stopar-helper` |
-| `stopar-lua` | a separate process for scripts from tables, without access to the system |
+| `stopar-lua` | the process with Lua, without access to the system, its protocol, and what is known about functions |
 | `stopar-helper` | a small privileged process with a narrow protocol |
 | `stopar` | UI in GPUI |
 
@@ -98,7 +98,8 @@ Our own parser and translation in `stopar-asm`, 64-bit and 32-bit. What is suppo
 | Addresses | `game.exe+10`, `"my game.exe"+10`, `$process`, `[pointer]+8`, symbols; `+`, `-`, `*` |
 | Instructions | all that `iced-x86` knows except AVX-512; a missing size means 4 bytes, for `push`, `pop`, `call` and `jmp` a pointer; `short`, `near` and `far` |
 
-- **Not supported:** `{$lua}` and `luacall` (step 7), `{$c}`, `createthread`, `include`, `loadlibrary`, `fullaccess`, structures, sections as addresses (`game.exe.text`), functions of modules by name, own commands registered by Lua.
+- **Lua:** `{$lua}`, `luacall` and commands added by `registerAutoAssemblerCommand`, see [Lua](#lua-in-v1).
+- **Not supported:** `{$c}`, `createthread`, `include`, `loadlibrary`, `fullaccess`, structures, sections as addresses (`game.exe.text`), functions of modules by name.
 - **`createthread` was refused on purpose:** two of the 79 tables with scripts use it. A crash of the new thread would end the game, its code could not be taken back, and memory it runs in could never be freed.
 - **Jumps** are as short as they can be. In 64-bit code, one that does not reach becomes 14 bytes. Memory without `near` goes next to the first code the script changes, so 5 bytes are enough.
 - **Checked before anything is written:** the whole script is translated for made-up addresses of its memory. Replaced code has to end where an instruction ends, and jumps back have to lead to the start of one.
@@ -133,7 +134,7 @@ We keep the original file as bytes and remember the ranges that belong to entrie
 
 ## Lua in v1
 
-The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is based on functions called by 100 public tables with Lua:
+The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is based on functions called by 100 public tables with Lua. How they behave follows from the public documentation of Cheat Engine (`celua.txt`):
 
 | Area | Functions |
 |---|---|
@@ -142,9 +143,19 @@ The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is base
 | Process | `openProcess` (also `OpenProcess`), `getProcessIDFromProcessName`, `getOpenedProcessID`, `getProcesslist`, `getAutoAttachList`, `targetIs64Bit` |
 | Table | `getAddressList`, finding a record by description and ID; `Active`, `Value`, `Address`, `CurrentAddress`, `Type`, `OnActivate`, `OnDeactivate` |
 | Actions | `autoAssemble`, `speedhack_setSpeed`, `createTimer`, `createHotkey`, `sleep`, `showMessage`, `messageDialog`, `print`, `getCEVersion` |
+| Smaller ones | `getNameFromAddress`, `getModuleSize`, `inModule`, `AOBScanModuleUnique`, `readByte`, `writeByte`, `autoAssembleCheck`, `registerAutoAssemblerCommand`, `speedhack_getSpeed`, `synchronize`, `processMessages`, `getTickCount`, `printf`, tables of bytes, `bAnd` and the like, `closeCE` (ends only the script) |
 | Older names | `addresslist_*`, `memoryrecord_*`, `timer_*`, `strings_*`, `stringlist_*`, `object_destroy` for the same operations |
 
-**An unsupported call** ends with an error that names the function, the line and the affected entry, for example "`createMenuItem` (line 12): Stopar has no menus from Lua". Only that script stops. Known names are reported right after the table is loaded.
+**An unsupported call** ends with an error that names the function, the line and the affected entry, for example "Table script, line 12: createMenuItem: Stopar has no menus from Lua". Only that script stops. Known names are reported right after the table is loaded.
+
+**Differences from Cheat Engine:**
+- Timers run at most every 10 ms, one after another. A timer whose function fails stops.
+- `openProcess` works only for the game the user has opened. Without one, the user is asked; `getAutoAttachList` only offers the game.
+- `getProcesslist` lists games, not all programs of the user.
+- The speed can be 0.1 to 10, so `speedhack_setSpeed(0)` is an error.
+- `autoAssemble` that replaces the same code again takes the earlier change back first.
+- Keys of entries, drop-down lists, `isKeyPressed` and threads are missing. Colors of entries are left out, and the output says so.
+- **Keys:** X11 passes on only the keys a script asked for, and the game gets them too. On Wayland that covers only windows that run through XWayland; it was not tried. GPUI has no global shortcuts. The portal `GlobalShortcuts` could do more, but it asks the user in a system dialog and lets them choose other keys, so it is not used yet. Letters, digits, space, Enter, Tab and Backspace without Ctrl, Alt or Super work only in the window of Stopar, or a script could read what is typed elsewhere. The number pad is not included in that.
 
 ### Basic windows
 
@@ -165,15 +176,29 @@ Colors, fonts and border styles are ignored, the window looks like Stopar. An un
 
 ### Estimated coverage
 
-Of 100 tables, Lua would run completely in an estimated **56**, without windows in 31. It was counted statically: the script must not call any global function outside the list, and its `<Forms>` must not have a control or event outside the list. Nothing was run, for object methods only a list of known unsupported ones was checked, and Auto Assembler was not assessed, so this is rather an upper estimate. The sample is skewed: 11 repositories, and 71 tables from a single one of them.
+| Sample | Tables with Lua | Lua runs completely | With basic windows too |
+|---|---|---|---|
+| Before step 7: 11 repositories, 71 tables from one | 100 | 30 | 57 |
+| Step 7: 244 repositories, at most 4 tables from each | 442 | **78 (18 %)** | **92 (21 %)** |
 
-**Library:** `mlua` 0.12 (MIT) with bundled Lua 5.3 (MIT). Cheat Engine has Lua 5.3.0 and the libraries `lua53-64.dll` in its repository; I did not verify the version in the latest closed release. Luau has its own sandbox but lacks the 64-bit integers and bitwise operators of 5.3, which scripts working with addresses need. `piccolo` has had no release since June 2024.
+The first sample was skewed by one repository, so earlier estimates were too high. In the second one, 2,337 of 3,599 scripts and blocks (65 %) use only what works, so many of the other tables work in part. The most common missing names are `getMainForm` (125 tables), `createMenuItem` (72), `io` (60), `isKeyPressed` (47), `createForm` (42), Mono (41) and `shellExecute` (36). In 28 tables, all that is missing only changes the look of Cheat Engine.
+
+Nothing was run. A script counts if it calls no global function that is neither on the list nor its own, and sets no property known not to work; the last column also checks controls and events in `<Forms>`. Auto Assembler and other methods of objects were not assessed, so this is rather an upper estimate. The second sample is skewed too: it comes from a search of GitHub for names of Lua functions, which favors larger scripts and leaves out tables from forums. To repeat the count: `cargo run -p stopar-app --example lua_stats -- FOLDER`.
+
+**Library:** `mlua` 0.12.3 (MIT) with bundled Lua 5.3 (MIT); `seccompiler` 0.5 (Apache-2.0 or BSD-3-Clause) and `landlock` 0.4.8 (MIT or Apache-2.0) for the sandbox. Cheat Engine has Lua 5.3.0 and the libraries `lua53-64.dll` in its repository; I did not verify the version in the latest closed release. Luau has its own sandbox but lacks the 64-bit integers and bitwise operators of 5.3, which scripts working with addresses need. `piccolo` has had no release since June 2024.
 
 **Security:** Lua from a table is foreign code.
-- Nothing runs without consent. The prompt shows the code and what the script uses. Consent applies to the exact content of the file; after a change we ask again. The default choice is to open the table without Lua.
-- The script runs in a separate process without files, network and starting of programs (`seccomp`, Landlock). Available are `string`, `table`, `math`, `utf8`, `coroutine`, and from `os` only `clock`, `time`, `date`. `io`, `debug`, `package`, `dofile` and loading of bytecode are missing.
-- The script can be stopped at any time. First through a hook in Lua, and if it does not respond, by ending the process. Memory is limited. Stopping also cancels timers and hotkeys.
-- **What the sandbox does not limit:** writing to the game's memory and Auto Assembler. So a script can crash the game or inject code into it that runs with the user's rights, including access to files and the network. The prompt says this directly; tables should be opened only from people the user trusts.
+- **Nothing runs without consent.** The question shows the code and what the scripts use. Consent applies to the exact content of the file (SHA-256); after a change Stopar asks again. The default choice is to open the table without Lua. Without "Remember", the consent ends with Stopar.
+- **What it covers:** also what the scripts do in the game, `autoAssemble`, `speedhack_setSpeed` and turning on scripts of the table. What cannot be seen in the text (`load`, `_G`) is listed as possible. The list is binding: Stopar checks each call and refuses what was not on it, so a mistake of the analysis cannot give a script more. Only timers run inside the process with Lua; what they do is checked like everything else.
+- **What it does not cover:** starting the helper with a password, opening another game, warnings about anti-cheat, files, other permissions, and a click of the user on another script of the table.
+- **The sandbox** is turned on before the first byte from a table is read. The process keeps one descriptor, the connection to Stopar. Landlock forbids files, TCP and signals to others; `seccomp` allows only system calls for memory that cannot run, time and that connection, and anything else ends the process. If a part cannot be turned on, Lua does not run and Stopar says why.
+- **In Lua,** there are `string`, `table`, `math`, `utf8`, `coroutine`, and from `os` only `clock`, `time`, `date`. `io`, `debug`, `package`, `dofile`, `string.dump` and loading of bytecode are missing.
+- **Limits:** 256 MB for Lua and 768 MB for the process, 10 s of processor time for one run of a script, a timer or a key, 200 timers, 100 hotkeys, 8 MB for a message. A script that ignores the limit of time is ended with its process. The session works for Lua at most half of the time.
+- **The process cannot reach the game or the helper.** It sends requests over a narrow protocol; one that breaks the rules ends it. Its requests become commands with the origin Lua.
+- **Stopping:** the process is killed, so it also works inside one long call. Stopping, closing the table and the end or a crash of Stopar remove timers, hotkeys and frozen values, and scripts turned on by Lua go off with the original bytes back. A speed set by Lua returns to the real one.
+- **Code:** Lua may not write to memory that can run, with one exception. It may change values inside one allocation (`alloc`, not `globalalloc`) of an Auto Assembler script that is on and comes from the open table or from its Lua, if the question showed "Adds code to the game". The question shows that also when a script only writes and the table has a script with memory. **Why this adds no power:** with the same permission, `autoAssemble` may write any bytes to the same place, and the memory was put there by a script the user has allowed. Code of the game, of the speedhack and the gate for Wine stay closed. It is decided at each write, also for frozen values and pointers that move, and ends before the script is turned off, even if its memory stays. The effect of such a command is `Inject`, and it is in the history with the origin Lua.
+- **What the sandbox does not limit:** code added to the game. It runs with the user's rights, including access to files and the network. The question says this directly; tables should be opened only from people the user trusts.
+- **Not checked:** nobody independent has reviewed the sandbox, the protocol, or the exception for memory of scripts.
 
 ## After v1: MCP server
 
@@ -299,7 +324,21 @@ Measured speeds: the lowest and highest median of three runs over all variants (
 - **With scripts:** a script on another function works at the same time. On the same function, whichever comes second is refused with a clear message.
 - **The review of the first part** had twelve findings. All of them are fixed and have tests, except for a memory map that cannot be read after a crash, which we could not bring about.
 
-**Not verified:** a real game, drivers and sound in a native game (only the rule by names is tested), other versions of Wine and of the C library, musl, stack traces that a program makes of a thread inside our code, sleep of the computer, the dialog of the speed on Wayland.
+**Not verified:** measurements on a real game, drivers and sound in a native game (only the rule by names is tested), other versions of Wine and of the C library, musl, stack traces that a program makes of a thread inside our code, sleep of the computer, the dialog of the speed on Wayland.
+
+## Results of step 7
+
+Lua from tables works natively, in Wine and in Proton, 64-bit and 32-bit; `cargo test` runs it on test programs. The way from opening a table over the question, its effect and Stop to an unsupported call was clicked through in Proton, 64-bit; pictures are in [docs/screens](docs/screens).
+
+- **Sandbox:** 27 kinds of access tried from the inside, among them files, network, `io_uring`, starting programs, memory of Stopar and new code. All of them fail, most end the process. When Landlock or `seccomp` is missing, nothing starts.
+- **Scripts that resist:** endless loops, also with `pcall`, in coroutines and inside one search of a text, deep recursion and scripts that take all memory. While they run, the session answers other commands within 0.4 s.
+- **Protocol:** damaged, random, too long and too many messages from both sides end the script and never the session.
+- **`kill -9`** of the process with Lua and of Stopar: the program runs on, the original bytes are back and nothing is held.
+- **Keys** were tried under X11 only (Xvfb), also with a window of another program active.
+
+**Not verified:** Lua on a real game, scripts of others in a running program, keys on Wayland, 32-bit programs in the window, systems without Landlock (only simulated), an independent review.
+
+**First real game:** the speedhack of step 6 was used on Forgive Me Father 2 through Proton by one person on one computer and worked. Nothing was measured, and nothing else was confirmed on it.
 
 ## Order of steps
 
@@ -309,7 +348,7 @@ Measured speeds: the lowest and highest median of three runs over all variants (
 4. **Done:** pointer scan, search for the base address, comparison after a restart.
 5. **Done:** disassembler, hex view, find what writes/accesses, and search for the base address through it.
 6. **Done:** allocation through Wine for 32-bit programs, Auto Assembler, injection, speedhack.
-7. Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
+7. **Done:** Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
 8. Basic Lua windows: reading `<Forms>`, controls and events, tests of closing and of imitating a dialog.
 9. A run through on Forgive Me Father 2, screenshots, README.
 
@@ -321,7 +360,7 @@ Measured speeds: the lowest and highest median of three runs over all variants (
 | Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit; on a real game in step 9 |
 | A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
 | The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
-| Lua does not cover all tables | a clear error, measurement on a larger and more varied sample before step 7 |
+| Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 18 % |
 | Windows look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
 | A script imitates a Stopar dialog | our own title bar, marking and no modal windows |
 | A foreign script gets around the sandbox through the game | a warning in the prompt, the default choice is without Lua |

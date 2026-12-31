@@ -6969,6 +6969,7 @@ dependencies = [
  "serde_json",
  "stopar-app",
  "stopar-asm",
+ "stopar-lua",
  "stopar-target",
  "stopar-testprogs",
 ]
@@ -6986,6 +6987,7 @@ version = "0.0.0"
 dependencies = [
  "landlock",
  "libc",
+ "libtest-mimic",
  "mlua",
  "seccompiler",
  "serde",

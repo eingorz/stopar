@@ -2,7 +2,7 @@
 
 `screens/*.html` are static mockups, `png/` holds their pictures at 1440×900 and 1100×700. `./shots.sh` regenerates everything including the banner (Python, Firefox, ImageMagick; it takes the Lucide icons from the cargo cache after the spike is built). The data is made up. The UI is in English.
 
-Screens 01 to 07 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: dialogs for entries, access and anti-cheat were added in the same style.
+Screens 01 to 08 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: dialogs for entries, access and anti-cheat were added in the same style.
 
 | Screen | What it shows |
 |---|---|
@@ -20,7 +20,9 @@ The memory view differs from its design in these points: the panel with the scri
 
 The speed in the title bar looks as in 01 while it is the real one. Any other speed makes the button amber, and while it is being turned off, the button says how long that takes. Its dialog is not in the designs: it hangs under the button, the window behind it stays bright, and it stays open, so that the effect of a speed can be seen in the values. In windows narrower than 1000 px, the word "Speed" and the number of the process are left out.
 
-The question before a script (08) is made for Auto Assembler for now: it is about one script and not about the whole table, the default is to keep it off, and nothing is listed as blocked, because nothing limits code that is added to the game.
+A single Auto Assembler script has a question like 08 of its own: it is about one script and not about the whole table, the default is to keep it off, and nothing is listed as blocked, because nothing limits code that is added to the game.
+
+The question before Lua (08) differs from its design in these points: adding code comes first, "Blocked" stays in sight below the list, functions that do not work are listed, a script that makes names while it runs has "Also possible" in amber, and the dialog is higher when the list is longer. If it still does not fit, it says to scroll. "Lua running" and "Stop" look as in 01; without permission there is "Lua is off" and "Run". The output of scripts is not in the designs: it lies below the entries of the address table, takes only as much room as it has lines, up to six, and can be hidden. Messages of scripts lie in the lower right corner, with an amber frame and the words "Script window", and below all dialogs.
 
 Everything is in one window with panels that remember their layout. Colors have a fixed meaning: blue is focus, selection, the main action and freezing; amber a change or a warning; red an error and a breakpoint; green a static address and a state that is all right. A selected row in a panel without focus is grey. Below 1240 px the address detail is hidden and search shrinks to an icon.
 

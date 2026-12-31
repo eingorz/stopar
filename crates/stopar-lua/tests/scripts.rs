@@ -1,5 +1,6 @@
 //! Lua in its real process, with a small imitation of Stopar on the other end.
 
+use libtest_mimic::{Arguments, Trial};
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter};
 use std::{
     collections::HashMap,
@@ -163,7 +164,6 @@ impl Host {
     }
 }
 
-#[test]
 fn numbers_and_texts_as_in_cheat_engine() {
     let mut host = Host::start();
     let checks = [
@@ -199,7 +199,6 @@ fn numbers_and_texts_as_in_cheat_engine() {
     }
 }
 
-#[test]
 fn lookups_fail_as_the_script_wants() {
     let mut host = Host::start();
     assert_eq!(host.error("\ngetAddress('nowhere')"), "Table script, line 2: nowhere is not loaded");
@@ -212,7 +211,6 @@ fn lookups_fail_as_the_script_wants() {
     assert_eq!(host.prints(caught), "false\tstring\ttrue");
 }
 
-#[test]
 fn objects_lists_and_older_names() {
     let mut host = Host::start();
     let checks = [
@@ -245,7 +243,6 @@ fn objects_lists_and_older_names() {
     assert_eq!(host.calls.last(), Some(&Call::Set { entry: 3, change: offsets }));
 }
 
-#[test]
 fn what_is_missing_says_so() {
     let mut host = Host::start();
     for (text, expected) in [
@@ -276,7 +273,6 @@ fn what_is_missing_says_so() {
     assert_eq!(host.prints("print(type(createForm), notThere)"), "table\tnil");
 }
 
-#[test]
 fn dangerous_parts_of_lua_are_missing() {
     let mut host = Host::start();
     let checks = [
@@ -302,7 +298,6 @@ fn dangerous_parts_of_lua_are_missing() {
     }
 }
 
-#[test]
 fn scripts_share_what_they_define_and_nothing_with_another_table() {
     let mut host = Host::start();
     host.run("shared = 'x' function helper() return shared end getmetatable('').__index.twice = function(s) return s .. s end")
@@ -313,7 +308,6 @@ fn scripts_share_what_they_define_and_nothing_with_another_table() {
     assert_eq!(other.prints("print(shared, helper, ('').twice)"), "nil\tnil\tnil");
 }
 
-#[test]
 fn events_of_timers() {
     let mut host = Host::start();
     let start = Instant::now();
@@ -341,7 +335,6 @@ fn events_of_timers() {
     assert!(host.problems[0].text.contains("not a function of this script"), "{:?}", host.problems);
 }
 
-#[test]
 fn hotkeys_and_entries_call_back() {
     let mut host = Host::start();
     host.run("k = createHotkey(function(h) print('key', h == k) end, VK_CONTROL, VK_F1)").unwrap();
@@ -373,7 +366,6 @@ fn memory_of(pid: i32) -> u64 {
     line.trim().trim_end_matches(" kB").parse::<u64>().unwrap() << 10
 }
 
-#[test]
 fn memory_has_a_limit() {
     let mut host = Host::start();
     let pid = host.lua.killer().pid();
@@ -395,7 +387,6 @@ fn memory_has_a_limit() {
     }
 }
 
-#[test]
 fn deep_recursion_is_an_error() {
     let mut host = Host::start();
     for text in [
@@ -419,7 +410,6 @@ fn deep_recursion_is_an_error() {
 /// The longest a script may resist: its time, the reserve, and a slow machine.
 const PATIENCE: Duration = Duration::from_secs(40);
 
-#[test]
 fn endless_loops_end() {
     let texts = [
         // Interrupted by Lua, so the process goes on.
@@ -447,7 +437,6 @@ fn endless_loops_end() {
     });
 }
 
-#[test]
 fn one_call_of_c_code_can_be_ended_from_outside() {
     for text in [
         "string.find(string.rep('a', 1e6), '.-.-.-.-b')",
@@ -468,7 +457,6 @@ fn one_call_of_c_code_can_be_ended_from_outside() {
     }
 }
 
-#[test]
 fn it_ends_when_the_other_side_does() {
     let host = Host::start();
     let pid = host.lua.killer().pid();
@@ -487,7 +475,6 @@ fn raw(prepare: impl Fn(&mut Command)) -> (UnixStream, std::process::Child) {
     (ours, command.spawn().unwrap())
 }
 
-#[test]
 fn damaged_messages_end_it() {
     let start = ToLua::Start { forms: Vec::new(), opened: None };
     let long = ((MAX_MESSAGE + 1) as u32).to_le_bytes().to_vec();
@@ -510,7 +497,6 @@ fn damaged_messages_end_it() {
     assert_eq!(child.wait().unwrap().code(), Some(EXIT_PROTOCOL));
 }
 
-#[test]
 fn nothing_runs_without_the_sandbox() {
     // Systems where a part is missing: these calls return an error as on an older kernel.
     for call in [libc::SYS_landlock_create_ruleset, libc::SYS_landlock_restrict_self, libc::SYS_seccomp] {
@@ -533,4 +519,43 @@ fn nothing_runs_without_the_sandbox() {
     }
     assert!(matches!(Process::start(Path::new("/no/such/program")), Err(Error::Io(_))));
     assert!(matches!(Process::start(Path::new("/bin/true")), Err(Error::Ended(_))));
+}
+
+fn main() {
+    // Only a missing sandbox is a reason to skip; any other error has to show up.
+    let missing = match Process::start(Path::new(LUA)) {
+        Err(Error::NoSandbox(why)) => Some(why),
+        _ => None,
+    };
+    let tests: Vec<(&str, fn())> = vec![
+        ("numbers_and_texts_as_in_cheat_engine", numbers_and_texts_as_in_cheat_engine),
+        ("lookups_fail_as_the_script_wants", lookups_fail_as_the_script_wants),
+        ("objects_lists_and_older_names", objects_lists_and_older_names),
+        ("what_is_missing_says_so", what_is_missing_says_so),
+        ("dangerous_parts_of_lua_are_missing", dangerous_parts_of_lua_are_missing),
+        (
+            "scripts_share_what_they_define_and_nothing_with_another_table",
+            scripts_share_what_they_define_and_nothing_with_another_table,
+        ),
+        ("events_of_timers", events_of_timers),
+        ("hotkeys_and_entries_call_back", hotkeys_and_entries_call_back),
+        ("memory_has_a_limit", memory_has_a_limit),
+        ("deep_recursion_is_an_error", deep_recursion_is_an_error),
+        ("endless_loops_end", endless_loops_end),
+        ("one_call_of_c_code_can_be_ended_from_outside", one_call_of_c_code_can_be_ended_from_outside),
+        ("it_ends_when_the_other_side_does", it_ends_when_the_other_side_does),
+        ("damaged_messages_end_it", damaged_messages_end_it),
+        ("nothing_runs_without_the_sandbox", nothing_runs_without_the_sandbox),
+    ];
+    let trial = |(name, test): (&str, fn())| {
+        // What happens without the sandbox can be tried everywhere.
+        let reason = missing.as_ref().filter(|_| name != "nothing_runs_without_the_sandbox");
+        let run = move || {
+            test();
+            Ok(())
+        };
+        let name = reason.map_or(name.to_owned(), |why| format!("{name} [{why}]"));
+        Trial::test(name, run).with_ignored_flag(reason.is_some())
+    };
+    libtest_mimic::run(&Arguments::from_args(), tests.into_iter().map(trial).collect()).exit();
 }

@@ -21,3 +21,6 @@ sudo install -D -o root -g root -m 644 packaging/io.github.eingorz.stopar.policy
   helper without asking.
 
 To remove it, delete both files.
+
+Lua scripts run in `stopar-lua`. Stopar looks for it next to its own program, then at
+`/usr/lib/stopar/stopar-lua`. It needs no rights and no policy.

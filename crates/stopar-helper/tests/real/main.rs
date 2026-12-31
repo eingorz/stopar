@@ -62,6 +62,7 @@ fn trials() -> Vec<Trial> {
     let password = password.then(|| "needs a password, STOPAR_TEST_PKEXEC=1".to_owned());
 
     let root_namespace = root::missing();
+    let sandbox = lua::missing();
 
     let mut trials = Vec::new();
     let mut add = |name: String, reason: Option<String>, run: Box<dyn FnOnce() -> Result<(), Failed> + Send>| {
@@ -110,14 +111,15 @@ fn trials() -> Vec<Trial> {
         each("speed_with_scripts", foreign, speed::with_scripts);
         each("speed_killed_at_any_moment", foreign, speed::killed_at_any_moment);
         each("speed_of_a_silent_program", foreign, speed::of_a_silent_program);
-        each("lua_reads_writes_and_finds", foreign, lua::reads_writes_and_finds);
-        each("lua_works_with_the_table", foreign, lua::works_with_the_table);
-        each("lua_turns_scripts_on", foreign, lua::turns_scripts_on);
-        each("lua_writes_to_memory_of_scripts", foreign, lua::writes_to_memory_of_scripts);
-        each("lua_changes_the_speed", foreign, lua::changes_the_speed);
-        each("lua_asks_first", foreign, lua::asks_first);
-        each("lua_can_be_stopped", foreign, lua::can_be_stopped);
-        each("lua_killed_leaves_nothing", foreign, lua::killed_leaves_nothing);
+        let with_lua = &foreign.clone().or(sandbox.clone());
+        each("lua_reads_writes_and_finds", with_lua, lua::reads_writes_and_finds);
+        each("lua_works_with_the_table", with_lua, lua::works_with_the_table);
+        each("lua_turns_scripts_on", with_lua, lua::turns_scripts_on);
+        each("lua_writes_to_memory_of_scripts", with_lua, lua::writes_to_memory_of_scripts);
+        each("lua_changes_the_speed", with_lua, lua::changes_the_speed);
+        each("lua_asks_first", with_lua, lua::asks_first);
+        each("lua_can_be_stopped", with_lua, lua::can_be_stopped);
+        each("lua_killed_leaves_nothing", with_lua, lua::killed_leaves_nothing);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);

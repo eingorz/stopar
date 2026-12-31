@@ -23,6 +23,14 @@ use stopar_app::{
 };
 use stopar_target::process;
 
+/// Why Lua cannot run here.
+pub fn missing() -> Option<String> {
+    match stopar_lua::client::Process::start(&lua()) {
+        Err(stopar_lua::client::Error::NoSandbox(why)) => Some(format!("no sandbox for Lua: {why}")),
+        _ => None,
+    }
+}
+
 /// Built together with the helper, because all programs of the workspace are.
 fn lua() -> PathBuf {
     let path = Path::new(HELPER).with_file_name("stopar-lua");

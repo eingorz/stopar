@@ -2435,7 +2435,7 @@ mod tests {
         // Two allocations next to each other are still two.
         let places = session.target().unwrap().places.clone();
         places.add_memory(first, &[code..code + 16, code + 16..code + 32]);
-        places.add_memory(second, &[code + 0x100..code + 0x104]);
+        places.add_memory(second, std::slice::from_ref(&(code + 0x100..code + 0x104)));
         let write = |addr| Command::WriteMemory { addr, bytes: vec![1, 0, 0, 0] };
         let all_ways = |addr, key| {
             [

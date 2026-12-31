@@ -217,7 +217,7 @@ pub fn all_or_nothing(kind: Kind) -> Outcome {
     for (bad, expected) in [
         (good.replace("nop\nback", "back"), "replace 1 more byte"),
         (good.replace("jmp back", "jmp back2"), "back2 is not known"),
-        (good.replace("[DISABLE]", "[DISABLE]\n{$lua}\n{$asm}"), "Lua is not supported"),
+        (good.replace("[ENABLE]", "[ENABLE]\n{$lua}\n{$asm}"), "Lua does not run"),
         (good.replace("[ENABLE]", "[ENABLE]\naobscanmodule(x,$process,12 34 56 78 9A BC DE F0 11)"), "was not found"),
         (good.replace("[ENABLE]", "[ENABLE]\naobscanmodule(x,$process,00 00)"), "in more places"),
         (good.replace("[ENABLE]", &format!("[ENABLE]\nassert(0{site:X},8B 02)")), "are different"),
