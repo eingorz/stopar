@@ -161,18 +161,26 @@ impl Main {
         let tab = self.tab();
         let Some(info) = self.memory.hits.current().cloned() else {
             let line = |keys: &'static str, text: &'static str| row().gap(px(8.)).child(kbd(keys)).child(text);
+            // An open script leaves less room.
+            let short = self.script.key.is_some();
             return panel().child(panel_head("What writes and accesses")).child(
                 column()
                     .p(px(12.))
                     .gap(px(10.))
                     .text_color(rgb(TEXT_2))
-                    .child("Select a value in Scan, in the address table, or its bytes in the memory below.")
+                    .child(if short {
+                        "Select a value or its bytes."
+                    } else {
+                        "Select a value in Scan, in the address table, or its bytes in the memory below."
+                    })
                     .child(line("F6", "Find what writes to it"))
                     .child(line("F5", "Find what accesses it"))
-                    .child(
-                        "The game runs on. Stopar lists the instructions that work with the value, which lead to \
-                         the code and to a pointer that lasts.",
-                    ),
+                    .when(!short, |this| {
+                        this.child(
+                            "The game runs on. Stopar lists the instructions that work with the value, which lead to \
+                             the code and to a pointer that lasts.",
+                        )
+                    }),
             );
         };
         let running = info.state == WatchState::Running;
@@ -292,11 +300,22 @@ impl Main {
         let tab = self.tab();
         let _ = window;
         let Some(hit) = self.current_hit().cloned() else {
-            return panel().child(panel_head("Registers")).child(
+            let head = match self.script.key.is_some() {
+                true => {
+                    panel_bar().child(self.side_tab("Registers", false, cx)).child(self.side_tab("Script", true, cx))
+                }
+                false => panel_head("Registers"),
+            };
+            return panel().child(head).child(
                 div().p(px(12.)).text_color(rgb(TEXT_2)).child("They are shown for the last hit of an instruction."),
             );
         };
-        let head = panel_head("Registers")
+        let open = self.script.key.is_some();
+        let head = match open && narrow {
+            true => panel_bar().child(self.side_tab("Registers", false, cx)).child(self.side_tab("Script", true, cx)),
+            false => panel_head("Registers"),
+        };
+        let head = head
             .when(!narrow, |this| this.child(line("after the last hit").text_color(rgb(TEXT_3))))
             .child(space())
             .child(line(format!("thread {}", hit.thread)).flex_shrink_0().text_color(rgb(TEXT_3)));
@@ -360,6 +379,7 @@ impl Main {
             Err(reason) => foot.child(div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(*reason)),
         };
         let list = column().id("registers").min_h_0().overflow_y_scroll().px(px(12.)).py(px(8.)).children(rows);
-        panel().child(head).child(list).child(foot)
+        // With a script open, there is no room for the way to pointers; the shortcut still works.
+        panel().child(head).child(list).when(!open, |this| this.child(foot))
     }
 }

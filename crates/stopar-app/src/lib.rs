@@ -24,7 +24,7 @@ pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, Path
 pub use scan::{Config, FilterInfo, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
 pub use selection::{Rule, Selection};
 pub use settings::Settings;
-pub use stopar_asm::{Bits as CodeBits, Flow, Problem as ScriptProblem, Uses as ScriptUses};
+pub use stopar_asm::{Bits as CodeBits, Flow, Paint, Problem as ScriptProblem, Uses as ScriptUses, paint};
 pub use stopar_core as core;
 pub use stopar_table::{self as cheat_table, Entry, EntryKind, Fields, Key, Style, ValueKind};
 pub use stopar_target::watch::Access as Watching;
@@ -473,6 +473,8 @@ pub struct ScriptInfo {
     pub on: bool,
     /// It has been changed since it was turned on.
     pub changed: bool,
+    /// Code of the game it has replaced.
+    pub places: Vec<u64>,
 }
 
 /// One address in detail.
@@ -1069,6 +1071,7 @@ impl Session {
                     allowed: self.allowed.has(&text),
                     on: on.is_some(),
                     changed: on.is_some_and(|e| e.source != text),
+                    places: on.iter().flat_map(|e| &e.replaced).filter(|r| r.code).map(|r| r.addr).collect(),
                     text,
                 };
                 Ok(Reply::Script(Box::new(info)))
@@ -1083,7 +1086,8 @@ impl Session {
                 let old = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
                 // A script from somebody else stays one, whatever the user changes in it.
                 let own = old.trim().is_empty() || self.allowed.has(&old);
-                self.edit(|t| t.set_script(key, &text))?;
+                let now = self.tick();
+                self.table.edit_script(now, self.written.last().copied(), key, &text)?;
                 self.scripts.failed.remove(&key);
                 if own {
                     self.trust(origin, key);
@@ -1650,6 +1654,34 @@ mod tests {
         }
         let Ok(Reply::Script(info)) = session.execute(Origin::User, Command::Script { key }) else { panic!() };
         assert!(!info.allowed);
+    }
+
+    #[test]
+    fn writing_a_script_is_one_edit() {
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        let mut run = |command| session.execute(Origin::User, command).unwrap();
+        let add = |text: &str| Command::AddScript { parent: None, description: "x".into(), text: text.into() };
+        let Reply::Added(keys) = run(add("a")) else { panic!() };
+        let key = keys[0];
+        let set = |text: &str| Command::SetScript { key, text: text.into() };
+        for text in ["a", "ab", "abc", "abc"] {
+            run(set(text));
+        }
+        run(Command::AddGroup { parent: None, description: "g".into() });
+        run(set("abcd"));
+        run(set("abcde"));
+        let text = |run: &mut dyn FnMut(Command) -> Reply| {
+            run(Command::UndoLast);
+            match run(Command::TableInfo) {
+                Reply::Table(info) if info.entries.is_empty() => String::new(),
+                Reply::Table(info) => match run(Command::Script { key }) {
+                    Reply::Script(script) => format!("{} {}", info.entries.len(), script.text),
+                    _ => panic!(),
+                },
+                _ => panic!(),
+            }
+        };
+        assert_eq!([(); 4].map(|()| text(&mut run)), ["2 abc", "1 abc", "1 a", ""]);
     }
 
     #[test]

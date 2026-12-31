@@ -16,6 +16,7 @@ mod picker;
 mod pointers;
 mod results;
 mod scan;
+mod script;
 mod start;
 mod table;
 mod theme;

@@ -119,7 +119,15 @@ impl View {
                     // Only halves of bytes are known.
                     let _ = (0..got).all(&mut check);
                 } else {
-                    let _ = finder.find_iter(bytes).filter_map(|at| at.checked_sub(best.start)).all(&mut check);
+                    // Also those that overlap, which `find_iter` would leave out.
+                    let mut from = 0;
+                    while let Some(at) = finder.find(&bytes[from..]) {
+                        let start = from + at;
+                        if start.checked_sub(best.start).is_some_and(|start| !check(start)) {
+                            break;
+                        }
+                        from = start + 1;
+                    }
                 }
                 found.lock().unwrap().extend(hits);
             }

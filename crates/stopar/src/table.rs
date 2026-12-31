@@ -135,6 +135,10 @@ impl Main {
             self.warn(format!("{reason}. The entry stays in the file as it is."), cx);
             return;
         }
+        if matches!(entry.kind, EntryKind::Script { .. }) {
+            self.toggle_script(entry.key, window, cx);
+            return;
+        }
         if entry.kind == EntryKind::Group {
             let collapsed = self.collapsed.contains(&entry.key);
             self.set_collapsed(entry.key, !collapsed);
@@ -149,10 +153,11 @@ impl Main {
         self.run_simple(Command::Freeze { key: entry.key, on }, window, cx);
     }
 
-    /// Enter: a group opens or closes, anything else can be edited.
+    /// Enter: a group opens or closes, a script is shown, anything else can be edited.
     pub fn activate_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_entry() {
             Some(entry) if entry.kind == EntryKind::Group => self.freeze(&entry, window, cx),
+            Some(entry) if matches!(entry.kind, EntryKind::Script { .. }) => self.open_script(entry.key, window, cx),
             Some(_) => self.edit_entry(window, cx),
             None => {}
         }
@@ -165,7 +170,11 @@ impl Main {
         }
         let Some(entry) = self.current_entry().filter(|_| self.entries.focus.is_focused(window)) else { return };
         let EntryKind::Value(_) = entry.kind else {
-            self.edit_entry(window, cx);
+            if matches!(entry.kind, EntryKind::Script { .. }) {
+                self.open_script(entry.key, window, cx);
+            } else {
+                self.edit_entry(window, cx);
+            }
             return;
         };
         let Some(Live::Value { text, .. }) = self.values.get(&entry.key).map(|v| v.live.clone()) else {
@@ -210,7 +219,9 @@ impl Main {
     }
 
     pub fn save_table(&mut self, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !elsewhere && self.table.as_ref().is_none_or(|t| !t.modified) {
+        let typed = self.script_is_typed(cx);
+        self.save_script_text(window, cx);
+        if !elsewhere && !typed && self.table.as_ref().is_none_or(|t| !t.modified) {
             self.say("There are no changes to save.", cx);
             return;
         }
@@ -280,7 +291,7 @@ impl Main {
                 div()
                     .id(("freeze", index))
                     .role(Role::CheckBox)
-                    .aria_label("Freeze")
+                    .aria_label(if matches!(entry.kind, EntryKind::Script { .. }) { "Turn on" } else { "Freeze" })
                     .child(tick(state))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -346,6 +357,8 @@ impl Main {
                 )
             }
             (_, Some(reason), _) => shown.child(line(reason).text_color(rgb(CHANGED))),
+            _ if self.script.working.contains(&key) => shown.child(line("working").text_color(rgb(TEXT_3))),
+            (_, _, Some(Live::Enabled)) => shown.child(line("enabled").text_color(rgb(TEXT_2))),
             (_, _, Some(Live::Problem(text))) => shown.child(line(text.clone()).text_color(rgb(ERROR))),
             (_, _, Some(Live::Value { text, changed })) => {
                 let color = match () {
@@ -420,6 +433,14 @@ impl Main {
                     .keys("Ctrl T")
                     .tab(tab)
                     .build(cx.listener(|this, _, window, cx| this.add_entry(window, cx))),
+            )
+            .child(
+                Button::new("add-script", "Script")
+                    .ghost()
+                    .small()
+                    .icon("code-xml")
+                    .tab(tab)
+                    .build(cx.listener(|this, _, window, cx| this.new_script(window, cx))),
             )
             .child(
                 Button::new("save", "Save")

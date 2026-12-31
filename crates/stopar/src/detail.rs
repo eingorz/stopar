@@ -54,6 +54,7 @@ impl Main {
             _ => None,
         });
         let message = reason
+            .clone()
             .map(|r| (CHANGED, format!("{r}. The entry stays in the file as it is.")))
             .or(problem.map(|p| (ERROR, crate::window::sentence(&p))))
             .or((detail.is_none() && address.is_some() && self.status.is_some())
@@ -131,6 +132,7 @@ impl Main {
                 .child(space())
                 .child(kbd(keys))
         };
+        let is_script = entry.as_ref().is_some_and(|e| matches!(e.kind, EntryKind::Script { .. }));
         let is_value = entry.as_ref().is_some_and(|e| matches!(e.kind, EntryKind::Value(_)));
         let frozen = entry.as_ref().and_then(|e| self.values.get(&e.key)).is_some_and(|v| v.frozen);
         // An address in a module needs no pointers.
@@ -147,6 +149,23 @@ impl Main {
                     }),
                 ))
             })
+            .when(is_script, |this| {
+                this.when(reason.is_none(), |this| {
+                    let text = if frozen { "Disable" } else { "Enable" };
+                    this.child(action("detail-toggle", text, "Space").on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(entry) = this.subject_entry().cloned() {
+                            this.freeze(&entry, window, cx);
+                        }
+                    })))
+                })
+                .child(action("detail-script", "Show script", "Enter").on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if let Some(entry) = this.subject_entry().cloned() {
+                            this.open_script(entry.key, window, cx);
+                        }
+                    },
+                )))
+            })
             .when(detail.is_some(), |this| {
                 this.child(action("detail-value", "Edit value", "F2").on_click(cx.listener(|this, _, window, cx| {
                     this.focus_subject(window, cx);
@@ -154,12 +173,14 @@ impl Main {
                 })))
             })
             .map(|this| match entry {
-                Some(_) => this.child(action("detail-entry", "Edit entry", "Shift F2").on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.focus_subject(window, cx);
-                        this.edit_entry(window, cx);
-                    },
-                ))),
+                Some(_) => this.child(
+                    action("detail-entry", if is_script { "Rename" } else { "Edit entry" }, "Shift F2").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_subject(window, cx);
+                            this.edit_entry(window, cx);
+                        }),
+                    ),
+                ),
                 None => this.child(action("detail-add", "Add to table", "Enter").on_click(cx.listener(
                     |this, _, window, cx| {
                         if let Some(address) = this.subject_address() {

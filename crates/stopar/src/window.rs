@@ -7,6 +7,7 @@ use crate::{
     list::ListView,
     memory::{MemoryView, Step},
     pointers::Paths,
+    script::ScriptPane,
     theme::*,
     widgets::*,
 };
@@ -112,6 +113,7 @@ pub struct Main {
 
     pub view: View,
     pub memory: MemoryView,
+    pub script: ScriptPane,
     pub paths: Paths,
     /// The job that runs or ran last works on paths.
     pub paths_job: bool,
@@ -305,6 +307,7 @@ impl Main {
             password_missing: stopar_app::password_available().err().map(|e| e.to_string().into()),
             view: View::Scan,
             memory: MemoryView::new(window, cx),
+            script: ScriptPane::new(window, cx),
             paths: Paths::new(window, cx),
             paths_job: false,
             mode: Mode::Value,
@@ -397,6 +400,7 @@ impl Main {
         }
         if self.view == View::Memory {
             let (code, bytes) = (self.memory.code.wants(), self.memory.hex.wants());
+            keys.extend(self.script.key.filter(|key| !keys.contains(key)));
             // The entries give names to addresses.
             return Wants { rows: (0, 0), keys, detail: None, paths: (0, 0), code, bytes };
         }
@@ -439,6 +443,7 @@ impl Main {
             self.table_changed();
             changed = true;
         }
+        self.follow_script(window, cx);
         self.reveal_now();
         if self.focus_after && self.status.as_ref().is_some_and(|s| s.running) {
             self.focus_after = false;
@@ -685,7 +690,10 @@ impl Main {
     }
 
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.closing || !self.table.as_ref().is_some_and(|t| t.modified) {
+        // What was typed in the last moment is not in the table that was read.
+        let typed = self.script_is_typed(cx);
+        self.save_script_text(window, cx);
+        if self.closing || !typed && !self.table.as_ref().is_some_and(|t| t.modified) {
             self.write_settings(cx);
             return true;
         }
@@ -1148,7 +1156,10 @@ impl Render for Main {
             .on_action(cx.listener(|this, _: &Back, _, cx| this.go_back(true, cx)))
             .on_action(cx.listener(|this, _: &Forward, _, cx| this.go_back(false, cx)))
             .on_action(cx.listener(|this, _: &GoTo, window, cx| this.focus_address(window, cx)))
-            .on_action(cx.listener(|this, _: &EditBytes, window, cx| this.edit_bytes(window, cx)))
+            .on_action(cx.listener(|this, _: &EditBytes, window, cx| this.edit_bytes(false, window, cx)))
+            .on_action(cx.listener(|this, _: &Assemble, window, cx| this.edit_bytes(true, window, cx)))
+            .on_action(cx.listener(|this, _: &CreateScript, window, cx| this.create_script(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleScript, window, cx| this.toggle_current_script(window, cx)))
             .on_action(cx.listener(|this, _: &FindWrites, window, cx| {
                 this.find_access(Watching::Write, window, cx);
             }))

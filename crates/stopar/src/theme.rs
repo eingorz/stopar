@@ -41,7 +41,7 @@ pub const NARROW: Pixels = px(1240.);
 pub const LOW: Pixels = px(760.);
 
 gpui_kit::assets::icon_assets!(pub Icons, [
-    ArrowLeft, ArrowRight, Binary, Check, ChevronDown, ChevronRight, Crosshair, Folder, ListFilter, Lock, Minus, Plus, Route, Search, Square, TriangleAlert, Undo2, X,
+    ArrowLeft, ArrowRight, Binary, Check, ChevronDown, ChevronRight, CodeXml, Crosshair, Folder, ListFilter, Lock, Minus, Plus, Route, Search, Square, TriangleAlert, Undo2, X,
 ]);
 
 pub fn icon(name: &str) -> Svg {
@@ -82,5 +82,11 @@ pub fn apply(cx: &mut App) {
         theme.caret = color(ACCENT);
         theme.ring = color(ACCENT);
         theme.selection = color(0x2c4a5e);
+        // The editor lies in a panel and has no frame of its own.
+        let mut code = (*theme.highlight_theme).clone();
+        code.style.editor_background = Some(color(PANEL));
+        code.style.editor_gutter_background = Some(color(PANEL));
+        code.style.editor_active_line = Some(color(HOVER));
+        theme.highlight_theme = code.into();
     });
 }

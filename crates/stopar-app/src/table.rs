@@ -84,6 +84,10 @@ pub(crate) struct OpenTable {
     undo: Vec<(u64, Table)>,
     version: u64,
     seen: HashMap<Key, Seen>,
+    /// The script whose text was changed last, and when. While it is being written, all of that is one edit.
+    script: Option<(Key, u64)>,
+    /// The next edit continues the last one.
+    join: bool,
 }
 
 impl OpenTable {
@@ -146,6 +150,9 @@ impl OpenTable {
         }
         if before.source() != self.table.source() {
             self.version += 1;
+            if std::mem::take(&mut self.join) {
+                return Ok(result?);
+            }
             self.undo.push((time, before));
             let mut bytes = 0;
             let fits = |(_, t): &&(u64, Table)| {
@@ -156,6 +163,19 @@ impl OpenTable {
             self.undo.drain(..self.undo.len() - keep);
         }
         Ok(result?)
+    }
+
+    /// Changes the text of a script. While nothing else happens, undo returns to the text before all such edits.
+    /// `last_write` is when the game was changed last.
+    pub fn edit_script(&mut self, time: u64, last_write: Option<u64>, key: Key, text: &str) -> Result<(), Error> {
+        let (last, version) = (self.last_edit(), self.version);
+        self.join = last.is_some() && self.script == last.map(|time| (key, time)) && last > last_write;
+        let result = self.edit(time, |t| t.set_script(key, text));
+        self.join = false;
+        if self.version != version {
+            self.script = self.last_edit().map(|time| (key, time));
+        }
+        result
     }
 
     pub fn last_edit(&self) -> Option<u64> {

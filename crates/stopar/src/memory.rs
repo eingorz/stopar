@@ -40,6 +40,10 @@ pub struct BytesForm {
     before: Vec<u8>,
     now: Vec<CodeLine>,
     pub input: Entity<InputState>,
+    /// Instructions are typed, not bytes.
+    text: bool,
+    /// The new bytes, once the instructions are translated.
+    translated: Option<Vec<u8>>,
     after: Vec<CodeLine>,
     error: Option<SharedString>,
     _changes: Subscription,
@@ -404,12 +408,12 @@ impl Main {
 
     // Editing
 
-    /// Selected bytes, or those of the selected instructions.
-    pub fn edit_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selected bytes, or those of the selected instructions. With `text`, instructions can be typed.
+    pub fn edit_bytes(&mut self, text: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.view != View::Memory || self.modal.is_some() {
             return;
         }
-        let (addr, bytes) = if self.memory.hex.focus.is_focused(window) {
+        let (addr, bytes) = if self.memory.hex.focus.is_focused(window) && !text {
             self.memory.hex.selected()
         } else {
             let lines = self.memory.code.selected();
@@ -427,7 +431,11 @@ impl Main {
                 this.warn(sentence(&Error::TooMuchCode.to_string()), cx);
                 return;
             }
-            let input = cx.new(|cx| InputState::new(window, cx).default_value(hex_text(&bytes)));
+            let shown = match text {
+                true => view.lines.iter().map(CodeLine::text).collect::<Vec<_>>().join("; "),
+                false => hex_text(&bytes),
+            };
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(shown));
             let changes = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
                 if matches!(event, component::input::InputEvent::Change) {
                     this.bytes_changed(window, cx);
@@ -440,6 +448,8 @@ impl Main {
                 after: Vec::new(),
                 now: view.lines,
                 input: input.clone(),
+                text,
+                translated: text.then(|| bytes.clone()),
                 error: None,
                 _changes: changes,
             };
@@ -451,7 +461,14 @@ impl Main {
     /// What would be written: shorter code is filled up with instructions that do nothing.
     fn new_bytes(form: &BytesForm, cx: &App) -> Result<Vec<u8>, SharedString> {
         const NOP: u8 = 0x90;
-        let mut bytes = parse_bytes(&form.input.read(cx).value())?;
+        let mut bytes = match form.text {
+            true => form.translated.clone().ok_or("The instructions are not translated yet.")?,
+            false => parse_bytes(&form.input.read(cx).value())?,
+        };
+        if form.text && bytes.len() > form.before.len() {
+            let (needed, room) = (bytes.len(), count(form.before.len(), "byte"));
+            return Err(format!("This needs {needed} bytes and there is room for {room}. Select more lines.").into());
+        }
         if bytes.len() > form.before.len() {
             return Err(format!("There is room for {}.", count(form.before.len(), "byte")).into());
         }
@@ -464,6 +481,34 @@ impl Main {
     fn bytes_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::Bytes(form)) = &mut self.modal else { return };
         form.error = None;
+        if form.text {
+            form.translated = None;
+            let (addr, typed) = (form.addr, form.input.read(cx).value().to_string());
+            let command = Command::Assemble { addr, text: typed.replace(';', "\n") };
+            self.attempt(command, window, cx, move |this, reply, window, cx| {
+                let Some(Modal::Bytes(form)) = &mut this.modal else { return };
+                if form.addr != addr || form.input.read(cx).value() != typed.as_str() {
+                    return;
+                }
+                match reply {
+                    Ok(Reply::Bytes(bytes)) => form.translated = Some(bytes),
+                    Err(Error::Script(problems)) => {
+                        form.after.clear();
+                        form.error = problems.first().map(|p| sentence(&p.text).into());
+                        return;
+                    }
+                    Err(e) => form.error = Some(sentence(&e.to_string()).into()),
+                    Ok(_) => {}
+                }
+                this.preview_bytes(window, cx);
+            });
+            return;
+        }
+        self.preview_bytes(window, cx);
+    }
+
+    fn preview_bytes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal::Bytes(form)) = &mut self.modal else { return };
         match Self::new_bytes(form, cx) {
             Err(e) => {
                 form.after.clear();
@@ -535,7 +580,12 @@ impl Main {
                 ),
             )
         });
-        let title = if code { "Change code" } else { "Edit bytes" };
+        let title = match (form.text, code) {
+            (true, _) => "Assemble",
+            (false, true) => "Change code",
+            (false, false) => "Edit bytes",
+        };
+        let label = if form.text { "New instructions, separated by semicolons" } else { "New bytes" };
         let changed = !form.after.is_empty();
         column()
             .key_context("Form")
@@ -546,16 +596,20 @@ impl Main {
                     .p(px(14.))
                     .gap(px(12.))
                     .children(warning)
-                    .child(field("New bytes", crate::dialogs::text_input(&form.input, "New bytes", true, window, cx)))
+                    .child(field(label, crate::dialogs::text_input(&form.input, label, true, window, cx)))
                     .when(code, |this| {
                         let half = |this: Div| this.flex_1().flex_basis(px(0.)).min_w_0();
-                        this.child(
-                            div().flex().gap(px(16.)).child(half(lines("Now", &form.now, TEXT_2))).child(half(lines(
+                        this.child(div().flex().gap(px(16.)).child(half(lines("Now", &form.now, TEXT_2))).child(half(
+                            lines(
                                 "After",
-                                if changed { &form.after } else { &form.now },
+                                match () {
+                                    () if form.error.is_some() => &[],
+                                    () if changed => &form.after,
+                                    () => &form.now,
+                                },
                                 TEXT,
-                            ))),
-                        )
+                            ),
+                        )))
                     })
                     .children(form.error.clone().map(|e| div().text_color(rgb(ERROR)).child(e))),
             )
@@ -571,8 +625,10 @@ impl Main {
 
     // Drawing
 
-    pub fn memory_keys(&self, window: &Window) -> &'static [(&'static str, &'static str)] {
-        if self.memory.hits.list.focus.is_focused(window) {
+    pub fn memory_keys(&self, window: &Window, cx: &App) -> &'static [(&'static str, &'static str)] {
+        if self.script.editor.read(cx).focus_handle(cx).is_focused(window) {
+            &[("Ctrl Enter", "Enable or disable"), ("Ctrl S", "Save table"), ("Esc", "Back to the code")]
+        } else if self.memory.hits.list.focus.is_focused(window) {
             &[("Enter", "Show instruction"), ("Ctrl B", "Find pointer paths"), ("Ctrl C", "Copy"), ("Alt 1", "Scan")]
         } else if self.memory.hex.focus.is_focused(window) {
             &[
@@ -584,7 +640,13 @@ impl Main {
                 ("Alt ←", "Back"),
             ]
         } else {
-            &[("G", "Go to address"), ("Enter", "Follow"), ("Alt ←", "Back"), ("Ctrl E", "Edit bytes")]
+            &[
+                ("G", "Go to address"),
+                ("Enter", "Follow"),
+                ("Alt ←", "Back"),
+                ("Ctrl E", "Edit bytes"),
+                ("Ctrl I", "Create script"),
+            ]
         }
     }
 
@@ -593,12 +655,23 @@ impl Main {
         let code = self.code_panel(narrow, window, cx).flex_1();
         let bytes = self.hex_panel(narrow, window, cx).h(px(if low { 180. } else { 258. })).flex_shrink_0();
         let left = column().flex_1().min_w_0().gap(px(6.)).child(code).child(bytes);
-        let right = column()
-            .w(px(if narrow { 300. } else { 372. }))
-            .flex_shrink_0()
-            .gap(px(6.))
-            .child(self.hits_panel(narrow, window, cx).flex_1().min_h(px(150.)))
-            .child(self.registers_panel(narrow, window, cx).flex_shrink_1());
+        let right = column().w(px(if narrow { 300. } else { 372. })).flex_shrink_0().gap(px(6.));
+        let open = self.script.key.is_some();
+        // The script needs most of the room, the list of instructions is mostly short.
+        let hits = self.hits_panel(narrow, window, cx);
+        let right = if !open {
+            right.child(hits.flex_1().min_h(px(150.))).child(self.registers_panel(narrow, window, cx).flex_shrink_1())
+        } else if narrow || low {
+            let side =
+                if self.script.in_front { self.script_panel(true, cx) } else { self.registers_panel(true, window, cx) };
+            right.child(hits.h(px(142.)).flex_shrink_0()).child(side.flex_1())
+        } else {
+            let registers = self.current_hit().is_some();
+            right
+                .child(hits.h(px(142.)).flex_shrink_0())
+                .when(registers, |this| this.child(self.registers_panel(narrow, window, cx).flex_shrink_0()))
+                .child(self.script_panel(false, cx).flex_1())
+        };
         div().flex().flex_1().min_h_0().gap(px(6.)).px(px(6.)).child(left).child(right)
     }
 }

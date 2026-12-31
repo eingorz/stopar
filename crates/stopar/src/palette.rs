@@ -94,8 +94,31 @@ impl Main {
         add(true, "Add group", "Table", "Ctrl G", |t, w, cx| t.add_group(w, cx));
         if entry.is_some() {
             let on_entry = |act: fn(&mut Main, &mut Window, &mut Context<Main>)| act;
+            let script = entry.as_ref().is_some_and(|e| matches!(e.kind, stopar_app::EntryKind::Script { .. }));
             add(
-                attached,
+                script,
+                &format!("Show script {name}"),
+                "Scripts",
+                "Enter",
+                on_entry(|t, w, cx| {
+                    if let Some(entry) = t.current_entry() {
+                        t.open_script(entry.key, w, cx);
+                    }
+                }),
+            );
+            add(
+                script && attached,
+                &format!("Enable or disable {name}"),
+                "Scripts",
+                "Space",
+                on_entry(|t, w, cx| {
+                    if let Some(entry) = t.current_entry() {
+                        t.toggle_script(entry.key, w, cx);
+                    }
+                }),
+            );
+            add(
+                attached && !script,
                 &format!("Freeze or release {name}"),
                 "Table",
                 "Space",
@@ -164,7 +187,23 @@ impl Main {
             t.show_subject(w, cx);
         });
         let memory = running && !elsewhere;
-        add(memory, "Edit the selected bytes", "Memory", "Ctrl E", |t, w, cx| t.edit_bytes(w, cx));
+        add(memory, "Edit the selected bytes", "Memory", "Ctrl E", |t, w, cx| t.edit_bytes(false, w, cx));
+        add(memory, "Assemble: replace the selected instructions", "Memory", "Ctrl A", |t, w, cx| {
+            t.edit_bytes(true, w, cx);
+        });
+        add(memory, "Create a script for the selected instruction", "Scripts", "Ctrl I", |t, w, cx| {
+            t.create_script(w, cx);
+        });
+        add(
+            memory && self.script.key.is_some(),
+            "Enable or disable the open script",
+            "Scripts",
+            "Ctrl Enter",
+            |t, w, cx| {
+                t.toggle_current_script(w, cx);
+            },
+        );
+        add(!self.at_start(), "New empty script", "Scripts", "", |t, w, cx| t.new_script(w, cx));
         add(memory && self.can_go(true), "Back to the previous place", "Memory", "Alt ←", |t, _, cx| {
             t.go_back(true, cx)
         });

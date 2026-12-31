@@ -52,6 +52,8 @@ pub enum Modal {
         input: Entity<InputState>,
         error: Option<SharedString>,
     },
+    /// A script from somebody else is to be turned on.
+    Consent(crate::script::Consent),
     /// Write bytes, or change code.
     Bytes(crate::memory::BytesForm),
     /// A path typed by hand, when the system has no file dialog.
@@ -118,6 +120,7 @@ impl Modal {
             Modal::Palette(p) => &p.focus,
             Modal::Entry(e) => &e.focus,
             Modal::Bytes(b) => &b.focus,
+            Modal::Consent(c) => &c.focus,
             Modal::Name { focus, .. }
             | Modal::Value { focus, .. }
             | Modal::Path { focus, .. }
@@ -151,6 +154,7 @@ impl Main {
         }
         match &modal {
             // The safe choice has the focus, so that Enter cannot do harm.
+            Modal::Consent(consent) => consent.first.focus(window, cx),
             Modal::AntiCheat { first, .. }
             | Modal::Access { first, .. }
             | Modal::Unsaved { first, .. }
@@ -317,7 +321,9 @@ impl Main {
 
     /// Asks about unsaved changes, if there are any.
     pub fn leave_table(&mut self, after: After, window: &mut Window, cx: &mut Context<Self>) {
-        if self.table.as_ref().is_some_and(|t| t.modified) {
+        let typed = self.script_is_typed(cx);
+        self.save_script_text(window, cx);
+        if typed || self.table.as_ref().is_some_and(|t| t.modified) {
             self.ask_about_changes(after, window, cx);
         } else {
             self.go_on(after, window, cx);
@@ -599,6 +605,7 @@ impl Main {
             Modal::Value { .. } => self.value_view(window, cx),
             Modal::Path { .. } => self.path_view(window, cx),
             Modal::Bytes(_) => self.bytes_view(window, cx),
+            Modal::Consent(_) => self.consent_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
             Modal::Access { .. } => self.access_view(cx),
             Modal::Unsaved { .. } => self.unsaved_view(cx),

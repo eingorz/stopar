@@ -197,7 +197,7 @@ pub fn all_or_nothing(kind: Kind) -> Outcome {
         (good.replace("[ENABLE]", &format!("[ENABLE]\nassert(0{site:X},8B 02)")), "are different"),
         (good.replace("dd 5", "dd 5\n10:\ndb 1"), "nothing can be read at 10"),
         (good.replace("alloc(mem,4096", "alloc(mem,8"), "mem has 8 bytes"),
-        (good.clone() + "xyz", "xyz is not an instruction"),
+        (good.clone() + "xyz", "no instruction xyz"),
     ] {
         let key = u.add_script("Bad", &bad)?;
         let e = u.refused(Command::EnableScript { key })?.to_string();

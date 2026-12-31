@@ -292,14 +292,41 @@ impl Main {
                 self.can_go(false),
             )))
             .child(space())
-            .when(patched, |this| this.child(line("Code changed here").text_color(rgb(CHANGED))))
+            .when(patched && !narrow, |this| this.child(line("Code changed here").text_color(rgb(CHANGED))))
+            .when(!narrow, |this| {
+                this.child(
+                    Button::new("edit-code", "Edit bytes")
+                        .ghost()
+                        .small()
+                        .keys("Ctrl E")
+                        .enabled(editable)
+                        .tab(tab)
+                        .build(cx.listener(|this, _, window, cx| {
+                            this.memory.code.focus.focus(window, cx);
+                            this.edit_bytes(false, window, cx);
+                        })),
+                )
+            })
             .child(
-                Button::new("edit-code", "Edit bytes").ghost().small().keys("Ctrl E").enabled(editable).tab(tab).build(
-                    cx.listener(|this, _, window, cx| {
+                Button::new("assemble", "Assemble")
+                    .ghost()
+                    .small()
+                    .icon("code-xml")
+                    .keys("Ctrl A")
+                    .enabled(editable)
+                    .tab(tab)
+                    .build(cx.listener(|this, _, window, cx| {
                         this.memory.code.focus.focus(window, cx);
-                        this.edit_bytes(window, cx);
-                    }),
-                ),
+                        this.edit_bytes(true, window, cx);
+                    })),
+            )
+            .child(
+                Button::new("create-script", "Create script")
+                    .small()
+                    .keys("Ctrl I")
+                    .enabled(editable)
+                    .tab(tab)
+                    .build(cx.listener(|this, _, window, cx| this.create_script(window, cx))),
             );
         let focused = self.memory.code.focus.is_focused(window);
         let lines: Vec<CodeLine> = self.memory.code.visible().to_vec();

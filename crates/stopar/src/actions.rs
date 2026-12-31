@@ -7,11 +7,13 @@ actions!(
     [
         AddEntry,
         AddGroup,
+        Assemble,
         Back,
         Cancel,
         Collapse,
         Confirm,
         Copy,
+        CreateScript,
         Down,
         EditBytes,
         EditEntry,
@@ -48,6 +50,7 @@ actions!(
         SnapshotAfter,
         SnapshotBefore,
         ToggleFreeze,
+        ToggleScript,
         UndoLast,
         UndoScan,
         Up,
@@ -90,6 +93,8 @@ pub fn bind(cx: &mut App) {
         "f6" => FindWrites,
         "ctrl-m" => ShowMemory,
         "ctrl-e" => EditBytes,
+        "ctrl-i" => CreateScript,
+        "ctrl-enter" => ToggleScript,
         "ctrl-b" => FindPaths,
         "tab" => Next,
         "shift-tab" => Previous,
@@ -118,6 +123,11 @@ pub fn bind(cx: &mut App) {
         "ctrl-c" => Copy,
     );
     // Without a modifier, so only where nothing is typed.
-    bind!([Some("Memory")], "g" => GoTo);
+    bind!([Some("Memory")], "g" => GoTo, "ctrl-a" => Assemble);
+    // Tab indents there; Escape leaves.
+    bind!([Some("Script > Input")],
+        "tab" => gpui_kit::component::input::IndentInline,
+        "shift-tab" => gpui_kit::component::input::OutdentInline,
+    );
     bind!([Some("Form > Input")], "enter" => Confirm);
 }

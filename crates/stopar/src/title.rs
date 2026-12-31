@@ -183,11 +183,15 @@ impl Main {
         } else if self.editing.is_some() {
             &[("Enter", "Write value"), ("Esc", "Cancel")]
         } else if self.view == View::Memory {
-            self.memory_keys(window)
+            self.memory_keys(window, cx)
         } else if self.view == View::Pointers {
             self.path_keys(window)
         } else if self.results.focus.is_focused(window) {
             &[("Enter", "Add to table"), ("F2", "Edit value"), ("Shift ↓", "Select more"), ("Ctrl F", "Filter")]
+        } else if self.entries.focus.is_focused(window)
+            && self.current_entry().is_some_and(|e| matches!(e.kind, stopar_app::EntryKind::Script { .. }))
+        {
+            &[("Space", "Turn on or off"), ("Enter", "Show script"), ("Shift F2", "Rename"), ("Del", "Remove")]
         } else if self.entries.focus.is_focused(window) {
             &[("Space", "Freeze"), ("F2", "Edit value"), ("Enter", "Edit entry"), ("Del", "Remove")]
         } else if !running {
