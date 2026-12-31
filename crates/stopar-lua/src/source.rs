@@ -237,6 +237,18 @@ impl Uses {
         self.other_keys |= more.other_keys;
     }
 
+    /// What is in both. The names are those of `self`.
+    pub fn shared_with(mut self, other: &Uses) -> Uses {
+        // With names that are made while a script runs, everything counts as shown.
+        if other.hidden.is_empty() {
+            self.hidden.clear();
+            self.abilities.retain(|ability, _| other.abilities.contains_key(ability));
+        }
+        self.keys.retain(|key| other.keys.contains(key));
+        self.other_keys &= other.other_keys;
+        self
+    }
+
     /// Everything the question shows to the user, and so all that the script gets.
     pub fn may(&self, ability: Ability) -> bool {
         !self.hidden.is_empty() || self.abilities.contains_key(&ability)

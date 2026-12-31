@@ -84,8 +84,10 @@ fn title(ability: Ability) -> &'static str {
 fn uses_shown(uses: &LuaUses) -> Vec<(&'static str, Vec<String>)> {
     let names = |a| match a {
         // The keys say more than the name of the function.
-        Ability::KeyState => uses.abilities.get(&a).map(|_| {
-            let other = uses.other_keys.then(|| "keys the text does not name, asked about later".to_owned());
+        // They are listed however the function is called, because the script gets exactly those.
+        Ability::KeyState => (uses.abilities.contains_key(&a) || !uses.keys.is_empty()).then(|| {
+            let other = (uses.other_keys || !uses.hidden.is_empty())
+                .then(|| "keys the text does not name, asked about later".to_owned());
             uses.keys.iter().map(|key| lua_keys::text(*key)).chain(other).collect()
         }),
         a => uses.abilities.get(&a).cloned(),
@@ -113,7 +115,10 @@ fn possible(uses: &LuaUses) -> Vec<&'static str> {
     if uses.hidden.is_empty() {
         return Vec::new();
     }
-    let mut missing: Vec<Ability> = Ability::ALL.into_iter().filter(|a| !uses.abilities.contains_key(a)).collect();
+    let mut missing: Vec<Ability> = Ability::ALL
+        .into_iter()
+        .filter(|a| !uses.abilities.contains_key(a) && (*a != Ability::KeyState || uses.keys.is_empty()))
+        .collect();
     missing.sort_by_key(|a| *a != Ability::Code);
     missing.into_iter().map(title).collect()
 }
@@ -242,7 +247,7 @@ impl Main {
                 return;
             }
             if question.remembered {
-                this.run_lua(question.mark, true, then, window, cx);
+                this.run_lua(question.mark, question.uses, true, then, window, cx);
                 return;
             }
             let consent = LuaConsent {
@@ -261,13 +266,14 @@ impl Main {
     fn run_lua(
         &mut self,
         mark: String,
+        seen: LuaUses,
         remember: bool,
         then: Option<Key>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.lua.hidden = false;
-        self.run(Command::RunLua { mark, remember }, window, cx, move |this, _, window, cx| {
+        self.run(Command::RunLua { mark, seen: Box::new(seen), remember }, window, cx, move |this, _, window, cx| {
             if let Some(key) = then {
                 this.toggle_script(key, window, cx);
             }
@@ -276,9 +282,10 @@ impl Main {
 
     fn allow_lua(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Modal::Lua(consent)) = &self.modal else { return };
-        let (mark, remember, then) = (consent.question.mark.clone(), consent.remember, consent.then);
+        let (mark, seen) = (consent.question.mark.clone(), consent.question.uses.clone());
+        let (remember, then) = (consent.remember, consent.then);
         self.close_modal(window, cx);
-        self.run_lua(mark, remember, then, window, cx);
+        self.run_lua(mark, seen, remember, then, window, cx);
     }
 
     pub fn stop_lua(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -975,6 +982,15 @@ mod tests {
         let hidden = LuaUses { hidden: vec!["load".into()], ..LuaUses::default() };
         assert_eq!(possible(&hidden).len(), Ability::ALL.len());
         assert_eq!(possible(&hidden)[0], "Adds code to the game");
+    }
+
+    #[test]
+    fn keys_are_listed_however_they_are_asked_for() {
+        // `isKeyPressed` itself is hidden here, only the script that ran before has named the key.
+        let uses = LuaUses { hidden: vec!["_G".into()], keys: [0x74].into(), ..LuaUses::default() };
+        let shown = uses_shown(&uses);
+        assert!(shown.len() == 1 && shown[0].1.contains(&"F5".to_owned()), "{shown:?}");
+        assert!(!possible(&uses).contains(&shown[0].0), "it is listed twice");
     }
 
     #[test]

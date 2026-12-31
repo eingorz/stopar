@@ -49,7 +49,7 @@ fn start(dir: &Path, name: &str, bytes: &[u8]) -> (Worker, Result<Reply, Error>)
     let worker = Worker::start(config);
     ask(&worker, Command::OpenTable { path: table }).unwrap();
     let Ok(Reply::Question(question)) = ask(&worker, Command::LuaQuestion) else { panic!("no question") };
-    let started = ask(&worker, Command::RunLua { mark: question.mark, remember: false });
+    let started = ask(&worker, Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false });
     (worker, started)
 }
 

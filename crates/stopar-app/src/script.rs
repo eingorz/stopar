@@ -198,6 +198,8 @@ pub(crate) struct Job {
     pub enable: bool,
     /// Lua turns it on, so it goes off together with Lua.
     pub by_lua: bool,
+    /// The user has allowed exactly this text, so it may change names that it has given itself before.
+    pub is_seen: bool,
     /// Names from enabling, for the other part.
     pub known: Known,
     pub view: View,
@@ -450,11 +452,25 @@ impl Scripts {
         let mut changes = Vec::new();
         let fresh: Vec<Range<u64>> = blocks.iter().map(|(r, _)| r.clone()).collect();
         let from_lua = matches!(job.key, Owner::Lua(_));
-        if from_lua
-            && let Some(why) =
-                linked.registered.iter().find_map(|(name, at)| view.places.taken_from_lua(name, Some(*at)))
-        {
-            return Err(Failed::Problems(vec![Problem { line: 1, text: why }]));
+        // The names this script gives, and those of memory it shares.
+        let shared = known.iter().filter(|(name, _)| self.shared.contains_key(*name));
+        let mut names: Vec<Symbol> = shared
+            .map(|(name, addr)| (None, name, addr))
+            .chain(linked.registered.iter().map(|(name, addr)| (Some(job.key), name, addr)))
+            .map(|(owner, name, addr)| Symbol { owner, name: name.clone(), addr: *addr, by_lua: job.by_lua })
+            .collect();
+        if job.by_lua {
+            let own = job.is_seen.then_some(job.key);
+            let mut wrong = Vec::new();
+            names.retain(|s| {
+                view.places.check_lua_name(&s.name, s.addr, own).unwrap_or_else(|text| {
+                    wrong.push(Problem { line: 1, text });
+                    false
+                })
+            });
+            if !wrong.is_empty() {
+                return Err(Failed::Problems(wrong));
+            }
         }
         if from_lua {
             self.take_over(&linked.chunks, &view.places, client)?;
@@ -492,12 +508,7 @@ impl Scripts {
                 }
             })?),
         };
-        for name in known.keys().filter(|name| self.shared.contains_key(*name)) {
-            view.places.add_symbol(Symbol { owner: None, name: name.clone(), addr: known[name] });
-        }
-        for (name, addr) in &linked.registered {
-            view.places.add_symbol(Symbol { owner: Some(job.key), name: name.clone(), addr: *addr });
-        }
+        names.into_iter().for_each(|symbol| view.places.add_symbol(symbol));
         let own = resolved.allocs.iter().filter(|a| !a.global);
         let allocations = own.clone().filter_map(|a| known.get(&a.name).map(|at| *at..*at + a.size)).collect();
         let allocated = own.map(|a| a.name.clone()).collect();

@@ -58,6 +58,20 @@ pub(crate) struct Symbol {
     pub owner: Option<Owner>,
     pub name: String,
     pub addr: u64,
+    /// Lua has given it, or a script that Lua has turned on. Only those can Lua change.
+    pub by_lua: bool,
+}
+
+/// A name that cannot be taken for a number, a part of an expression or a file. Dots and colons are common in names
+/// such as `giveitem.main`.
+fn is_plain_name(name: &str) -> bool {
+    let first = name.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+    let all = name.chars().all(|c| c.is_alphanumeric() || "_.:".contains(c));
+    let number = name.chars().all(|c| c.is_ascii_hexdigit());
+    // A module that is not loaded yet.
+    let lower = name.to_ascii_lowercase();
+    let file = [".exe", ".dll", ".so"].iter().any(|end| lower.ends_with(end)) || lower.contains(".so.");
+    first && all && !number && !file
 }
 
 impl Places {
@@ -113,19 +127,50 @@ impl Places {
         symbols.iter().rev().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.addr)
     }
 
-    /// Why Lua cannot use the name for an address of its own: it belongs to a module, or to a script that the user has
-    /// turned on. Entries of the table and frozen values may count on it.
-    pub fn taken_from_lua(&self, name: &str, addr: Option<u64>) -> Option<String> {
-        let ours = |s: &Symbol| matches!(s.owner, Some(Owner::Lua(_)));
-        let symbols = self.symbols.read().unwrap();
-        // The same name for the same address changes nothing, for example after `globalalloc`.
-        let other = |s: &Symbol| !ours(s) && Some(s.addr) != addr;
-        if symbols.iter().any(|s| s.name.eq_ignore_ascii_case(name) && other(s)) {
-            return Some(format!("{name} is a name of a script in the table, Lua cannot change it"));
+    /// Whether Lua may give the name to the address: `true` if it has to be added, `false` if somebody else has given
+    /// it to the same address already, which stays theirs. Otherwise why not. `own` is the script that names it.
+    /// Entries of the table, frozen values and scripts of the user count on what names and addresses mean now.
+    pub fn check_lua_name(&self, name: &str, addr: u64, own: Option<Owner>) -> Result<bool, String> {
+        let modules: Vec<(String, u64)> =
+            self.known.read().unwrap().iter().map(|k| (k.module.name.clone(), k.module.base)).collect();
+        let same = |n: &str| n.eq_ignore_ascii_case(name);
+        if let Some((_, base)) = modules.iter().find(|(n, _)| same(n)) {
+            // `registerSymbol('game.exe', getAddress('game.exe'))` is common and changes nothing.
+            return if *base == addr { Ok(false) } else { Err(format!("{name} is a module, Lua cannot change it")) };
         }
-        let known = self.known.read().unwrap();
-        let module = known.iter().any(|k| k.module.name.eq_ignore_ascii_case(name));
-        (module || name.eq_ignore_ascii_case("$process")).then(|| format!("{name} is a module, Lua cannot change it"))
+        if !is_plain_name(name) {
+            return Err(format!("{name} cannot be a name for an address, because it has another meaning in addresses"));
+        }
+        // `My` would turn `My-Game.exe+10` into a difference as soon as the module is not loaded.
+        let begins = |n: &String| {
+            let rest = n.get(..name.len()).filter(|head| same(head)).map(|_| &n[name.len()..]);
+            rest.is_some_and(|rest| !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        };
+        if let Some((module, _)) = modules.iter().find(|(n, _)| begins(n)) {
+            return Err(format!("{name} is the beginning of the module {module}, Lua cannot give it to an address"));
+        }
+        let symbols = self.symbols.read().unwrap();
+        let foreign = |s: &&Symbol| same(&s.name) && !s.by_lua && (own.is_none() || s.owner != own);
+        match symbols.iter().rev().find(foreign) {
+            Some(s) if s.addr == addr => Ok(false),
+            Some(_) => Err(format!("{name} is a name of a script in the table, Lua cannot change it")),
+            None => Ok(true),
+        }
+    }
+
+    /// Removes a name that Lua has given. One of somebody else is an error, one that does not exist is not.
+    pub fn forget_lua_name(&self, name: &str) -> Result<(), String> {
+        let module = |k: &Known| k.module.name.eq_ignore_ascii_case(name);
+        if name.eq_ignore_ascii_case("$process") || self.known.read().unwrap().iter().any(module) {
+            return Err(format!("{name} is a module, Lua cannot change it"));
+        }
+        let mut symbols = self.symbols.write().unwrap();
+        let same = |s: &Symbol| s.name.eq_ignore_ascii_case(name);
+        if symbols.iter().any(|s| same(s) && !s.by_lua) {
+            return Err(format!("{name} is a name of a script in the table, Lua cannot change it"));
+        }
+        symbols.retain(|s| !same(s));
+        Ok(())
     }
 
     /// The name a script gave to the address.

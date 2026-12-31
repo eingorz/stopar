@@ -135,8 +135,8 @@ impl Player {
     }
 
     fn allow(&self) -> Outcome {
-        let mark = self.question()?.mark;
-        self.run(Command::RunLua { mark, remember: false })
+        let question = self.question()?;
+        self.run(Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false })
     }
 
     /// Opens a table with this script and lets it run up to `done`.
@@ -618,6 +618,53 @@ pub fn keeps_to_the_question(kind: Kind) -> Outcome {
     runs(&p.rig)
 }
 
+/// Names from scripts that Lua turns on follow the same rules as those it registers itself.
+pub fn leaves_names_alone(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let flag = |name: &str| {
+        format!(
+            "[ENABLE]\nalloc({name},16)\nregistersymbol({name})\n{name}:\n  dd 5\n[DISABLE]\nunregistersymbol({name})\ndealloc({name})\n"
+        )
+    };
+    let items = [script("User", flag("flags")), script("Lua", flag("other")), script("Clash", flag("flags"))];
+    let lua = "createHotkey(function()\n\
+                 print(autoAssemble('alloc(flags,16)\\nregistersymbol(flags)'))\n\
+                 print(autoAssemble('alloc(face,16)\\nregistersymbol(face)'))\n\
+                 print(autoAssemble('globalalloc(beef,16)'))\n\
+                 print(autoAssemble('globalalloc(flags,16)'))\n\
+                 local list = getAddressList()\n\
+                 for _, name in ipairs { 'Lua', 'Clash' } do\n\
+                   local one = list.getMemoryRecordByDescription(name) one.Active = true print(name, one.Active)\n\
+                 end\n\
+                 print(autoAssemble('globalalloc(mine,16)\\nregistersymbol(mine)'), getAddressSafe('mine') ~= nil)\n\
+                 print('tried')\n\
+               end, VK_F1)";
+    p.play(lua, &items)?;
+    let key = p.key("User")?;
+    let text = flag("flags");
+    p.run(Command::AllowScript { key, text, remember: false })?;
+    p.run(Command::EnableScript { key })?;
+    let resolve = |text: &str| match p.ask(Command::Resolve { text: text.into() }) {
+        Ok(Reply::Evaluated(addr, _)) => Ok(addr),
+        other => Err(Failed::from(format!("{text}: {other:?}"))),
+    };
+    let before = resolve("flags")?;
+    p.run(Command::ClearLuaOutput)?;
+    let id = p.info()?.keys[0].id;
+    p.run(Command::PressHotkey { id })?;
+    wait_until("the end of the script", || p.info().is_ok_and(|i| i.lines.iter().any(|l| l.text == "tried")))?;
+    let info = p.info()?;
+    let lines: Vec<&str> = info.lines.iter().filter(|l| l.kind == LineKind::Print).map(|l| l.text.as_str()).collect();
+    ensure!(lines[..4].iter().all(|l| l.starts_with("false")), "{lines:?}");
+    ensure!(lines[4..6] == ["Lua\ttrue", "Clash\tfalse"] && lines[6].starts_with("true"), "{lines:?}");
+    ensure!(
+        resolve("flags")? == before && resolve("face")? == 0xface && resolve("beef")? == 0xbeef,
+        "a name leads elsewhere"
+    );
+    p.run(Command::StopLua)?;
+    runs(&p.rig)
+}
+
 /// A keyboard for tests. It notes what it was asked about.
 #[derive(Default)]
 struct Keys {
@@ -715,7 +762,7 @@ pub fn has_a_menu_keys_and_links(kind: Kind) -> Outcome {
     // The next question shows the key, also when the table was allowed for good before.
     let mark = p.question()?.mark;
     ensure!(p.question()?.uses.keys.contains(&0x5a), "the question does not show it");
-    p.run(Command::RunLua { mark, remember: true })?;
+    p.run(Command::RunLua { mark, seen: Box::new(p.question()?.uses), remember: true })?;
     p.printed("done")?;
     ensure!(p.question()?.remembered, "it was allowed with this key");
     press(&[0x5a]);
@@ -818,14 +865,14 @@ pub fn asks_first(kind: Kind) -> Outcome {
     ensure!(question.uses.may(Ability::Write) && question.uses.may(Ability::Code), "{:?}", question.uses);
     // Another table than the one that was shown.
     p.run(Command::RenameEntry { key, description: "Changed".into() })?;
-    let mark = question.mark.clone();
-    let stale = p.ask(Command::RunLua { mark: mark.clone(), remember: true });
+    let (mark, seen) = (question.mark.clone(), Box::new(question.uses.clone()));
+    let stale = p.ask(Command::RunLua { mark: mark.clone(), seen: seen.clone(), remember: true });
     ensure!(matches!(stale, Err(Error::ScriptChanged)), "{stale:?}");
     p.run(Command::UndoLast)?;
 
     // Only for now: a new Stopar asks again. For good: it does not, until the file changes.
     for remember in [false, true] {
-        p.run(Command::RunLua { mark: mark.clone(), remember })?;
+        p.run(Command::RunLua { mark: mark.clone(), seen: seen.clone(), remember })?;
         p.printed("done")?;
         let other = Worker::start(lua_config(&p.rig.id));
         ask(&other, Command::OpenTable { path: p.file.clone() })?;
@@ -884,7 +931,7 @@ pub fn asks_first(kind: Kind) -> Outcome {
             let Reply::Question(question) = ask(&other, Command::LuaQuestion)? else {
                 return Err("no question".into());
             };
-            ask(&other, Command::RunLua { mark: question.mark, remember: false })?;
+            ask(&other, Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false })?;
             wait_until("the question of the script", || !info().messages.is_empty())?;
             let message = info().messages.remove(0);
             ensure!(message.open == Some(p.rig.pid), "{message:?}");
@@ -1026,7 +1073,7 @@ pub fn role(args: &[String]) {
     ask(&worker, Command::Attach { pid: args[0].parse().unwrap() }).unwrap();
     ask(&worker, Command::OpenTable { path: args[2].clone().into() }).unwrap();
     let Reply::Question(question) = ask(&worker, Command::LuaQuestion).unwrap() else { panic!() };
-    ask(&worker, Command::RunLua { mark: question.mark, remember: false }).unwrap();
+    ask(&worker, Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false }).unwrap();
     loop {
         if let Ok(Reply::Lua(info)) = ask(&worker, Command::LuaInfo) {
             assert!(info.lines.iter().all(|l| l.kind != LineKind::Error), "{:?}", info.lines);

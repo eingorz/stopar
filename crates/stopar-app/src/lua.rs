@@ -354,6 +354,8 @@ pub(crate) struct Lua {
     pub speed: bool,
     /// What the user has allowed: the last question, and what they have changed in the scripts themselves since.
     pub shown: Uses,
+    /// Names of functions that the scripts of the table defined then.
+    pub defined: HashSet<String>,
     /// Scripts of the table at that time.
     pub around: TableScripts,
     /// Scripts whose text Lua has emptied. What is written there next is not trusted like a new script.
@@ -406,6 +408,7 @@ impl Lua {
         self.covered.clear();
         self.shown = Uses::default();
         self.around = TableScripts::default();
+        self.defined.clear();
         self.emptied.clear();
     }
 
@@ -556,11 +559,15 @@ impl TableScripts {
 
 /// What all of them can do together.
 pub(crate) fn uses(scripts: &[LuaText], table: TableScripts) -> Uses {
-    let defined = defined(scripts);
+    uses_among(scripts, &defined(scripts), table)
+}
+
+/// The same when it is known already what all scripts of the table define.
+pub(crate) fn uses_among(scripts: &[LuaText], defined: &HashSet<String>, table: TableScripts) -> Uses {
     let mut all = Uses::default();
     let mut unnamed = 0;
     for script in scripts {
-        all.merge(uses_of(script, &defined));
+        all.merge(uses_of(script, defined));
         // The rest of such an entry is Auto Assembler, and Lua can write any part of it.
         if script.entry.is_some() {
             let code = all.abilities.entry(Ability::Code).or_default();

@@ -64,8 +64,8 @@ impl Worker {
                         catch_unwind(AssertUnwindSafe(run)).unwrap_or(Err(Error::Internal))
                     };
                     match message {
-                        Message::Run(Origin::User, Command::RunLua { mark, remember }, answer) => {
-                            session.run_lua(&mark, remember, answer);
+                        Message::Run(Origin::User, Command::RunLua { mark, seen, remember }, answer) => {
+                            session.run_lua(&mark, &seen, remember, answer);
                         }
                         Message::Run(Origin::User, command @ Command::Freeze { .. }, answer) => {
                             if let Some(answer) = session.toggle_with_lua(&command, answer) {
