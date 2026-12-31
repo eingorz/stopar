@@ -1,10 +1,10 @@
-//! Krátké ptrace zásahy: zastavit všechna vlákna, něco udělat, pustit.
+//! Short ptrace interventions: stop all threads, do something, let them go.
 //!
-//! Když tracer zemře, kernel vlákna sám pustí tam, kde zrovna jsou. Proto musí být cíl v každém
-//! okamžiku ve stavu, ve kterém může běžet dál:
-//! - syscall v cíli běží z krátkého kódu `syscall; jmp $`, takže osiřelé vlákno jen čeká ve
-//!   smyčce, dokud mu hlídací proces nevrátí registry;
-//! - vlákno uvnitř přepisovaných bajtů se nejdřív přesune, pak teprve se bajty přepíšou.
+//! When the tracer dies, the kernel releases the threads right where they are. So at every moment
+//! the target must be in a state in which it can go on:
+//! - a syscall in the target runs from the short code `syscall; jmp $`, so an orphaned thread only
+//!   waits in a loop until the watchdog restores its registers;
+//! - a thread inside the bytes to be patched is moved first, and only then are the bytes replaced.
 
 use crate::journal::{Hijack, Journal, Patch};
 use std::{
@@ -47,7 +47,7 @@ impl From<io::Error> for Failure {
 }
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-/// Wine server se na vlákna připojuje jen na okamžik, tak dlouho odmítnutí nebereme vážně.
+/// Wine server attaches to threads only for a moment, so a refusal is not taken seriously this long.
 const DENIED_GRACE: Duration = Duration::from_millis(200);
 const SYSCALL_STOP: i32 = libc::SIGTRAP | 0x80;
 const PTRACE_SETSIGMASK: libc::c_uint = 0x420b;
@@ -57,14 +57,14 @@ const PTRACE_GET_DISPATCH: libc::c_uint = 0x4211;
 /// `syscall; jmp $`
 const STUB: [u8; 4] = [0x0f, 0x05, 0xeb, 0xfe];
 const CODE64: u64 = 0x33;
-/// Maska po zablokování všeho: SIGKILL a SIGSTOP blokovat nejde.
+/// The mask after blocking everything: SIGKILL and SIGSTOP cannot be blocked.
 const ALL_BLOCKED: u64 = !(1 << (libc::SIGKILL - 1) | 1 << (libc::SIGSTOP - 1));
 
-/// V debug buildu umí testy helper zabít přesně v daném místě.
+/// In a debug build, tests can kill the helper at exactly this point.
 pub fn fault(_stage: &str) {
     #[cfg(debug_assertions)]
     if std::env::var("STOPAR_FAULT").is_ok_and(|s| s == _stage) {
-        // SAFETY: signál posíláme sami sobě.
+        // SAFETY: we send the signal to ourselves.
         unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
         loop {
             std::thread::sleep(Duration::from_secs(1));
@@ -73,12 +73,12 @@ pub fn fault(_stage: &str) {
 }
 
 fn ptrace(request: libc::c_uint, tid: i32, addr: usize, data: usize) -> io::Result<()> {
-    // SAFETY: volající předává adresy platných proměnných, nebo čísla podle dokumentace požadavku.
+    // SAFETY: the caller passes addresses of valid variables, or numbers as the request documents.
     if unsafe { libc::ptrace(request, tid, addr, data) } < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 fn get_regs(tid: i32) -> io::Result<libc::user_regs_struct> {
-    // SAFETY: struktura je jen z čísel, nuly jsou platná hodnota.
+    // SAFETY: the structure holds only numbers, zeros are a valid value.
     let mut regs = unsafe { std::mem::zeroed() };
     ptrace(libc::PTRACE_GETREGS, tid, 0, &raw mut regs as usize)?;
     Ok(regs)
@@ -98,8 +98,8 @@ fn set_sigmask(tid: i32, mask: u64) -> io::Result<()> {
     ptrace(PTRACE_SETSIGMASK, tid, 8, &raw const mask as usize)
 }
 
-/// Zapnutý syscall user dispatch; Wine jím zachytává syscally z Windows kódu.
-/// Kernely před 6.4 požadavek neznají, tam vrací `None`.
+/// Enabled syscall user dispatch; Wine uses it to catch syscalls from Windows code.
+/// Kernels before 6.4 do not know the request, there it returns `None`.
 fn get_dispatch(tid: i32) -> Option<[u64; 4]> {
     let mut config = [0u64; 4];
     ptrace(PTRACE_GET_DISPATCH, tid, 32, &raw mut config as usize).ok()?;
@@ -110,18 +110,18 @@ fn set_dispatch(tid: i32, config: [u64; 4]) -> io::Result<()> {
     ptrace(PTRACE_SET_DISPATCH, tid, 32, &raw const config as usize)
 }
 
-/// Stav procesu nebo vlákna z `/proc`: písmeno stavu a PID traceru.
+/// State of a process or thread from `/proc`: the state letter and the PID of its tracer.
 fn task_status(pid: i32, tid: i32) -> Option<(char, i32)> {
     let status = fs::read_to_string(format!("/proc/{pid}/task/{tid}/status")).ok()?;
     let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).map(str::trim);
     Some((field("State:")?.chars().next()?, field("TracerPid:")?.parse().ok()?))
 }
 
-/// Čeká na další ptrace stop; `None` znamená, že vlákno skončilo.
+/// Waits for the next ptrace stop; `None` means the thread has ended.
 fn wait_stop(tid: i32, deadline: Instant) -> Result<Option<i32>> {
     loop {
         let mut status = 0;
-        // SAFETY: status je platná proměnná.
+        // SAFETY: status is a valid variable.
         match unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) } {
             0 if Instant::now() > deadline => {
                 return fail(FailKind::Timeout, format!("thread {tid} did not stop in time"));
@@ -133,17 +133,17 @@ fn wait_stop(tid: i32, deadline: Instant) -> Result<Option<i32>> {
     }
 }
 
-/// Kam v cíli alokovat.
+/// Where to allocate in the target.
 #[derive(Clone, Copy)]
 pub enum Place {
     Anywhere,
-    /// Volné místo; kdyby ho mezitím někdo zabral, alokace selže.
+    /// Free space; if somebody takes it meanwhile, the allocation fails.
     Free(u64),
-    /// Nepoužitý konec bloku, který si rezervovalo Wine, viz `modules::wine_slack`.
+    /// Unused end of a block reserved by Wine, see `modules::wine_slack`.
     Reserved(u64),
 }
 
-/// Zastavená vlákna. Při zahození se všechna pustí.
+/// Stopped threads. Dropping it releases them all.
 pub struct Stopped {
     pid: i32,
     tids: BTreeSet<i32>,
@@ -152,14 +152,14 @@ pub struct Stopped {
 impl Drop for Stopped {
     fn drop(&mut self) {
         for tid in &self.tids {
-            // Chyba znamená, že vlákno mezitím skončilo.
+            // An error means the thread has ended meanwhile.
             let _ = ptrace(libc::PTRACE_DETACH, *tid, 0, 0);
         }
     }
 }
 
-/// Zastaví všechna vlákna. Po `Timeout` musí volající proces skončit: vlákno, které se
-/// nezastavilo, nejde odpojit jinak.
+/// Stops all threads. After `Timeout` the calling process must exit: a thread that did not
+/// stop cannot be detached in any other way.
 pub fn stop(pid: i32) -> Result<Stopped> {
     let started = Instant::now();
     let deadline = started + STOP_TIMEOUT;
@@ -200,7 +200,7 @@ pub fn stop(pid: i32) -> Result<Stopped> {
     if stopped.tids.is_empty() { fail(FailKind::Gone, "process is gone") } else { Ok(stopped) }
 }
 
-/// Vrací `false`, když vlákno mezitím skončilo.
+/// Returns `false` if the thread has ended meanwhile.
 fn interrupt(tid: i32, deadline: Instant) -> Result<bool> {
     if ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0).is_err() {
         return Ok(false);
@@ -209,7 +209,7 @@ fn interrupt(tid: i32, deadline: Instant) -> Result<bool> {
         if status >> 16 == libc::PTRACE_EVENT_STOP {
             return Ok(true);
         }
-        // Signál, který přišel dřív než naše zastavení, musí cíl dostat.
+        // The target must get a signal that arrived before our stop.
         if ptrace(libc::PTRACE_CONT, tid, 0, libc::WSTOPSIG(status) as usize).is_err() {
             return Ok(false);
         }
@@ -218,7 +218,7 @@ fn interrupt(tid: i32, deadline: Instant) -> Result<bool> {
 }
 
 impl Stopped {
-    /// Provede `mmap` v cíli.
+    /// Performs `mmap` in the target.
     pub fn mmap(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, place: Place, size: u64) -> Result<u64> {
         const SYS_MMAP: u64 = 9;
         const FLAGS: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
@@ -255,7 +255,7 @@ impl Stopped {
         if let Err(e) = &result
             && e.kind == FailKind::Timeout
         {
-            // Vlákno běží, registry mu teď vrátit nejde. Udělá to hlídací proces.
+            // The thread is running, its registers cannot be restored now. The watchdog will do it.
             return result;
         }
         restore_hijack(mem, &saved)?;
@@ -271,8 +271,8 @@ impl Stopped {
         }
         set_sigmask(tid, u64::MAX)?;
         let [rdi, rsi, rdx, r10, r8, r9] = args;
-        // Vlákno mohlo stát v 32bit kódu nebo uvnitř syscallu. `orig_rax` -1 říká, že není co
-        // restartovat; původní hodnota se vrátí s ostatními registry a kernel syscall zopakuje.
+        // The thread may have stopped in 32-bit code or inside a syscall. `orig_rax` -1 says there is
+        // nothing to restart; the original value returns with the other registers and the kernel repeats the syscall.
         let regs = libc::user_regs_struct {
             rax: nr,
             orig_rax: u64::MAX,
@@ -302,7 +302,7 @@ impl Stopped {
         Ok(get_regs(tid)?.rax)
     }
 
-    /// Přepíše bajty na `addr`. Vlákna uvnitř přesune podle `moves`.
+    /// Replaces the bytes at `addr`. Moves threads inside them according to `moves`.
     pub fn patch(
         &self,
         mem: &Memory,
@@ -339,10 +339,10 @@ impl Stopped {
             set_regs(*tid, regs)?;
         }
         fault("patch-before-write");
-        // Jedním zápisem. SIGKILL ho uvnitř stránky nepřeruší; na hranici stránek zůstává
-        // teoretické okno, než hlídací proces bajty vrátí.
+        // In one write. SIGKILL does not interrupt it within a page; at a page border there is
+        // a theoretical window before the watchdog restores the bytes.
         if let Err(e) = mem.write(addr, new) {
-            // Původní bajty vrátí zápis, a když ani ten nejde, hlídací proces podle záznamu.
+            // A write restores the original bytes, and if that fails too, the watchdog does it from the record.
             mem.write(addr, expect)?;
             journal.clear_patch(id);
             return Err(e.into());
@@ -352,7 +352,7 @@ impl Stopped {
     }
 }
 
-/// Vrátí bajty, pokud je mezitím nepřepsal někdo jiný.
+/// Restores the bytes, unless somebody else has replaced them meanwhile.
 pub fn revert(mem: &Memory, journal: &Journal, id: u32, patch: &Patch) -> Result<()> {
     let current = mem.read_vec(patch.addr, patch.len)?;
     if current == patch.new[..patch.len] {
@@ -364,8 +364,8 @@ pub fn revert(mem: &Memory, journal: &Journal, id: u32, patch: &Patch) -> Result
     Ok(())
 }
 
-/// Vrátí vlákno po našem syscallu. Registry až nakonec a jen když vlákno opravdu stojí v našem
-/// kódu: tracer mohl zemřít před jejich změnou i po jejich vrácení.
+/// Restores a thread after our syscall. Registers come last, and only if the thread really is in
+/// our code: the tracer may have died before changing them or after restoring them.
 fn restore_hijack(mem: &Memory, saved: &Hijack) -> io::Result<()> {
     let tid = saved.tid;
     let in_stub: RangeInclusive<u64> = saved.stub..=saved.stub + 2;
@@ -383,14 +383,14 @@ fn restore_hijack(mem: &Memory, saved: &Hijack) -> io::Result<()> {
                 set_regs(tid, &saved.regs)?;
             }
         }
-        // Vlákno skončilo, zbývá jen uklidit kód.
+        // The thread has ended, only the code remains to be cleaned up.
         Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
         Err(e) => return Err(e),
     }
     mem.write(saved.stub, &saved.stub_original).map_err(|e| io::Error::other(e.to_string()))
 }
 
-/// Vrátí vše ze záznamu. Volá se při odpojení i v hlídacím procesu po pádu.
+/// Restores everything in the record. Called on disconnect and in the watchdog after a crash.
 pub fn restore_all(mem: &Memory, journal: &Journal) -> Result<(usize, Vec<String>)> {
     let Some(target) = journal.target().filter(|_| journal.is_dirty()) else { return Ok((0, Vec::new())) };
     let stopped = stop(target.pid)?;
@@ -410,8 +410,8 @@ pub fn restore_all(mem: &Memory, journal: &Journal) -> Result<(usize, Vec<String
     Ok((restored, problems))
 }
 
-/// Místo pro stub: nevyužitý konec stránky s kódem v souborovém mapování. Linker ho plní nulami
-/// a nic na něj neskáče. Nová stránka by na to potřebovala syscall, který teprve chystáme.
+/// Place for the stub: the unused end of a code page in a file mapping. The linker fills it with
+/// zeros and nothing jumps there. A new page would need the very syscall we are preparing.
 fn find_cave(mem: &Memory, maps: &[Mapping]) -> Option<u64> {
     maps.iter().filter(|m| m.exec && m.read && !m.shared && m.is_file()).find_map(|m| {
         let tail: [u8; 16] = mem.read_array(m.end - 16).ok()?;

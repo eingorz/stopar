@@ -1,8 +1,8 @@
-//! „Find what writes/accesses" přes `perf_event_open`. Cíl se nezastavuje a po pádu Stoparu
-//! watchpoint zruší kernel, protože patří k file descriptoru.
+//! "Find what writes/accesses" through `perf_event_open`. The target is not stopped, and after a
+//! crash of Stopar the kernel removes the watchpoint, because it belongs to a file descriptor.
 //!
-//! Kernel po každém zásahu hlásí adresu *za* instrukcí. Zápisy, které za program udělá kernel
-//! (třeba `read()` do bufferu), vidět nejsou: `perf_event_paranoid=2` dovolí jen user space.
+//! After each hit the kernel reports the address *behind* the instruction. Writes the kernel makes
+//! for the program (such as `read()` into a buffer) are not seen: `perf_event_paranoid=2` allows only user space.
 
 use crate::{Error, Result};
 use std::{
@@ -23,15 +23,15 @@ pub enum Access {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hit {
     pub tid: u32,
-    /// Adresa instrukce následující po té, která na paměť sáhla.
+    /// Address of the instruction after the one that touched the memory.
     pub next_ip: u64,
-    /// Selektor `CS`: 0x23 je 32bit kód, 0x33 je 64bit.
+    /// The `CS` selector: 0x23 is 32-bit code, 0x33 is 64-bit.
     pub cs: u64,
-    /// Registry v pořadí `REGS`.
+    /// Registers in the order of `REGS`.
     pub regs: [u64; REGS.len()],
 }
 
-/// Názvy registrů v `Hit::regs`; pořadí určuje kernel.
+/// Names of registers in `Hit::regs`; the kernel sets the order.
 pub const REGS: [&str; 20] = [
     "ax", "bx", "cx", "dx", "si", "di", "bp", "sp", "ip", "flags", "cs", "ss", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
@@ -39,7 +39,7 @@ pub const REGS: [&str; 20] = [
 const REGS_MASK: u64 = 0x00ff_0fff;
 const CS_INDEX: usize = 10;
 
-/// `struct perf_event_attr` do verze 5 (112 bajtů).
+/// `struct perf_event_attr` up to version 5 (112 bytes).
 #[repr(C)]
 #[derive(Default)]
 struct Attr {
@@ -82,12 +82,12 @@ struct Ring {
     base: *mut u8,
 }
 
-// SAFETY: ukazatel vede na mapování, které vlastní jen tahle struktura.
+// SAFETY: the pointer leads to a mapping owned only by this structure.
 unsafe impl Send for Ring {}
 
 impl Drop for Ring {
     fn drop(&mut self) {
-        // SAFETY: base a délka pocházejí z úspěšného mmap v `Ring::open`.
+        // SAFETY: base and length come from a successful mmap in `Ring::open`.
         unsafe { libc::munmap(self.base.cast(), PAGE + DATA) };
     }
 }
@@ -107,7 +107,7 @@ impl Ring {
             sample_regs_user: REGS_MASK,
             ..Attr::default()
         };
-        // SAFETY: attr je platný po celou dobu volání, výsledný fd vlastníme jen my.
+        // SAFETY: attr is valid during the whole call, only we own the resulting fd.
         let fd = unsafe {
             let fd = libc::syscall(libc::SYS_perf_event_open, &attr, tid, -1, -1, PERF_FLAG_FD_CLOEXEC);
             if fd < 0 {
@@ -115,7 +115,7 @@ impl Ring {
             }
             OwnedFd::from_raw_fd(fd as i32)
         };
-        // SAFETY: mapujeme nový úsek, nic existujícího se nepřepíše.
+        // SAFETY: we map a new area, nothing existing is overwritten.
         let base = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -133,7 +133,8 @@ impl Ring {
     }
 
     fn drain(&mut self, out: &mut Vec<Hit>) {
-        // SAFETY: head a tail leží v první stránce ringu, data v dalších; indexy bereme modulo DATA.
+        // SAFETY: head and tail lie in the first page of the ring, data in the next ones; indexes are
+        // taken modulo DATA.
         unsafe {
             let head_ptr = self.base.add(DATA_HEAD).cast::<u64>();
             let tail_ptr = self.base.add(DATA_TAIL).cast::<u64>();
@@ -147,7 +148,7 @@ impl Ring {
                 if size == 0 {
                     break;
                 }
-                // Po IP a TID následuje ABI registrů; nula znamená, že registry chybí.
+                // The register ABI follows IP and TID; zero means the registers are missing.
                 if kind == RECORD_SAMPLE && word(tail + 24) != 0 {
                     let mut regs = [0; REGS.len()];
                     for (i, r) in regs.iter_mut().enumerate() {
@@ -164,7 +165,7 @@ impl Ring {
     }
 }
 
-/// Watchpoint na všech vláknech cíle.
+/// A watchpoint on all threads of the target.
 pub struct Watchpoint {
     pid: i32,
     addr: u64,
@@ -174,7 +175,7 @@ pub struct Watchpoint {
 }
 
 impl Watchpoint {
-    /// `len` je 1, 2, 4 nebo 8 a `addr` je na něj zarovnaná.
+    /// `len` is 1, 2, 4 or 8, and `addr` is aligned to it.
     pub fn open(pid: i32, addr: u64, len: u64, access: Access) -> Result<Self> {
         if !matches!(len, 1 | 2 | 4 | 8) || !addr.is_multiple_of(len) {
             return Err(Error::Io(io::ErrorKind::InvalidInput.into()));
@@ -187,7 +188,7 @@ impl Watchpoint {
         Ok(watch)
     }
 
-    /// Přidá vlákna, která od posledka vznikla.
+    /// Adds threads created since the last call.
     fn add_threads(&mut self) -> Result<()> {
         for entry in fs::read_dir(format!("/proc/{}/task", self.pid))?.flatten() {
             let Some(tid) = entry.file_name().to_str().and_then(|s| s.parse().ok()) else { continue };
@@ -196,7 +197,7 @@ impl Watchpoint {
             }
             match Ring::open(tid, self.addr, self.len, self.access) {
                 Ok(ring) => drop(self.rings.insert(tid, ring)),
-                // Vlákno mezitím skončilo.
+                // The thread has ended meanwhile.
                 Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -204,7 +205,7 @@ impl Watchpoint {
         Ok(())
     }
 
-    /// Čeká nejvýš `timeout` na zásah a vrátí vše, co se nasbíralo.
+    /// Waits for a hit at most `timeout` and returns all that have gathered.
     pub fn poll(&mut self, timeout: Duration) -> Result<Vec<Hit>> {
         self.add_threads()?;
         let mut fds: Vec<libc::pollfd> = self
@@ -212,7 +213,7 @@ impl Watchpoint {
             .values()
             .map(|r| libc::pollfd { fd: r.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 })
             .collect();
-        // SAFETY: fds je platné pole dané délky.
+        // SAFETY: fds is a valid array of the given length.
         unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as u64, timeout.as_millis() as i32) };
         let mut hits = Vec::new();
         for ring in self.rings.values_mut() {

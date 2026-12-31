@@ -1,5 +1,5 @@
-//! Přístup k cílovému procesu: výběr procesu, mapy, paměť, moduly a watchpointy.
-//! Nic tu cíl nezastavuje; ptrace zásahy dělá `stopar-helper`.
+//! Access to the target process: choosing a process, maps, memory, modules and watchpoints.
+//! Nothing here stops the target; `stopar-helper` does the ptrace interventions.
 
 pub mod anticheat;
 pub mod maps;
@@ -17,9 +17,9 @@ use std::{fmt, io};
 
 #[derive(Debug)]
 pub enum Error {
-    /// Kernel přístup odmítl (Yama, cizí uživatel). Pomůže helper.
+    /// The kernel denied access (Yama, another user). The helper can help.
     Permission,
-    /// Proces už neběží.
+    /// The process is no longer running.
     Gone,
     Io(io::Error),
 }

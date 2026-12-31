@@ -1,7 +1,8 @@
-//! Helper Stoparu. Spouští ho Stopar, buď přímo, přes `pkexec`, nebo s `--launch` jako předka hry.
+//! The Stopar helper. Stopar starts it directly, through `pkexec`, or with `--launch` as a parent
+//! of the game.
 //!
-//! Skládá se ze dvou procesů: pracovní mluví se Stoparem a drží ptrace, hlídací (rodič) čeká na
-//! jeho konec a po pádu vrátí cíl do původního stavu.
+//! It consists of two processes: the worker talks to Stopar and holds ptrace, the watchdog (its
+//! parent) waits for its end and restores the target after a crash.
 
 mod journal;
 mod server;
@@ -41,28 +42,28 @@ fn run() -> Result<u8, String> {
         Some(flag) if flag == "--launch" => args.collect(),
         Some(_) => return Err("usage: stopar-helper [--launch PROGRAM [ARGS...]]".into()),
     };
-    // SAFETY: jen čte identitu procesu.
+    // SAFETY: only reads the identity of the process.
     let (uid, euid) = unsafe { (libc::getuid(), libc::geteuid()) };
     let caller = caller_uid(uid, euid)?;
     if euid == 0 && !launch.is_empty() {
         return Err("--launch must not run as root".into());
     }
-    // SAFETY: fd 0 je náš konec socketu a nikdo jiný ho v tomto procesu nepoužívá.
+    // SAFETY: fd 0 is our end of the socket and nobody else in this process uses it.
     let socket = unsafe { OwnedFd::from_raw_fd(0) };
     check_peer(&socket, caller)?;
     let journal = Journal::new().map_err(|e| e.to_string())?;
-    // Po pádu pracovního procesu se hra stane potomkem hlídacího, takže ji smí opravit.
+    // After a crash of the worker the game becomes a child of the watchdog, which may then repair it.
     subreaper();
-    // SAFETY: proces má jediné vlákno.
+    // SAFETY: the process has a single thread.
     match unsafe { libc::fork() } {
         -1 => Err(io::Error::last_os_error().to_string()),
         0 => {
-            // SAFETY: getppid nic nemění.
+            // SAFETY: getppid changes nothing.
             let watchdog = unsafe { libc::getppid() };
             exit(work(socket, caller, journal, &launch, watchdog))
         }
         worker => {
-            // SAFETY: jen nastavuje ignorování signálů, hlídací proces musí přežít Ctrl+C i ukončení relace.
+            // SAFETY: only ignores signals; the watchdog must survive Ctrl+C and the end of the session.
             unsafe {
                 for signal in IGNORED {
                     libc::signal(signal, libc::SIG_IGN);
@@ -73,7 +74,7 @@ fn run() -> Result<u8, String> {
     }
 }
 
-/// Uživatel, za kterého helper jedná. Root smí být jen přes `pkexec`.
+/// The user the helper acts for. Root is allowed only through `pkexec`.
 fn caller_uid(uid: u32, euid: u32) -> Result<u32, String> {
     if uid != euid {
         return Err("must not be installed setuid".into());
@@ -87,9 +88,9 @@ fn caller_uid(uid: u32, euid: u32) -> Result<u32, String> {
     }
 }
 
-/// Na druhém konci musí být týž uživatel.
+/// The other end must belong to the same user.
 fn check_peer(socket: &OwnedFd, caller: u32) -> Result<(), String> {
-    // SAFETY: struktura je jen z čísel a délka odpovídá její velikosti.
+    // SAFETY: the structure holds only numbers and the length matches its size.
     let (result, peer) = unsafe {
         let mut peer: libc::ucred = mem::zeroed();
         let mut len = size_of::<libc::ucred>() as u32;
@@ -104,7 +105,7 @@ fn check_peer(socket: &OwnedFd, caller: u32) -> Result<(), String> {
 }
 
 fn subreaper() {
-    // SAFETY: mění jen to, komu připadnou osiřelí potomci.
+    // SAFETY: changes only who inherits orphaned descendants.
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) };
 }
 
@@ -115,7 +116,7 @@ fn work(socket: OwnedFd, caller: u32, journal: Journal, launch: &[OsString], wat
         [program, args @ ..] => {
             let mut command = Command::new(program);
             command.args(args).env_remove("STOPAR_FAULT").stdin(Stdio::null());
-            // Hra nemá být ve skupině helperu, jinak by ji zasáhly signály určené jemu.
+            // The game must not be in the helper's group, or signals meant for the helper would hit it.
             match command.process_group(0).spawn() {
                 Ok(child) => Some(child.id() as i32),
                 Err(e) => {
@@ -134,10 +135,10 @@ fn work(socket: OwnedFd, caller: u32, journal: Journal, launch: &[OsString], wat
     Server { socket, caller, journal, target: None }.run(watchdog)
 }
 
-/// Čeká na konec pracovního procesu a po pádu vrátí změny.
+/// Waits for the end of the worker and reverts its changes after a crash.
 fn watch(socket: OwnedFd, journal: Journal, worker: i32) -> u8 {
     let mut status = 0;
-    // SAFETY: status je platná proměnná.
+    // SAFETY: status is a valid variable.
     while unsafe { libc::waitpid(worker, &mut status, 0) } < 0 {
         if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
             break;
@@ -155,7 +156,7 @@ fn watch(socket: OwnedFd, journal: Journal, worker: i32) -> u8 {
 fn recover(journal: &Journal) -> (usize, Vec<String>) {
     let Some(target) = journal.target().filter(|_| journal.is_dirty()) else { return (0, Vec::new()) };
     if server::start_time(target.pid).ok() != Some(target.start_time) {
-        // Cíl skončil, není co vracet.
+        // The target has ended, there is nothing to restore.
         return (0, Vec::new());
     }
     match Memory::open(target.pid).map_err(Into::into).and_then(|mem| tracer::restore_all(&mem, journal)) {

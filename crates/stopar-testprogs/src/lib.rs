@@ -1,4 +1,4 @@
-//! Testovací programy sestavené v `build.rs`: cesta, nebo důvod, proč program není.
+//! Test programs built in `build.rs`: the path, or the reason why the program is missing.
 
 pub type Program = Result<&'static str, &'static str>;
 

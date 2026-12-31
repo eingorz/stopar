@@ -1,5 +1,5 @@
-/* Tokeny odpovídají polím gpui_component::Theme. Nic, co GPUI neumí: žádný
-   backdrop-filter, gradient, letter-spacing ani CSS animace. */
+/* Tokens match the fields of gpui_component::Theme. Nothing GPUI cannot do: no
+   backdrop-filter, gradient, letter-spacing or CSS animation. */
 @font-face { font-family: Inter; font-weight: 400; src: url(../assets/fonts/Inter-Regular.ttf); }
 @font-face { font-family: Inter; font-weight: 500; src: url(../assets/fonts/Inter-Medium.ttf); }
 @font-face { font-family: Inter; font-weight: 600; src: url(../assets/fonts/Inter-SemiBold.ttf); }
@@ -83,7 +83,7 @@ kbd { font: 500 11px/16px Inter; color: var(--text-2); border: 1px solid var(--l
 .tr.cur::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 2px; background: var(--accent); }
 .kv { display: grid; grid-template-columns: 1fr auto; row-gap: 6px; }
 
-/* scrollbar GPUI kreslí jako overlay */
+/* GPUI draws the scrollbar as an overlay */
 .body { position: relative; }
 .thumb { position: absolute; right: 2px; width: 5px; border-radius: 3px; background: #3a3d44; }
 

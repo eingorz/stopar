@@ -1,4 +1,4 @@
-//! `/proc/pid/maps`. Čtení vyžaduje jen `PTRACE_MODE_READ`, Yama ho neomezuje.
+//! `/proc/pid/maps`. Reading needs only `PTRACE_MODE_READ`, which Yama does not restrict.
 
 use crate::Result;
 use std::fs;
@@ -13,7 +13,7 @@ pub struct Mapping {
     pub shared: bool,
     pub offset: u64,
     pub inode: u64,
-    /// Cesta, `[heap]` a podobně; prázdné u anonymní paměti.
+    /// Path, `[heap]` and the like; empty for anonymous memory.
     pub path: String,
 }
 
@@ -44,7 +44,7 @@ impl Mapping {
 }
 
 pub fn read(pid: i32) -> Result<Vec<Mapping>> {
-    // Cesty nemusí být UTF-8.
+    // Paths need not be UTF-8.
     Ok(parse(&String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/maps"))?)))
 }
 
@@ -78,8 +78,8 @@ fn parse_line(line: &str) -> Option<Mapping> {
     })
 }
 
-/// Nejbližší volné místo k `near`, kam dosáhne skok rel32 (±2 GB), zarovnané na 64 kB.
-/// Vynechává okolí, kam roste heap a zásobník.
+/// Free space nearest to `near` within reach of a rel32 jump (±2 GB), aligned to 64 kB.
+/// Leaves out the areas into which the heap and the stack grow.
 pub fn free_near(maps: &[Mapping], near: u64, size: u64, limit: u64) -> Option<u64> {
     const ALIGN: u64 = 0x1_0000;
     const REACH: u64 = 0x7fff_0000;

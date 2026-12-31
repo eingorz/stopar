@@ -1,5 +1,5 @@
-//! Pozná známý anti-cheat, aby UI mohlo před připojením varovat. Přístup neblokuje a anti-cheat
-//! nijak neobchází.
+//! Recognizes known anti-cheat so that the UI can warn before attaching. It does not block access
+//! and does not get around anti-cheat in any way.
 
 use crate::Mapping;
 
@@ -16,7 +16,7 @@ const KNOWN: &[(&str, &str)] = &[
     ("equ8", "EQU8"),
 ];
 
-/// Hledá jen v názvech načtených souborů, ne v celé cestě.
+/// Looks only at names of loaded files, not at whole paths.
 pub fn detect(maps: &[Mapping]) -> Option<&'static str> {
     maps.iter().filter_map(|m| m.file_name()).find_map(|name| {
         let name = name.to_ascii_lowercase();

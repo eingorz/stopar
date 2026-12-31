@@ -1,7 +1,7 @@
-//! Záznam zásahů ve sdílené paměti pracovního a hlídacího procesu.
+//! Record of interventions in memory shared by the worker and the watchdog.
 //!
-//! Pracovní proces zapíše původní stav dřív, než cíl změní. Po `kill -9` paměť zůstane
-//! a hlídací proces podle ní cíl vrátí.
+//! The worker stores the original state before it changes the target. The memory outlives
+//! `kill -9`, and the watchdog restores the target from it.
 
 use std::{
     io, ptr,
@@ -11,14 +11,14 @@ use stopar_helper::protocol::MAX_PATCH;
 
 pub const MAX_PATCHES: usize = 64;
 
-/// Vlákno, které právě provádí náš syscall.
+/// A thread that is executing our syscall.
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Hijack {
     pub tid: i32,
     pub regs: libc::user_regs_struct,
     pub sigmask: u64,
-    /// Nastavení syscall user dispatch, pokud ho vlákno mělo zapnuté.
+    /// Settings of syscall user dispatch, if the thread had it enabled.
     pub dispatch: Option<[u64; 4]>,
     pub stub: u64,
     pub stub_original: [u8; 4],
@@ -37,7 +37,7 @@ pub struct Patch {
 #[repr(C)]
 pub struct Target {
     pub pid: i32,
-    /// Čas startu: pozná, že PID mezitím dostal jiný proces.
+    /// Start time: reveals that another process got the PID meanwhile.
     pub start_time: u64,
 }
 
@@ -59,7 +59,7 @@ pub struct Journal(*mut Shared);
 
 impl Journal {
     pub fn new() -> io::Result<Self> {
-        // SAFETY: nové anonymní mapování; nuly znamenají neaktivní sloty.
+        // SAFETY: a new anonymous mapping; zeros mean inactive slots.
         let base = unsafe {
             libc::mmap(
                 ptr::null_mut(),
@@ -74,33 +74,33 @@ impl Journal {
     }
 
     pub fn set_target(&self, value: Target) {
-        // SAFETY: ukazatel míří do mapování, které se nikdy neuvolní.
+        // SAFETY: the pointer leads to a mapping that is never freed.
         unsafe { set(&raw mut (*self.0).target, value) }
     }
 
     pub fn target(&self) -> Option<Target> {
-        // SAFETY: viz set_target.
+        // SAFETY: see set_target.
         unsafe { get(&raw const (*self.0).target) }
     }
 
     pub fn set_hijack(&self, value: Hijack) {
-        // SAFETY: viz set_target.
+        // SAFETY: see set_target.
         unsafe { set(&raw mut (*self.0).hijack, value) }
     }
 
     pub fn hijack(&self) -> Option<Hijack> {
-        // SAFETY: viz set_target.
+        // SAFETY: see set_target.
         unsafe { get(&raw const (*self.0).hijack) }
     }
 
     pub fn clear_hijack(&self) {
-        // SAFETY: viz set_target.
+        // SAFETY: see set_target.
         unsafe { clear(&raw const (*self.0).hijack) }
     }
 
     pub fn add_patch(&self, value: Patch) -> Option<u32> {
         let id = (0..MAX_PATCHES as u32).find(|id| self.patch(*id).is_none())?;
-        // SAFETY: id je v mezích pole, jinak viz set_target.
+        // SAFETY: id is within the array, otherwise see set_target.
         unsafe { set(&raw mut (*self.0).patches[id as usize], value) }
         Some(id)
     }
@@ -109,13 +109,13 @@ impl Journal {
         if id as usize >= MAX_PATCHES {
             return None;
         }
-        // SAFETY: id je v mezích pole, jinak viz set_target.
+        // SAFETY: id is within the array, otherwise see set_target.
         unsafe { get(&raw const (*self.0).patches[id as usize]) }
     }
 
     pub fn clear_patch(&self, id: u32) {
         assert!((id as usize) < MAX_PATCHES);
-        // SAFETY: id je v mezích pole, jinak viz set_target.
+        // SAFETY: id is within the array, otherwise see set_target.
         unsafe { clear(&raw const (*self.0).patches[id as usize]) }
     }
 
@@ -128,7 +128,7 @@ impl Journal {
     }
 }
 
-/// Příznak se nastaví až po hodnotě, takže pád uprostřed nenechá napůl zapsaný záznam.
+/// The flag is set after the value, so a crash in between leaves no half-written record.
 unsafe fn set<T>(slot: *mut Slot<T>, value: T) {
     unsafe {
         ptr::write_volatile(&raw mut (*slot).value, value);

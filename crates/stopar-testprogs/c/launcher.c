@@ -1,4 +1,4 @@
-/* Napodobenina launcheru: spustí program z argumentů a čeká na něj. */
+/* Imitation of a launcher: starts the program from its arguments and waits for it. */
 #include <string.h>
 #include <windows.h>
 

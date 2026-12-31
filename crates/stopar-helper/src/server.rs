@@ -1,4 +1,4 @@
-//! Pracovní proces: ověřuje požadavky a provádí je na jednom cíli.
+//! The worker: checks requests and carries them out on one target.
 
 use crate::{
     journal::{Journal, Target},
@@ -25,7 +25,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// Běží, dokud se nezavře spojení nebo nezmizí hlídací proces. Pak vrátí všechny změny.
+    /// Runs until the connection closes or the watchdog disappears. Then it reverts all changes.
     pub fn run(&mut self, watchdog: i32) -> i32 {
         let Ok(watchdog) = pidfd_open(watchdog) else { return 1 };
         loop {
@@ -34,8 +34,8 @@ impl Server {
                 events: libc::POLLIN,
                 revents: 0,
             });
-            // SAFETY: fds je platné pole; waitpid jen sbírá ukončené potomky, žádné vlákno teď
-            // není zastavené přes ptrace.
+            // SAFETY: fds is a valid array; waitpid only collects ended children, no thread is stopped
+            // through ptrace now.
             unsafe {
                 libc::poll(fds.as_mut_ptr(), 2, 500);
                 while libc::waitpid(-1, ptr::null_mut(), libc::WNOHANG) > 0 {}
@@ -54,7 +54,7 @@ impl Server {
             let fatal = matches!(response, Response::Failed { kind: FailKind::Timeout, .. });
             let sent = protocol::send(&self.socket, &response, fd);
             if fatal {
-                // Nezastavené vlákno uvolní až náš konec. Zbytek vrátí hlídací proces.
+                // Only our end releases a thread that did not stop. The watchdog restores the rest.
                 return 1;
             }
             if sent.is_err() {
@@ -105,8 +105,8 @@ impl Server {
         if self.target.is_some() {
             return fail(FailKind::Invalid, "helper already has a target");
         }
-        // Nejdřív otevřít, pak ověřit. Fd patří k paměti, kterou proces měl při otevření, takže
-        // pozdější exec setuid programu už nic nezíská.
+        // Open first, then check. The fd belongs to the memory the process had when it was opened, so
+        // a later exec of a setuid program gains nothing.
         let mem = Memory::open(pid)?;
         check_owner(pid, self.caller)?;
         let target = Target { pid, start_time: start_time(pid)? };
@@ -115,7 +115,7 @@ impl Server {
         Ok(())
     }
 
-    /// Zastaví cíl a znovu ověří, že je to pořád týž proces téhož uživatele.
+    /// Stops the target and checks again that it is still the same process of the same user.
     fn stop(&self) -> Result<(tracer::Stopped, &Memory)> {
         let Some((target, mem)) = &self.target else { return fail(FailKind::Invalid, "no target") };
         let stopped = tracer::stop(target.pid)?;
@@ -147,14 +147,14 @@ impl Server {
     }
 }
 
-/// Cíl musí patřit volajícímu a nesmí mít nic navíc: root helper nesmí obejít ochranu
-/// setuid programů, programů s capabilities ani těch, které si zakázaly dump (ssh-agent).
+/// The target must belong to the caller and have nothing extra: a root helper must not get around
+/// the protection of setuid programs, programs with capabilities or those that disabled dumps (ssh-agent).
 fn check_owner(pid: i32, caller: u32) -> Result<()> {
     let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
     let field = |name: &str| status.lines().find_map(|l| l.strip_prefix(name)).unwrap_or_default();
     let mut uids = field("Uid:").split_whitespace().peekable();
     let same_uid = uids.peek().is_some() && uids.all(|u| u.parse() == Ok(caller));
-    // Vlastníkem adresáře v /proc je u takto chráněného procesu root.
+    // The /proc directory of a process protected this way belongs to root.
     let dumpable = fs::metadata(format!("/proc/{pid}"))?.uid() == caller;
     let own_namespace = fs::read_link(format!("/proc/{pid}/ns/user"))? == fs::read_link("/proc/self/ns/user")?;
     let capable = own_namespace && u64::from_str_radix(field("CapPrm:").trim(), 16) != Ok(0);
@@ -168,13 +168,13 @@ fn check_owner(pid: i32, caller: u32) -> Result<()> {
 pub fn start_time(pid: i32) -> io::Result<u64> {
     let stat = fs::read(format!("/proc/{pid}/stat"))?;
     let stat = String::from_utf8_lossy(&stat);
-    // Za jménem v závorkách je start na 20. místě.
+    // The start time is the 20th field after the name in parentheses.
     let value = stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().nth(19)?.parse().ok());
     value.ok_or(io::ErrorKind::InvalidData.into())
 }
 
 fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
-    // SAFETY: vrácený fd nikdo jiný nevlastní.
+    // SAFETY: nobody else owns the returned fd.
     unsafe {
         let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
         if fd < 0 { Err(io::Error::last_os_error()) } else { Ok(OwnedFd::from_raw_fd(fd as i32)) }
@@ -187,10 +187,10 @@ mod tests {
 
     #[test]
     fn owner_check_accepts_only_own_processes() {
-        // SAFETY: jen čte identitu procesu.
+        // SAFETY: only reads the identity of the process.
         let uid = unsafe { libc::getuid() };
         assert!(check_owner(std::process::id() as i32, uid).is_ok());
-        // Čte se jen /proc/1/status, paměť init procesu se neotevírá.
+        // Only /proc/1/status is read, the memory of the init process is not opened.
         assert!(check_owner(1, uid).is_err());
         assert!(check_owner(std::process::id() as i32, uid + 1).is_err());
     }

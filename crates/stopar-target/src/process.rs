@@ -1,4 +1,4 @@
-//! Seznam procesů a nalezení skutečné hry mezi procesy launcheru a Wine.
+//! List of processes, and finding the real game among processes of a launcher and Wine.
 
 use crate::{Mapping, maps};
 use std::{
@@ -9,11 +9,11 @@ use std::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// Windows program, který není součástí Wine ani známý launcher.
+    /// A Windows program that is neither part of Wine nor a known launcher.
     WindowsProgram,
-    /// Program, který jen spouští jiný.
+    /// A program that only starts another one.
     Launcher,
-    /// Služby a pomocné programy Wine a Protonu.
+    /// Services and helper programs of Wine and Proton.
     WineSystem,
     Native,
 }
@@ -31,7 +31,7 @@ pub struct Process {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pick {
     Game(i32),
-    /// Víc možností, rozhodne uživatel.
+    /// Several candidates, the user decides.
     Ambiguous(Vec<i32>),
     None,
 }
@@ -68,7 +68,7 @@ impl Process {
         let dir = format!("/proc/{pid}");
         let uid = fs::metadata(&dir).ok()?.uid();
         let stat = String::from_utf8_lossy(&fs::read(format!("{dir}/stat")).ok()?).into_owned();
-        // comm může obsahovat závorky i mezery, proto od konce.
+        // comm may contain parentheses and spaces, hence from the end.
         let comm = stat.get(stat.find('(')? + 1..stat.rfind(')')?)?.to_owned();
         let ppid = stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()?;
         let raw = fs::read(format!("{dir}/cmdline")).unwrap_or_default();
@@ -80,7 +80,7 @@ impl Process {
         Some(Self { pid, ppid, uid, name, cmdline, role })
     }
 
-    /// Má proces v paměti `.exe`, podle kterého se jmenuje?
+    /// Does the process have the `.exe` it is named after in memory?
     pub fn has_exe_mapped(&self, maps: &[Mapping]) -> bool {
         maps.iter().filter_map(Mapping::file_name).any(|n| n.eq_ignore_ascii_case(&self.name))
     }
@@ -95,7 +95,7 @@ fn classify(loader: &str, comm: &str, cmdline: &[String]) -> (String, Role) {
     }
     let lower = exe.to_ascii_lowercase();
     if !lower.ends_with(".exe") {
-        // `wine něco` před načtením programu.
+        // `wine something` before the program is loaded.
         return (comm.to_owned(), Role::WineSystem);
     }
     let role = if WINE_SYSTEM.contains(&lower.as_str()) {
@@ -116,7 +116,7 @@ pub fn list() -> Vec<Process> {
     all
 }
 
-/// `root` a všichni jeho potomci.
+/// `root` and all its descendants.
 pub fn tree(all: &[Process], root: i32) -> Vec<Process> {
     let mut children: HashMap<i32, Vec<&Process>> = HashMap::new();
     for p in all {
@@ -136,7 +136,7 @@ pub fn tree(all: &[Process], root: i32) -> Vec<Process> {
     out
 }
 
-/// Vybere hru mezi procesy launcheru: program Windows, který má svůj `.exe` opravdu v paměti.
+/// Picks the game among processes of a launcher: a Windows program that really has its `.exe` in memory.
 pub fn pick_game(processes: &[Process]) -> Pick {
     pick_with(processes, |p| maps::read(p.pid).is_ok_and(|m| p.has_exe_mapped(&m)))
 }

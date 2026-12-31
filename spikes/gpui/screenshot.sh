@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Uloží snímek okna spiku. GNOME nedovolí aplikaci tiše snímat cizí Wayland okna a
-# GPUI 0.3.0 neumí na Linuxu render_to_image, proto se spike pustí přes XWayland
-# a `import` (ImageMagick) přečte jen jeho okno.
-# Použití: ./screenshot.sh <out.png> [příkazy driveru, jeden na řádek]
+# Saves a picture of the spike's window. GNOME does not let an app silently capture other Wayland
+# windows, and GPUI 0.3.0 has no render_to_image on Linux, so the spike runs through XWayland
+# and `import` (ImageMagick) reads only its window.
+# Usage: ./screenshot.sh <out.png> [driver commands, one per line]
 set -euo pipefail
 out=$(realpath -m "$1"); commands=${2:-}
 cd "$(dirname "$0")"

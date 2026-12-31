@@ -1,6 +1,6 @@
 [package]
 name = "stopar-target"
-description = "Procesy, mapy paměti, čtení a zápis, moduly ELF a PE, watchpointy"
+description = "Processes, memory maps, reading and writing, ELF and PE modules, watchpoints"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

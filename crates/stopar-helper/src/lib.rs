@@ -1,8 +1,8 @@
-//! Protokol a klient helperu.
+//! Protocol and client of the helper.
 //!
-//! Helper dostane jako stdin jeden konec `SOCK_SEQPACKET` socketpairu. Umí jen čtyři věci:
-//! otevřít paměť procesu volajícího uživatele, alokovat v něm, přepsat pár bajtů a vrátit je.
-//! Všechno, co přepsal, vrátí, když se spojení zavře.
+//! The helper gets one end of a `SOCK_SEQPACKET` socketpair as stdin. It can do only four things:
+//! open the memory of a process of the calling user, allocate in it, replace a few bytes and restore them.
+//! It restores everything it replaced when the connection closes.
 
 pub mod protocol;
 
@@ -20,7 +20,7 @@ use std::{
 };
 use stopar_target::Memory;
 
-/// Helper sám omezuje zásah na jednotky sekund, tohle je pojistka navíc.
+/// The helper itself limits an intervention to a few seconds, this is one more safeguard.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug)]
@@ -29,12 +29,12 @@ pub enum Error {
         kind: FailKind,
         message: String,
     },
-    /// Pracovní proces helperu spadl. Hlídací proces po něm uklidil, nebo hlásí, co se nepovedlo.
+    /// The worker of the helper crashed. The watchdog cleaned up, or reports what it could not restore.
     HelperDied {
         restored: usize,
         problems: Vec<String>,
     },
-    /// Helper se nespustil, uživatel zavřel dotaz na heslo, nebo spadl i hlídací proces.
+    /// The helper did not start, the user closed the password prompt, or the watchdog crashed as well.
     Disconnected,
     Io(io::Error),
 }
@@ -74,19 +74,19 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Helper pod stejným uživatelem: stačí pro proces ve vlastním user namespace (Proton).
+/// The helper under the same user: enough for a process in its own user namespace (Proton).
 pub fn direct(helper: &Path) -> Command {
     Command::new(helper)
 }
 
-/// Helper s právy roota po zadání hesla.
+/// The helper with root rights after entering a password.
 pub fn privileged(helper: &Path) -> Command {
     let mut command = Command::new("pkexec");
     command.arg(helper);
     command
 }
 
-/// Helper, který hru sám spustí, takže je jejím předkem a Yama mu přístup dovolí.
+/// A helper that starts the game itself, so it is its ancestor and Yama grants it access.
 pub fn launching<S: AsRef<OsStr>>(helper: &Path, program: &OsStr, args: impl IntoIterator<Item = S>) -> Command {
     let mut command = Command::new(helper);
     command.arg("--launch").arg(program).args(args);
@@ -96,24 +96,24 @@ pub fn launching<S: AsRef<OsStr>>(helper: &Path, program: &OsStr, args: impl Int
 pub struct Client {
     socket: OwnedFd,
     child: Child,
-    /// PID programu spuštěného přes [`launching`].
+    /// PID of the program started through [`launching`].
     pub launched: Option<i32>,
-    /// Pracovní proces, který drží ptrace.
+    /// The worker, which holds ptrace.
     pub worker: i32,
 }
 
 impl Client {
-    /// Spustí helper a počká na něj. U [`privileged`] trvá, dokud uživatel nezadá heslo.
+    /// Starts the helper and waits for it. With [`privileged`] that lasts until the user enters the password.
     pub fn start(mut command: Command) -> Result<Self> {
         let mut fds = [0; 2];
-        // SAFETY: fds má místo na dva deskriptory, po úspěchu je vlastníme jen my.
+        // SAFETY: fds has room for two descriptors; after success only we own them.
         let (ours, theirs) = unsafe {
             if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) < 0 {
                 return Err(io::Error::last_os_error().into());
             }
             (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
         };
-        // Vlastní process group: Ctrl+C v terminálu nesmí shodit helper dřív, než po sobě uklidí.
+        // Its own process group: Ctrl+C in a terminal must not end the helper before it cleans up.
         let child = command.stdin(Stdio::from(theirs)).process_group(0).spawn()?;
         drop(command);
         let mut client = Self { socket: ours, child, launched: None, worker: 0 };
@@ -131,7 +131,7 @@ impl Client {
         self.child.id() as i32
     }
 
-    /// Helper ověří, že proces patří volajícímu, a předá fd na jeho paměť.
+    /// The helper checks that the process belongs to the caller and passes an fd to its memory.
     pub fn open(&mut self, pid: i32) -> Result<Memory> {
         match self.call(&Request::Open { pid })? {
             (Response::Opened, Some(fd)) => Ok(Memory::from_fd(pid, fd)),
@@ -139,7 +139,7 @@ impl Client {
         }
     }
 
-    /// Spustitelná paměť v cíli. S `near` v dosahu skoku rel32, jinak kdekoli.
+    /// Executable memory in the target. With `near`, within reach of a rel32 jump, otherwise anywhere.
     pub fn alloc(&mut self, near: Option<u64>, size: u32) -> Result<u64> {
         match self.call(&Request::Alloc { near, size })?.0 {
             Response::Allocated { addr } => Ok(addr),
@@ -147,7 +147,7 @@ impl Client {
         }
     }
 
-    /// Přepíše `expect` na `new`. `moves` říká, kam přesunout vlákno stojící uprostřed.
+    /// Replaces `expect` with `new`. `moves` says where to move a thread that stands in the middle.
     pub fn patch(&mut self, addr: u64, expect: &[u8], new: &[u8], moves: &[(u64, u64)]) -> Result<u32> {
         let request = Request::Patch { addr, expect: expect.to_vec(), new: new.to_vec(), moves: moves.to_vec() };
         match self.call(&request)?.0 {
@@ -163,7 +163,7 @@ impl Client {
         }
     }
 
-    /// Další zpráva bez dotazu; používá se ke zjištění, že helper spadl.
+    /// The next message without a request; used to find out that the helper crashed.
     pub fn wait_for_crash(&mut self) -> Error {
         match self.receive(Some(REPLY_TIMEOUT)) {
             Ok((other, _)) => unexpected(other),
@@ -173,7 +173,7 @@ impl Client {
 
     fn call(&mut self, request: &Request) -> Result<(Response, Option<OwnedFd>)> {
         if let Err(e) = protocol::send(&self.socket, request, None) {
-            // Zpráva o pádu může čekat ve frontě.
+            // A message about a crash may be waiting in the queue.
             return Err(self.receive(Some(Duration::ZERO)).err().unwrap_or(e.into()));
         }
         self.receive(Some(REPLY_TIMEOUT))
@@ -190,7 +190,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        // SAFETY: jen zavírá spojení na platném fd; helper na to vrátí změny a skončí.
+        // SAFETY: only closes the connection on a valid fd; the helper then reverts its changes and ends.
         unsafe { libc::shutdown(self.socket.as_raw_fd(), libc::SHUT_RDWR) };
         let deadline = Instant::now() + Duration::from_secs(10);
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {

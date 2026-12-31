@@ -6,13 +6,13 @@ license = "MIT"
 publish = false
 
 [features]
-# In-process ovládání a screenshoty (viz README). Jen pro vývoj.
+# In-process control and screenshots (see README). For development only.
 driver = ["gpui-kit/driver"]
 
 [dependencies]
 gpui-kit = "=1.2.0"
 
-# Samostatný workspace, aby spike nezasahoval do budoucích crates.
+# A separate workspace, so that the spike does not affect the crates.
 [workspace]
 
 [profile.dev.package."*"]

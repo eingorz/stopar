@@ -1,9 +1,9 @@
-//! Sestaví testovací programy. Když překladač chybí, sestavení nespadne: důvod se předá testům
-//! a ty se ukážou jako přeskočené.
+//! Builds the test programs. A missing compiler does not fail the build: the reason is passed to the
+//! tests, which then show up as skipped.
 use std::{env, path::Path, process::Command};
 
-/// Sekce zarovnané jako ve skutečných hrách. Wine je pak nečte přes mmap, ale kopíruje do anonymní
-/// paměti, takže v maps nemají jméno souboru.
+/// Sections aligned as in real games. Wine then does not mmap them but copies them to anonymous
+/// memory, so they have no file name in maps.
 const ALIGN: &str = "-Wl,--file-alignment,512";
 
 fn main() {
@@ -17,7 +17,7 @@ fn main() {
         ("WIN32", "target32.exe", "target.c", &["winegcc", "-b", "i386-windows", "-mwindows", ALIGN, "-O1"]),
         ("LAUNCHER", "GameLauncher.exe", "launcher.c", &["winegcc", "-b", "x86_64-windows", "-mwindows", ALIGN, "-O1"]),
     ];
-    // Windows varianty nemají konzoli, stejně jako hry.
+    // The Windows variants have no console, like games.
     for (key, file, source, cmd) in builds {
         let path = Path::new(&out).join(file);
         let result = Command::new(cmd[0]).args(&cmd[1..]).arg("-o").arg(&path).arg(format!("c/{source}")).output();
@@ -25,7 +25,7 @@ fn main() {
             Ok(o) if o.status.success() => String::new(),
             Ok(o) => {
                 println!("cargo:warning={file}: {}", String::from_utf8_lossy(&o.stderr).replace('\n', " | "));
-                format!("{} neumí sestavit {file}", cmd[0])
+                format!("{} cannot build {file}", cmd[0])
             }
             Err(e) => format!("{}: {e}", cmd[0]),
         };

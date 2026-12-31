@@ -1,6 +1,6 @@
 [package]
 name = "stopar-testprogs"
-description = "Testovací programy pro cargo test; jen dev-dependency"
+description = "Test programs for cargo test; a dev-dependency only"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

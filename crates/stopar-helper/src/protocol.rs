@@ -1,4 +1,4 @@
-//! Zprávy mezi Stoparem a helperem: jedna zpráva je jeden paket s JSON, fd jde přes `SCM_RIGHTS`.
+//! Messages between Stopar and the helper: one message is one packet of JSON, fds use `SCM_RIGHTS`.
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-/// Nejdelší přepis: stačí na 14bajtový skok a dorovnání na celou instrukci.
+/// Longest patch: enough for a 14-byte jump padded to whole instructions.
 pub const MAX_PATCH: usize = 32;
 pub const MAX_ALLOC: u32 = 1 << 20;
 const MAX_MESSAGE: usize = 16 << 10;
@@ -34,17 +34,17 @@ pub enum Response {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FailKind {
-    /// Kernel přístup odmítl, pomůže helper s heslem.
+    /// The kernel denied access; the helper with a password can help.
     Permission,
-    /// Proces nepatří volajícímu uživateli.
+    /// The process does not belong to the calling user.
     NotOwned,
     Gone,
-    /// Proces drží jiný debugger.
+    /// Another debugger holds the process.
     Busy,
     Timeout,
-    /// V paměti není, co volající čekal.
+    /// Memory does not contain what the caller expected.
     Conflict,
-    /// V dosahu skoku není volné místo.
+    /// There is no free space within reach of a jump.
     NoSpace,
     Invalid,
     Other,
@@ -60,8 +60,8 @@ pub fn send<T: Serialize>(socket: &impl AsRawFd, message: &T, fd: Option<RawFd>)
     }
     let mut iov = libc::iovec { iov_base: body.as_ptr().cast_mut().cast(), iov_len: body.len() };
     let mut control = Control([0; 64]);
-    // SAFETY: všechny ukazatele v msghdr míří na proměnné, které přežijí volání, a control je
-    // dost velký a zarovnaný pro jednu zprávu SCM_RIGHTS.
+    // SAFETY: all pointers in msghdr lead to variables that outlive the call, and control is large
+    // enough and aligned for one SCM_RIGHTS message.
     let sent = unsafe {
         let mut msg: libc::msghdr = mem::zeroed();
         msg.msg_iov = &mut iov;
@@ -80,7 +80,7 @@ pub fn send<T: Serialize>(socket: &impl AsRawFd, message: &T, fd: Option<RawFd>)
     if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
-/// Zavřené spojení hlásí jako `UnexpectedEof`, vypršení času jako `TimedOut`.
+/// Reports a closed connection as `UnexpectedEof` and a timeout as `TimedOut`.
 pub fn receive<T: DeserializeOwned>(
     socket: &impl AsRawFd,
     timeout: Option<Duration>,
@@ -88,7 +88,7 @@ pub fn receive<T: DeserializeOwned>(
     let mut poll = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let millis = timeout.map_or(-1, |t| t.as_millis() as i32);
     loop {
-        // SAFETY: poll je jedna platná struktura.
+        // SAFETY: poll is one valid structure.
         match unsafe { libc::poll(&mut poll, 1, millis) } {
             0 => return Err(io::ErrorKind::TimedOut.into()),
             n if n > 0 => break,
@@ -100,7 +100,7 @@ pub fn receive<T: DeserializeOwned>(
     let mut iov = libc::iovec { iov_base: body.as_mut_ptr().cast(), iov_len: body.len() };
     let mut control = Control([0; 64]);
     let mut fd = None;
-    // SAFETY: viz `send`; přijatý fd nikdo jiný nevlastní.
+    // SAFETY: see `send`; nobody else owns the received fd.
     let (got, flags) = unsafe {
         let mut msg: libc::msghdr = mem::zeroed();
         msg.msg_iov = &mut iov;

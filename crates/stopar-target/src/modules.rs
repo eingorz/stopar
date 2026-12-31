@@ -1,7 +1,7 @@
-//! Seznam modulů bez Windows API: hlavičky ELF a PE v paměti a seznam loaderu v PEB.
+//! List of modules without the Windows API: ELF and PE headers in memory and the loader list in the PEB.
 //!
-//! 32bit hra v novém Wine (WoW64) běží v 64bit procesu a má dva PEB. Oba hledáme přes TEB:
-//! obsahuje ukazatel sám na sebe a na PEB, takže jde najít bez ptrace.
+//! A 32-bit game in new Wine (WoW64) runs in a 64-bit process and has two PEBs. Both are found
+//! through the TEB: it points to itself and to the PEB, so it can be found without ptrace.
 
 use crate::{Mapping, Memory, Result};
 use std::collections::HashMap;
@@ -21,13 +21,13 @@ pub enum ModuleKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Module {
     pub name: String,
-    /// Linuxová cesta z maps, jinak windowsová cesta z loaderu.
+    /// The Linux path from maps, or else the Windows path from the loader.
     pub path: String,
     pub base: u64,
     pub size: u64,
     pub kind: ModuleKind,
     pub bits: Bits,
-    /// PE modul je i v seznamu loaderu v PEB. U ELF vždy `false`.
+    /// The PE module is also in the loader list in the PEB. Always `false` for ELF.
     pub in_loader: bool,
 }
 
@@ -80,18 +80,18 @@ pub fn list(mem: &Memory, maps: &[Mapping]) -> Vec<Module> {
     modules
 }
 
-/// Modul podle jména bez ohledu na velikost písmen. Přednost má ten, který zná loader.
+/// A module by name, ignoring case. One known to the loader takes precedence.
 pub fn find<'a>(modules: &'a [Module], name: &str) -> Option<&'a Module> {
     let mut hits: Vec<_> = modules.iter().filter(|m| m.name.eq_ignore_ascii_case(name)).collect();
     hits.sort_by_key(|m| !m.in_loader);
     hits.first().copied()
 }
 
-/// Místo pro kód ve 32bit programu pod novým Wine.
+/// Space for code in a 32-bit program under new Wine.
 ///
-/// Wine si v něm rezervuje celé 4 GB, takže volná adresa neexistuje a cizí mapování uvnitř
-/// rezervace by Wine časem přepsalo. Samo ale alokuje jen po 64 kB, takže zbytek posledního bloku
-/// za modulem nepoužije, dokud je modul načtený. Bereme proto jen moduly, které se neuvolňují.
+/// Wine reserves the whole 4 GB there, so no address is free, and Wine would eventually overwrite
+/// a foreign mapping inside the reservation. It allocates only in 64 kB units, though, so it does not
+/// use the rest of the last block of a module while that is loaded. So only modules that are never unloaded count.
 pub fn wine_slack(mem: &Memory, maps: &[Mapping], size: u64) -> Option<u64> {
     const GRANULARITY: u64 = 0x1_0000;
     const PERMANENT: &[&str] =
@@ -109,7 +109,7 @@ pub fn wine_slack(mem: &Memory, maps: &[Mapping], size: u64) -> Option<u64> {
     })
 }
 
-/// Bitovost programu: u Wine z PE hlavičky hlavního `.exe`, jinak z ELF.
+/// Bitness of the program: with Wine from the PE header of the main `.exe`, otherwise from ELF.
 pub fn target_bits(mem: &Memory, maps: &[Mapping]) -> Result<Bits> {
     if let Some(image) = main_image(mem, maps)
         && let Some(header) = pe_header(mem, image)
@@ -122,7 +122,7 @@ pub fn target_bits(mem: &Memory, maps: &[Mapping]) -> Result<Bits> {
     Ok(if class[4] == 1 { Bits::B32 } else { Bits::B64 })
 }
 
-/// Rozsah segmentů `PT_LOAD` včetně `.bss`, který v maps nemá jméno souboru.
+/// Extent of the `PT_LOAD` segments including `.bss`, which has no file name in maps.
 fn elf_size(mem: &Memory, base: u64, bits: Bits) -> Option<u64> {
     const PT_LOAD: u32 = 1;
     let wide = bits == Bits::B64;
@@ -155,7 +155,7 @@ fn pe_header(mem: &Memory, base: u64) -> Option<PeHeader> {
     Some(PeHeader { size: mem.read_u32(pe + 24 + 56).ok()?.into(), bits })
 }
 
-/// Rozložení TEB, PEB a záznamů loaderu pro jednu bitovost.
+/// Layout of the TEB, PEB and loader entries for one bitness.
 struct Layout {
     pointer: u64,
     teb_self: u64,
@@ -202,7 +202,7 @@ impl Layout {
         bytes.iter().rev().fold(0, |value, b| value << 8 | u64::from(*b))
     }
 
-    /// PEB, jehož image base ukazuje na PE a který má seznam loaderu.
+    /// The PEB whose image base points to a PE and that has a loader list.
     fn find_peb(&self, mem: &Memory, maps: &[Mapping]) -> Option<u64> {
         const PAGE: u64 = 0x1000;
         const MAX: u64 = 16 << 20;
@@ -239,7 +239,7 @@ impl Layout {
         let peb = self.find_peb(mem, maps)?;
         let head = self.ptr(mem, peb + self.peb_ldr)? + self.ldr_list;
         let mut entry = self.ptr(mem, head)?;
-        // Seznam se může měnit pod rukama, proto pevný strop.
+        // The list may change while we read it, hence a fixed cap.
         for _ in 0..4096 {
             if entry == head || entry == 0 {
                 break;

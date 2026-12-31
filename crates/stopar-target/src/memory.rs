@@ -1,5 +1,5 @@
-//! Čtení a zápis přes `/proc/pid/mem`. Práva se kontrolují jen při otevření, takže fd z helperu
-//! funguje i v procesu, který by si ho sám otevřít nesměl.
+//! Reading and writing through `/proc/pid/mem`. Rights are checked only when it is opened, so an fd
+//! from the helper works even in a process that could not open it itself.
 
 use crate::Result;
 use std::{
@@ -24,13 +24,13 @@ impl AsRawFd for Memory {
 }
 
 impl Memory {
-    /// Přímý přístup bez helperu.
+    /// Direct access without the helper.
     pub fn open(pid: i32) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(format!("/proc/{pid}/mem"))?;
         Ok(Self { pid, file })
     }
 
-    /// Fd otevřený helperem.
+    /// An fd opened by the helper.
     pub fn from_fd(pid: i32, fd: OwnedFd) -> Self {
         Self { pid, file: fd.into() }
     }
@@ -39,7 +39,7 @@ impl Memory {
         self.pid
     }
 
-    /// Přečte, co jde; vrací počet bajtů. Nula znamená nečitelnou adresu.
+    /// Reads what it can and returns the number of bytes. Zero means an unreadable address.
     pub fn read_partial(&self, addr: u64, buf: &mut [u8]) -> usize {
         let mut done = 0;
         while done < buf.len() {
@@ -62,7 +62,7 @@ impl Memory {
         Ok(buf)
     }
 
-    /// Zapíše i do paměti bez práva zápisu (kód), stejně jako debugger.
+    /// Writes even to memory without write permission (code), like a debugger.
     pub fn write(&self, addr: u64, bytes: &[u8]) -> Result<()> {
         Ok(self.file.write_all_at(bytes, addr)?)
     }

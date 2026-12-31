@@ -1,5 +1,5 @@
-//! GPUI spike: virtualizovaná tabulka 100 000 řádků, textový filtr a zkratky.
-//! Ověřuje stack, není to základ aplikace. Data jsou syntetická.
+//! GPUI spike: a virtualized table with 100,000 rows, a text filter and shortcuts.
+//! It tries out the stack and is not a base for the app. The data is synthetic.
 
 extern crate gpui_kit as gpui;
 
@@ -32,7 +32,7 @@ struct Row {
 
 struct Results {
     rows: Vec<Row>,
-    /// Indexy do `rows`, které projdou filtrem.
+    /// Indexes into `rows` that pass the filter.
     visible: Vec<u32>,
     filter: String,
     columns: [Column; 4],
@@ -42,7 +42,7 @@ impl Results {
     fn new() -> Self {
         let rows = (0..ROWS as u64)
             .map(|i| {
-                // Knuthův multiplikativní hash, jen aby data nevypadala pravidelně.
+                // Knuth's multiplicative hash, only so that the data does not look regular.
                 let noise = i.wrapping_mul(2_654_435_761) >> 7;
                 Row {
                     address: 0x7f3a_1c00_0000 + i * 0x140 + (noise & 0x3c),
@@ -81,7 +81,7 @@ impl Results {
             .collect();
     }
 
-    /// Simuluje živé hodnoty: každý tik změní asi 1 % nezmrazených řádků.
+    /// Simulates live values: each tick changes about 1 % of the rows that are not frozen.
     fn tick(&mut self, n: u64) {
         for (ix, row) in self.rows.iter_mut().enumerate() {
             row.previous = row.value;
@@ -169,7 +169,7 @@ impl Spike {
                 cx.notify();
             }
         });
-        let gpu = window.gpu_specs().map_or("GPU neznámá".into(), |g| {
+        let gpu = window.gpu_specs().map_or("unknown GPU".into(), |g| {
             format!("{} ({})", g.device_name, g.driver_info)
         });
         eprintln!("compositor: {}, GPU: {gpu}", cx.compositor_name());
@@ -240,8 +240,8 @@ fn is_bench() -> bool {
     std::env::args().any(|arg| arg == "--bench")
 }
 
-/// Každý snímek posune tabulku o 83 řádků a změří rozestup snímků. Po 4 s vypíše, co
-/// nasbíral: zakrytému oknu přestane compositor snímky posílat, takže počet kolísá.
+/// Moves the table by 83 rows each frame and measures the time between frames. After 4 s it prints
+/// what it gathered: the compositor stops sending frames to a covered window, so the count varies.
 fn bench(table: Entity<TableState<Results>>, window: &mut Window, cx: &mut App) {
     let frames = Rc::new(RefCell::new(Vec::new()));
     scroll_next_frame(table, frames.clone(), Instant::now(), window);
@@ -250,9 +250,9 @@ fn bench(table: Entity<TableState<Results>>, window: &mut Window, cx: &mut App) 
         let mut ms: Vec<f64> = frames.borrow().iter().skip(BENCH_WARMUP).copied().collect();
         ms.sort_by(f64::total_cmp);
         match ms.len() {
-            0 => println!("bench: okno nedostalo dost snímků (je zakryté?)"),
+            0 => println!("bench: the window did not get enough frames (is it covered?)"),
             n => println!(
-                "bench: {n} snímků, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+                "bench: {n} frames, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
                 ms[n / 2],
                 ms[n * 95 / 100],
                 ms[n - 1]
@@ -382,7 +382,7 @@ fn main() {
                         .as_slice()
                         .into(),
                 ])
-                .expect("vložené fonty jdou načíst");
+                .expect("the embedded fonts load");
             apply_theme(cx);
             cx.bind_keys([
                 KeyBinding::new("ctrl-f", FocusFilter, Some("Spike")),
@@ -407,7 +407,7 @@ fn main() {
                 ..TitleBar::window_options()
             };
             if is_bench() {
-                // Jinak GPUI okno bez focusu omezí na 30 fps.
+                // Otherwise GPUI limits a window without focus to 30 fps.
                 options.inactive_frame_interval = None;
             }
             gpui_kit::open_window(options, cx, |window, cx| {
