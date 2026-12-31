@@ -2,6 +2,7 @@
 //!
 //! What cannot run here is listed as `ignored`, with the reason in its name.
 
+mod agent;
 mod checks;
 mod lua;
 mod pointers;
@@ -127,6 +128,11 @@ fn trials() -> Vec<Trial> {
         each("lua_asks_first", with_lua, lua::asks_first);
         each("lua_can_be_stopped", with_lua, lua::can_be_stopped);
         each("lua_killed_leaves_nothing", with_lua, lua::killed_leaves_nothing);
+        each("agent_finds_and_changes_a_value", &None, agent::finds_and_changes_a_value);
+        each("agent_changes_code_only_after_consent", foreign, agent::changes_code);
+        each("agent_goes_from_a_value_to_its_code", &foreign.clone().or(perf.clone()), agent::finds_code);
+        each("agent_keeps_pointers_over_a_restart", &None, agent::keeps_pointers);
+        each("agent_and_window_killed", foreign, agent::killed);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);

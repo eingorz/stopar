@@ -18,10 +18,12 @@ stopar-target.workspace = true
 
 [dev-dependencies]
 libtest-mimic.workspace = true
+rmcp = { workspace = true, features = ["client", "transport-child-process"] }
 stopar-app.workspace = true
 stopar-asm.workspace = true
 stopar-lua.workspace = true
 stopar-testprogs.workspace = true
+tokio.workspace = true
 
 [[test]]
 name = "real"
