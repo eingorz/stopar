@@ -1,0 +1,10 @@
+[package]
+name = "stopar-testprogs"
+description = "Testovací programy pro cargo test; jen dev-dependency"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

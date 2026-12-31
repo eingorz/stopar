@@ -1,0 +1,13 @@
+[package]
+name = "stopar-target"
+description = "Procesy, mapy paměti, čtení a zápis, moduly ELF a PE, watchpointy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
