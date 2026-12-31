@@ -13,7 +13,7 @@ The package does this for you.
 Stopar needs this only for games that the system does not let it access directly: native games and
 plain Wine. Proton games work without it.
 
-> The helper was tested through the real `pkexec`, but not yet installed with this policy. Nothing in this repository runs these commands.
+> The helper was tested through the real `pkexec`, but not yet installed with this policy.
 
 ```sh
 cargo build --release -p stopar-helper

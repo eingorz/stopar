@@ -57,7 +57,7 @@ The package installs the helper. For the archive and a build from source, two co
 
 1. Start a game and then Stopar. Press `Ctrl P` and pick the game.
 2. Type the number the game shows, such as 87 ammunition, choose its type and press `Enter`. If you do not
-   know the type, choose "All types".
+   know the type, choose "All".
 3. Fire a shot, type the new number and press `Enter` again. Repeat it until few addresses are left.
 4. Press `Alt 2` to go to the results and `Enter` to add the right one to the table below.
 5. In the table (`Alt 3`), `F2` changes the value and `Space` freezes it.
