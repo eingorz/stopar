@@ -57,6 +57,13 @@ fn check(source: &[u8]) -> Result<Option<usize>, Failed> {
         if table.source() != source && !entry.description.contains(['"', '\u{fffd}']) {
             return Err(format!("renaming {:?} back left a trace", entry.description).into());
         }
+        if let Some(script) = original.script(entry.key) {
+            table.set_script(entry.key, &format!("// changed\n{script}"))?;
+            table.set_script(entry.key, &script)?;
+            if table.source() != source {
+                return Err(format!("editing the script {:?} left a trace", entry.description).into());
+            }
+        }
         let fields = Fields {
             description: "New".into(),
             address: "game.exe+10".into(),

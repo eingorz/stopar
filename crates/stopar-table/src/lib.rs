@@ -17,6 +17,7 @@ use std::{collections::HashMap, fmt, io, ops::Range, sync::Arc};
 use stopar_core::Kind;
 use xml::{Index, Tree, escape};
 
+const SCRIPT: &str = "AssemblerScript";
 const NEW: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<CheatTable CheatEngineTableVersion=\"45\">\n  <CheatEntries/>\n</CheatTable>\n";
 
 #[derive(Debug)]
@@ -356,6 +357,72 @@ impl Table {
         self.finish_edit(edits, added, node)
     }
 
+    /// Text of an Auto Assembler script, with `\n` at the ends of lines.
+    pub fn script(&self, key: Key) -> Option<String> {
+        let entry = self.entry(key).filter(|e| matches!(e.kind, EntryKind::Script { .. }))?;
+        let node = self.tree.child(&self.source, entry.node, SCRIPT);
+        Some(node.map_or_else(String::new, |n| unix_lines(&self.tree.text(&self.source, n))))
+    }
+
+    /// Replaces the text of a script. Lines at its start and end that stay the same keep their bytes.
+    pub fn set_script(&mut self, key: Key, text: &str) -> Result<(), Error> {
+        let entry = self.find(key)?;
+        let old = self.script(key).ok_or(Error::NoEntry)?;
+        let new = unix_lines(text);
+        if new == old {
+            return Ok(());
+        }
+        let node = entry.node;
+        let Some(script) = self.tree.child(&self.source, node, SCRIPT) else {
+            let element = self.script_element(&new);
+            return self.finish_edit(Edits::new(), [self.indent(node), element].concat(), node);
+        };
+        let inner = self.tree.nodes[script].inner.clone();
+        let raw = &self.source[inner.clone()];
+        // An entity never crosses the end of a line, a block of CDATA may.
+        let whole = raw.windows(3).any(|w| w == b"<![") || self.tree.nodes[script].short;
+        let raw_lines: Vec<&[u8]> = raw.split(|b| *b == b'\n').collect();
+        let (old_lines, new_lines): (Vec<&str>, Vec<&str>) = (old.split('\n').collect(), new.split('\n').collect());
+        if whole || raw_lines.len() != old_lines.len() {
+            let edit = self.replace_inner(script, self.escaped_lines(&new));
+            return self.apply(vec![edit], None);
+        }
+        let most = old_lines.len().min(new_lines.len());
+        let before = old_lines.iter().zip(&new_lines).take_while(|(a, b)| a == b).count().min(most - 1);
+        let same = old_lines.iter().rev().zip(new_lines.iter().rev()).take_while(|(a, b)| a == b).count();
+        let after = same.min(most - 1 - before);
+        let len = |lines: &[&[u8]]| lines.iter().map(|l| l.len() + 1).sum::<usize>();
+        let start = inner.start + len(&raw_lines[..before]);
+        let mut end = inner.end - len(&raw_lines[raw_lines.len() - after..]);
+        // The end of the last changed line stays as well.
+        if after > 0 && end > start && self.source[end - 1] == b'\r' {
+            end -= 1;
+        }
+        let middle = new_lines[before..new_lines.len() - after].join("\n");
+        self.apply(vec![(start..end, self.escaped_lines(&middle))], None)
+    }
+
+    /// Adds an Auto Assembler script at the end of a group or of the table.
+    pub fn add_script(&mut self, parent: Option<Key>, description: &str, text: &str) -> Result<Key, Error> {
+        let id = format!("<ID>{}</ID>", self.next_id()).into_bytes();
+        let description = [b"<Description>\"", &self.escaped(description)[..], b"\"</Description>"].concat();
+        let kind = b"<VariableType>Auto Assembler Script</VariableType>".to_vec();
+        let script = self.script_element(&unix_lines(text));
+        self.add_element(parent, [id, description, kind, script].map(|line| (line, false)).to_vec())
+    }
+
+    fn script_element(&self, text: &str) -> Vec<u8> {
+        [b"<AssemblerScript>", &self.escaped_lines(text)[..], b"</AssemblerScript>"].concat()
+    }
+
+    /// Text of more lines, with ends of lines as in the rest of the file.
+    fn escaped_lines(&self, text: &str) -> Vec<u8> {
+        let first = self.source.iter().position(|b| *b == b'\n').unwrap_or(0);
+        let end: &[u8] = if first > 0 && self.source[first - 1] == b'\r' { b"\r\n" } else { b"\n" };
+        let line = |line: &str| line.split('\t').map(|part| self.escaped(part)).collect::<Vec<_>>().join(&b'\t');
+        text.split('\n').map(line).collect::<Vec<_>>().join(end)
+    }
+
     /// Renames any entry, also a group or a script.
     pub fn rename(&mut self, key: Key, description: &str) -> Result<(), Error> {
         let entry = self.find(key)?;
@@ -556,6 +623,10 @@ impl Table {
     }
 }
 
+fn unix_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 fn type_elements(kind: ValueKind) -> Vec<(&'static str, String)> {
     let name = |text: &str| ("VariableType", text.to_owned());
     match kind {
@@ -587,7 +658,7 @@ fn entry(source: &[u8], tree: &Tree, node: Index, key: Key, parent: Option<usize
     let kind = match kind.to_ascii_lowercase().as_str() {
         _ if flag("GroupHeader") == Some(true) => EntryKind::Group,
         "auto assembler script" => {
-            let script = text("AssemblerScript").unwrap_or_default().to_ascii_lowercase();
+            let script = text(SCRIPT).unwrap_or_default().to_ascii_lowercase();
             EntryKind::Script { lua: script.contains("{$lua}") }
         }
         "string" => EntryKind::Value(ValueKind::Text { len: len("Length"), wide: flag("Unicode") == Some(true) }),

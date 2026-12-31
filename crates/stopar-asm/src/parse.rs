@@ -511,7 +511,8 @@ impl Section {
 fn first_word(text: &str) -> (String, &str) {
     let text = text.trim();
     let (word, rest) = text.split_once([' ', '\t']).unwrap_or((text, ""));
-    (word.to_ascii_lowercase(), rest.trim())
+    // `nop, 5` is written as well.
+    (word.strip_suffix(',').unwrap_or(word).to_ascii_lowercase(), rest.trim())
 }
 
 fn data(size: usize, text: &str) -> Result<Statement> {
@@ -604,9 +605,10 @@ fn instruction(prefix: Option<Prefix>, name: &str, rest: &str) -> Result<Stateme
         rest = "";
     }
     if !rest.is_empty() {
-        for part in split_operands(rest) {
-            arguments.push(argument(part.trim())?);
-        }
+        let read = |parts: Vec<&str>| parts.into_iter().map(|p| argument(p.trim())).collect::<Result<Vec<_>>>();
+        let strict = read(split_operands(rest, false));
+        // Many scripts leave out the comma, as in `cmp eax [hp]`.
+        arguments.extend(strict.or_else(|e| read(split_operands(rest, true)).map_err(|_| e))?);
     }
     if arguments.len() > 5 {
         return Err("too many operands".into());
@@ -614,17 +616,29 @@ fn instruction(prefix: Option<Prefix>, name: &str, rest: &str) -> Result<Stateme
     Ok(Statement::Instruction { prefix, mnemonic, arguments, reach })
 }
 
-fn split_operands(text: &str) -> Vec<&str> {
-    let (mut quote, mut start, mut out) = (None, 0, Vec::new());
+/// Parts between commas; with `spaces` also between words that cannot belong together.
+fn split_operands(text: &str, spaces: bool) -> Vec<&str> {
+    let (mut quote, mut start, mut depth, mut out) = (None, 0, 0, Vec::new());
     for (at, c) in text.char_indices() {
         match quote {
             Some(open) if c == open => quote = None,
+            Some(_) => {}
             None if c == '\'' || c == '"' => quote = Some(c),
             None if c == ',' => {
                 out.push(&text[start..at]);
                 start = at + 1;
             }
-            _ => {}
+            None if spaces && c == ' ' && depth == 0 => {
+                let (before, after) = (text[start..at].trim(), text[at..].trim_start());
+                let word = before.rsplit(' ').next().unwrap_or_default().to_ascii_lowercase();
+                let size = word == "ptr" || word.ends_with("word") || word.ends_with("byte");
+                let operator = |c: char| "+-*,:".contains(c);
+                if !before.is_empty() && !size && !before.ends_with(operator) && !after.starts_with(operator) {
+                    out.push(before);
+                    start = at + 1;
+                }
+            }
+            None => depth += i32::from(c == '[') - i32::from(c == ']'),
         }
     }
     out.push(&text[start..]);

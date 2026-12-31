@@ -20,6 +20,8 @@ use std::{
 const MAX_OUTPUT: usize = 8 << 20;
 /// Jumps get longer until all of them reach; after this many rounds all of them get long.
 const MAX_ROUNDS: usize = 16;
+/// Characters of modules and of functions in them, which are no labels unless declared.
+const EXTERNAL: [char; 4] = ['.', ' ', '$', ':'];
 
 /// Memory to look for a pattern in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +242,7 @@ impl Resolved<'_> {
         if self.known.contains_key(&lower) || self.allocs.iter().any(|a| a.name == lower) {
             return false;
         }
-        self.section.labels.contains(&lower) || !number && !name.contains(['.', ' ', '$']) && game.name(name).is_none()
+        self.section.labels.contains(&lower) || !number && !name.contains(EXTERNAL) && game.name(name).is_none()
     }
 
     /// Translates the code. `allocated` has the address of each allocation.
@@ -352,6 +354,11 @@ impl Resolved<'_> {
                 continue;
             }
             let Some(here) = at else {
+                if let Some(name) = names[i].as_ref().filter(|n| !self.section.labels.contains(*n)) {
+                    let text = format!("{name} is not known, another script may have to be turned on first");
+                    problems.push(Problem { line: *line, text });
+                    break;
+                }
                 let text = "an address is missing before this line, for example the name of the memory and a colon";
                 problems.push(Problem { line: *line, text: text.into() });
                 break;
@@ -383,11 +390,15 @@ impl Resolved<'_> {
 
     fn chunks(&self, placed: &[Placed], known: &Known, game: &dyn Game, problems: &mut Vec<Problem>) -> Vec<Chunk> {
         let mut chunks: Vec<Chunk> = Vec::new();
+        let mut code = HashSet::new();
         let mut last = false;
         for p in placed.iter() {
             if p.bytes.is_empty() {
                 last &= !p.jump;
                 continue;
+            }
+            if !matches!(p.statement, Statement::Data { .. }) {
+                code.extend([chunks.len(), chunks.len().saturating_sub(usize::from(last && !p.jump))]);
             }
             match chunks.last_mut() {
                 Some(chunk) if last && !p.jump => chunk.bytes.extend(&p.bytes),
@@ -395,7 +406,7 @@ impl Resolved<'_> {
             }
             last = true;
         }
-        chunks.sort_by_key(|c| c.addr);
+        let chunks = write_over(chunks, &code);
         for pair in chunks.windows(2) {
             if pair[0].range().end > pair[1].addr {
                 let (first, second) = (pair[0].line.min(pair[1].line), pair[0].line.max(pair[1].line));
@@ -477,6 +488,39 @@ impl Resolved<'_> {
             }
         }
     }
+}
+
+/// Where it ends, whether it holds only values, and its chunks with their order in the script.
+type Run = (u64, bool, Vec<(usize, Chunk)>);
+
+/// Sorts chunks. Where values are written over other values, the later ones win; code stays as it is, so that
+/// the overlap is found.
+fn write_over(chunks: Vec<Chunk>, code: &HashSet<usize>) -> Vec<Chunk> {
+    let mut chunks: Vec<_> = chunks.into_iter().enumerate().collect();
+    chunks.sort_by_key(|(i, c)| (c.addr, *i));
+    // Runs of values that touch each other, with the order in which they were written.
+    let mut runs: Vec<Run> = Vec::new();
+    for (i, chunk) in chunks {
+        let (end, values) = (chunk.range().end, !code.contains(&i));
+        match runs.last_mut() {
+            Some((run_end, true, run)) if values && chunk.addr < *run_end => {
+                *run_end = end.max(*run_end);
+                run.push((i, chunk));
+            }
+            _ => runs.push((end, values, vec![(i, chunk)])),
+        }
+    }
+    let join = |(end, _, mut run): Run| {
+        let (line, addr) = (run[0].1.line, run[0].1.addr);
+        let mut bytes = vec![0; (end - addr) as usize];
+        run.sort_by_key(|(i, _)| *i);
+        for (_, chunk) in run {
+            let at = (chunk.addr - addr) as usize;
+            bytes[at..at + chunk.bytes.len()].copy_from_slice(&chunk.bytes);
+        }
+        Chunk { line, addr, bytes }
+    };
+    runs.into_iter().map(join).collect()
 }
 
 /// Bytes of one line at the address `at`.
@@ -574,22 +618,27 @@ fn relocate(original: &Instruction, at: u64, bits: Bits, reach: &mut Reach) -> R
     bytes.ok_or_else(|| "the memory this instruction works with is too far from its new place".into())
 }
 
-/// A game in which every name exists, to check a script without one.
-pub struct Imagined(pub Bits);
+/// A game that has everything a script asks for, to check a script without one.
+struct Imagined {
+    bits: Bits,
+    /// Names the script gives to its own places.
+    own: HashSet<String>,
+}
 
 impl Game for Imagined {
     fn bits(&self) -> Bits {
-        self.0
+        self.bits
     }
 
     fn name(&self, name: &str) -> Option<u64> {
-        // A plain name may be a label that is not declared; something like `game.exe` cannot.
-        let external = name.contains(['.', ':', '$', ' ', '!']);
-        external.then_some(if self.0 == Bits::B64 { 0x1_4000_0000 } else { 0x40_0000 })
+        let lower = name.to_ascii_lowercase();
+        let start = if self.bits == Bits::B64 { 0x1_4000_0000 } else { 0x40_0000 };
+        // A place of its own for each name.
+        let place = lower.bytes().fold(7u64, |hash, b| hash.wrapping_mul(0x100_0193) ^ u64::from(b)) % 0x1000;
+        (!self.own.contains(&lower)).then_some(start + place * 0x1000)
     }
 
     fn read(&self, _: u64, len: usize) -> Option<Vec<u8>> {
-        // Without an end of any instruction in the way.
         Some(vec![0x90; len])
     }
 
@@ -598,7 +647,7 @@ impl Game for Imagined {
     }
 
     fn scan(&self, _: &Area, _: &Pattern) -> Result<Vec<u64>, String> {
-        Ok(vec![if self.0 == Bits::B64 { 0x1_4000_1000 } else { 0x40_1000 }])
+        Ok(Vec::new())
     }
 }
 
@@ -606,24 +655,44 @@ impl Script {
     /// Translates the script for a game that has everything it needs. What is wrong even then is wrong in the
     /// script itself. Whether bytes at an address are the expected ones is not checked.
     pub fn check(&self, bits: Bits) -> Result<(), Vec<Problem>> {
-        let game = Imagined(bits);
         let mut known = Known::new();
         for enable in [true, false] {
             let mut part = self.clone();
-            for section in [&mut part.enable, &mut part.disable] {
-                section.commands.retain(|(_, c)| !matches!(c, Command::Assert(..)));
-                // They would all be found at the same place.
-                let mut place = game.scan(&Area::Everywhere, &Pattern::new()).unwrap_or_default()[0];
-                for (_, command) in &section.commands {
-                    if let Command::Scan { name, .. } = command {
-                        place += 0x1_0000;
-                        known.insert(name.clone(), place);
+            let section = if enable { &mut part.enable } else { &mut part.disable };
+            let mut game = Imagined { bits, own: section.labels.iter().cloned().collect() };
+            let commands = std::mem::take(&mut section.commands);
+            for (line, command) in commands {
+                match &command {
+                    Command::Scan { name, .. } => {
+                        let addr = game.name(&format!("pattern {name}"));
+                        known.extend(addr.map(|addr| (name.clone(), addr)));
+                        continue;
                     }
+                    Command::Assert(..) => continue,
+                    Command::Alloc { name, .. } => drop(game.own.insert(name.clone())),
+                    _ => {}
                 }
-                section.commands.retain(|(_, c)| !matches!(c, Command::Scan { .. }));
+                section.commands.push((line, command));
             }
+            // A name behind some address is a label, the first one belongs to another script.
+            let places = section.code.iter().skip(1).filter_map(|(_, statement)| match statement {
+                Statement::At(at) => at.as_name().filter(|(name, number)| !number && !name.contains(EXTERNAL)),
+                _ => None,
+            });
+            let first = section.code.first().and_then(|(_, s)| match s {
+                Statement::At(at) => at.as_name().map(|(name, _)| name.to_ascii_lowercase()),
+                _ => None,
+            });
+            // Memory near a label of its own would make no sense either.
+            let nears = section.commands.iter().filter_map(|(_, command)| match command {
+                Command::Alloc { near: Some(near), .. } => near.as_name().map(|(name, _)| name.to_ascii_lowercase()),
+                _ => None,
+            });
+            let external: HashSet<String> = first.into_iter().chain(nears).collect();
+            let labels = places.map(|(name, _)| name.to_ascii_lowercase());
+            game.own.extend(labels.filter(|l| !external.contains(l)).collect::<Vec<_>>());
             let resolved = part.resolve(enable, &known, &game)?;
-            let mut place = if bits == Bits::B64 { 0x1_3000_0000 } else { 0x100_0000 };
+            let mut place = if bits == Bits::B64 { 0x1_3000_0000 } else { 0x200_0000 };
             let mut allocated = Known::new();
             for alloc in &resolved.allocs {
                 allocated.insert(alloc.name.clone(), place);

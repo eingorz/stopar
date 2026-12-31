@@ -98,6 +98,10 @@ fn known_instructions() {
     let both = [
         ("nop", "90"),
         ("nop 3", "90 90 90"),
+        ("nop, 2", "90 90"),
+        ("add, eax,3e8", "05 E8 03 00 00"),
+        ("cmp [esi+68] 1", "83 7E 68 01"),
+        ("cmp dword ptr [esi+68] 1", "83 7E 68 01"),
         ("ret", "C3"),
         ("ret 4", "C2 04 00"),
         ("int 3", "CC"),
@@ -229,13 +233,13 @@ fn wrong_instructions_say_why() {
         ("mov [eax],[ebx]", "mov cannot have these operands"),
         ("mov al,100", "mov cannot have these operands"),
         ("movzx eax,[ebx]", "write the size of the value, for example byte ptr"),
-        ("cmp [eax+68] 1", "\"1\" does not belong here"),
+        ("cmp [eax+68] 1 2", "cmp cannot have these operands"),
         ("db 100", "100 does not fit into 1 byte(s)"),
         ("db 48 8B ?", "? is not known"),
         ("mov eax,[nothing.dll+4]", "nothing.dll is not known"),
         ("lock mov eax,1", "this instruction cannot have the prefix lock"),
         ("rax", "rax is not an instruction"),
-        ("add, eax,3e8", "add, is not an instruction"),
+        ("mov eax,ebx+", "the line is not complete"),
         ("jmp @f", "there is no @@: below"),
         ("jmp @b", "there is no @@: above"),
         ("align 3", "write align and a power of two"),
@@ -340,8 +344,9 @@ fn problems_have_lines() {
         ("alloc(a,8)\nalloc(a,8)", 2, "a is there twice"),
         ("alloc(a,8)\na:\nx:\nx:", 4, "the label x is there twice"),
         ("alloc(a,2)\na:\ndd 1", 3, "a has 2 bytes, but 4 are needed"),
-        ("alloc(a,8)\na:\ndd 1\na+2:\ndd 1", 5, "this writes over the bytes from line 3"),
+        ("alloc(a,8)\na:\nmov eax,1\na+2:\ndd 1", 5, "this writes over the bytes from line 3"),
         ("registersymbol(a)", 1, "a has no address"),
+        ("hp_flag:\ndb 1", 1, "hp_flag is not known, another script may have to be turned on first"),
         ("health:\n/* open", 2, "the comment is not closed"),
         ("[DISABLE]\nalloc(a,8)", 2, "memory cannot be allocated in [DISABLE]"),
         ("[ENABLE]\n[DISABLE", 2, "[disable is not an instruction"),
@@ -369,6 +374,9 @@ fn the_rest_of_the_dialect() {
         ]
     );
     assert_eq!(linked.registered, [("x".to_owned(), CODE64 + 0x4c), ("mem".to_owned(), 0x1_3fff_1000)]);
+    // Values written twice: the later ones win, wherever they start.
+    let twice = enable("health:\ndb 1 2 3 4\nhealth+3:\ndb 5 6\nhealth+2:\ndb 7", &game).unwrap();
+    assert_eq!((twice.chunks.len(), hex(&twice.chunks[0].bytes).as_str()), (1, "01 02 07 05 06"));
     // The part before [ENABLE] belongs to both.
     let both = Script::parse("define(x,health)\n[ENABLE]\nx:\ndb 1\n[DISABLE]\nx:\ndb 0").unwrap();
     let off = both.resolve(false, &Known::new(), &game).unwrap().link(&Known::new(), &game).unwrap();

@@ -286,3 +286,59 @@ fn saving_is_atomic_and_notices_other_programs() {
     assert!(matches!(read(&large), Err(Error::TooLarge)));
     run::finish();
 }
+
+#[test]
+fn editing_a_script_changes_only_its_lines() {
+    let script = "  [ENABLE]\n// a &gt; b, &apos;c&apos;\n\tmov eax,1\n[DISABLE]\n&#x64;b 1  ";
+    for end in ["\n", "\r\n"] {
+        let source = TABLE.replace("[ENABLE]\n{$lua}\n[DISABLE]", script).replace('\n', end);
+        let mut table = table(&source);
+        let key = key(&table, "No quotes");
+        let old = table.script(key).unwrap();
+        assert_eq!(old, "  [ENABLE]\n// a > b, 'c'\n\tmov eax,1\n[DISABLE]\ndb 1  ");
+        table.set_script(key, &old).unwrap();
+        assert_eq!(text(&table), source);
+        table.set_script(key, &old.replace("eax,1", "eax,<2>\n\tnop")).unwrap();
+        assert_eq!(text(&table), source.replace("eax,1", &format!("eax,&lt;2&gt;{end}\tnop")));
+        table.set_script(key, &old).unwrap();
+        assert_eq!(text(&table), source);
+        for new in ["", "x", "x\ny", "[DISABLE]\ndb 1  ", "  [ENABLE]", &format!("{old}\n{old}")] {
+            table.set_script(key, new).unwrap();
+            assert_eq!(table.script(key).as_deref(), Some(new));
+        }
+        assert_eq!(table.entries().len(), 4);
+    }
+}
+
+#[test]
+fn scripts_can_be_added() {
+    let mut table = table(TABLE);
+    let group = key(&table, "Player");
+    let source = "[ENABLE]\na < b\n[DISABLE]\n";
+    let key = table.add_script(Some(group), "No \"damage\" & more", source).unwrap();
+    let entry = table.entry(key).unwrap();
+    assert_eq!((entry.description.as_str(), &entry.kind), ("No \"damage\" & more", &EntryKind::Script { lua: false }));
+    assert_eq!(table.script(key).as_deref(), Some(source));
+    let reopened = Table::parse(table.source().to_vec()).unwrap();
+    assert_eq!(reopened.entries().len(), 5);
+    assert!(text(&table).contains("          <VariableType>Auto Assembler Script</VariableType>\n"));
+    table.remove(key).unwrap();
+    assert_eq!(text(&table), TABLE);
+    assert!(matches!(table.set_script(group, "x"), Err(Error::NoEntry)) && table.script(group).is_none());
+}
+
+#[test]
+fn unusual_script_elements_can_be_edited() {
+    for (old, before) in
+        [("<AssemblerScript/>", ""), ("", ""), ("<AssemblerScript><![CDATA[a < b\nc]]></AssemblerScript>", "a < b\nc")]
+    {
+        let entry = format!("<VariableType>Auto Assembler Script</VariableType>{old}");
+        let source = format!("<CheatTable><CheatEntries><CheatEntry>{entry}</CheatEntry></CheatEntries></CheatTable>");
+        let mut table = table(&source);
+        let key = table.entries()[0].key;
+        assert_eq!(table.script(key).as_deref(), Some(before));
+        table.set_script(key, "nop\nnop").unwrap();
+        assert_eq!((table.script(key).as_deref(), table.entries().len()), (Some("nop\nnop"), 1));
+        assert_eq!(table.entries()[0].key, key);
+    }
+}
