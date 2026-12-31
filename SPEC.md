@@ -297,7 +297,7 @@ Measured speeds: the lowest and highest median of three runs over all variants (
 - **Never back:** four threads ask in all ways and compare with the latest answer any of them got, while four others change the speed about 1,100 times in 4 s. A test of the code alone makes over a thousand changes in 3 s under 80 million questions, some of them late on purpose.
 - **`kill -9`** of Stopar and of its helper, during the first change and between later ones: the program and its waits go on, time does not go back, and 3 s later it has its real pace. A new Stopar then puts the original code back.
 - **With scripts:** a script on another function works at the same time. On the same function, whichever comes second is refused with a clear message.
-- **The review of the first part** had twelve findings. All of them are fixed, each with a test.
+- **The review of the first part** had twelve findings. All of them are fixed and have tests, except for a memory map that cannot be read after a crash, which we could not bring about.
 
 **Not verified:** a real game, drivers and sound in a native game (only the rule by names is tested), other versions of Wine and of the C library, musl, stack traces that a program makes of a thread inside our code, sleep of the computer, the dialog of the speed on Wayland.
 

@@ -826,11 +826,18 @@ mod tests {
         assert!(mem.write(locked, &[1]).is_err(), "the kernel lets it be written");
         let now = mem.read_vec(locked, 4).unwrap();
         let last = Change { addr: locked, expect: now, new: vec![9; 4], moves: Vec::new() };
+        // A thread inside the first place, which is to be moved behind the jump.
+        let tid = program.child.id() as i32;
+        let running = get_regs(tid).unwrap();
+        set_regs(tid, &libc::user_regs_struct { rip: at + 1, orig_rax: u64::MAX, ..running }).unwrap();
+        let first = Change { moves: vec![(at + 1, at + 0x100)], ..change(at, 1, 9) };
         for _ in 0..2 {
-            assert!(stopped.patch(mem, &maps, &journal, &[change(at, 1, 9), last.clone()]).is_err());
+            assert!(stopped.patch(mem, &maps, &journal, &[first.clone(), last.clone()]).is_err());
+            assert_eq!(get_regs(tid).unwrap().rip, at + 1, "the thread was left behind a jump that is not there");
             assert_eq!(mem.read_array(at).unwrap(), [1; 8]);
             assert!(!journal.is_dirty(), "the places are taken for good");
         }
+        set_regs(tid, &running).unwrap();
         assert!(stopped.patch(mem, &maps, &journal, &[change(at, 1, 9)]).is_ok());
     }
 

@@ -279,6 +279,39 @@ mod tests {
     }
 
     #[test]
+    fn a_32_bit_stack_is_searched_whatever_else_is_looked_for() {
+        // Blocks of a thread as Wine has them: the 32-bit one lies 0x2000 behind the other, all below 4 GB.
+        // SAFETY: a new mapping, written only below.
+        let block = unsafe {
+            let (rights, low) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_32BIT);
+            let block =
+                libc::mmap(std::ptr::null_mut(), 0x5000, rights, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | low, -1, 0);
+            assert_ne!(block, libc::MAP_FAILED);
+            block as u64
+        };
+        let (teb32, stack) = (block + 0x2000, block + 0x3000..block + 0x5000);
+        // The end and the start of the stack, and the block itself.
+        put(teb32, stack.end << 32);
+        put(teb32 + 8, stack.start);
+        put(teb32 + 0x18, teb32);
+        put(stack.end - 0x20, 0x40_1234);
+        // The thread is in Wine, on another stack.
+        let own = stack_of(0x2000);
+        let regs = libc::user_regs_struct { gs_base: block, ..thread(own.start) };
+        let pid = std::process::id() as i32;
+        let (mem, maps) = (Memory::open(pid).unwrap(), maps::read(pid).unwrap());
+        let (code, far) = (0x40_1000..0x40_2000, 0x1_4000_0000..0x1_4000_1000);
+        let leads = |ranges: &[Range<u64>]| Search::new(ranges).thread(&mem, &maps, &regs);
+        assert_eq!(leads(&[code.clone(), far.clone()]), Leads::Inside, "a range above 4 GB hides the other one");
+        assert_eq!(leads(&[far.clone(), 0x50_0000..0x50_1000]), Leads::Nowhere);
+        assert_eq!(leads(&[far.clone(), far.start + 0x5000..far.end + 0x5000]), Leads::Nowhere);
+    }
+
+    fn stack_of(size: usize) -> Range<u64> {
+        stack(size, size)
+    }
+
+    #[test]
     fn the_old_end_of_a_long_stack_is_searched_first() {
         let pid = std::process::id() as i32;
         let mem = Memory::open(pid).unwrap();
