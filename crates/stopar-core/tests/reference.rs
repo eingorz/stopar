@@ -10,8 +10,8 @@ use std::{
 };
 use stopar_core::{
     Compare::{self, *},
-    Control, Disk, Encoding, Engine, Error, FloatMatch, Kind, Query, Region, Relation, ResultSet, Row, Source, Stats,
-    Value, ValueType, merge_regions,
+    Control, Disk, Encoding, Engine, Error, FloatMatch, Kind, Query, Region, Relation, ResultSet, Row, Stats, Value,
+    ValueType, merge_regions,
 };
 
 const CELL: u64 = 256 << 10;

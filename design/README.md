@@ -2,7 +2,7 @@
 
 `screens/*.html` are static mockups, `png/` holds their pictures at 1440×900 and 1100×700. `./shots.sh` regenerates everything including the banner (Python, Firefox, ImageMagick; it takes the Lucide icons from the cargo cache after the spike is built). The data is made up. The UI is in English.
 
-Screens 01, 04, 05, 06 and 07 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: parts that do not work yet (Memory, Pointers, Speed, "Written by", scripts) are not shown at all, and dialogs for entries, access and anti-cheat were added in the same style.
+Screens 01, 03, 04, 05, 06 and 07 exist in the program, see [docs/screens](../docs/screens). Where they differ, the program is right: parts that do not work yet (Memory, Speed, "Written by", scripts) are not shown at all, and dialogs for entries, access and anti-cheat were added in the same style.
 
 | Screen | What it shows |
 |---|---|
@@ -13,6 +13,8 @@ Screens 01, 04, 05, 06 and 07 exist in the program, see [docs/screens](../docs/s
 | 05-empty | start without a process, two ways: open a table or find a value |
 | 08-lua-consent | prompt before running Lua from a table, the default is without Lua |
 | 06-command-palette, 07-snapshots | extra: commands and comparison of snapshot groups |
+
+The pointer guide differs from its design in these points: a form with settings before the first scan, a list of addresses with the number of paths that lead to them while the value is looked for again, and numbers in the circles of steps that are not done. "Points to" is empty while the game does not run, "Stable" shows a dash before the first restart. After two restarts the main button is "Use the best path", before that it is the restart. With paths longer than five offsets there are more, narrower columns.
 
 Everything is in one window with panels that remember their layout. Colors have a fixed meaning: blue is focus, selection, the main action and freezing; amber a change or a warning; red an error and a breakpoint; green a static address and a state that is all right. A selected row in a panel without focus is grey. Below 1240 px the address detail is hidden and search shrinks to an icon.
 

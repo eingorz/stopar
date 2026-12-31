@@ -192,7 +192,7 @@ The scan commands are in `stopar-app`. `cargo test` compares the scan with a slo
 The window (`stopar`), the `.CT` reader (`stopar-table`) and the table, freezing and settings (`stopar-app`) exist. `cargo test` runs the whole way natively, in Wine and in Proton, 64-bit and 32-bit: attach, find a value, add it to the table, freeze, save, start the program again, open the table. The same way was clicked through in the window with keys only, 64-bit in all three environments; pictures are in [docs/screens](docs/screens).
 
 - **Wayland is not verified.** The window ran under X11 (Xvfb, also at a scale of 1.25). At start it prints the display system, the GPU and the scale.
-- **The window never waits:** the session has a thread of its own, starting the helper and listing processes another. The window asks for the visible rows ten times a second.
+- **The window never waits:** the session has a thread of its own, starting the helper and listing processes another. The window asks for the visible rows several times a second.
 - **Freezing** is a thread that writes the value every 50 ms (can be set) and only if it differs. Nothing is changed in the code of the game, so the end or a crash of Stopar releases it; verified with `kill -9`. Between two writes the game sees its own value.
 - **`.CT`:** all 160 downloaded tables open; renaming an entry and back, or adding and removing one, does not change others. Limits: 64 MB, 256 nested elements, 2 million elements; document type declarations are refused. Text in an encoding other than UTF-8 stays as it is, only its display may be wrong.
 - **Saving** goes through a temporary file and `rename`. If another program has changed the file, Stopar asks.
@@ -200,17 +200,32 @@ The window (`stopar`), the `.CT` reader (`stopar-table`) and the table, freezing
 - **Undo** covers writes and edits of the table in one order. If the game has changed the value since, Stopar asks first.
 - **Filter of results** collects at most 100,000 rows.
 - **Without a system file dialog** the path is typed into the window.
-- **CI** leaves the window out, because the runner lacks development files of `libxkbcommon-x11`. Proposal: a visible step that installs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev`.
+- **CI** installs `libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev` on the runner, which the window links. It has not run on GitHub yet.
 
 **Not verified:** Wayland, a real game, the system file dialog, dropping a file, AMD and Intel graphics, the password path from the window.
+
+## Results of step 4
+
+Pointer scan, the check of paths after a restart, the search for a base address with one command, and the guide in the window exist. `cargo test` runs three restarts with another layout of memory natively, in Wine and in Proton, 64-bit and 32-bit. The way through the window was clicked through in Proton, 64-bit; pictures are in [docs/screens](docs/screens).
+
+- **Map:** all aligned pointers in writable memory that lead near writable memory go to a temporary file. Then a search goes backwards from the address and notes which places reach it and in how many steps, and paths are followed forwards from the modules only through those places. Shorter paths come first.
+- **What a path is:** at most 10 offsets, no address twice, and no other base on the way, because the rest would be a shorter path of its own. So a path over a pointer into an array of the same module is not listed. Pointers that are not aligned to their size, and paths that start on a stack, are not found.
+- **Modules:** the program itself by default; all modules or one can be chosen. A module that shares its name with another one is left out, because a table could not refer to it.
+- **Search for the base address:** `Ctrl B` on an address tries 3 offsets up to 400, 4 up to 800 and 5 up to 1000, then all modules, then negative offsets, and ends at 50 paths. An address that lies in a module already is refused with that explanation. Search through "find what accesses" needs a watchpoint and belongs to step 5.
+- **Limits:** 5 million paths, 2 GiB of RAM but at most a quarter of what is free, and the disk limit of the scan. When one is reached, the shorter paths are kept and the window says up to which length they are complete.
+- **After a restart:** paths are stored as a module, its offset and offsets, in `~/.local/share/stopar/pointers`, one file for each program. A program is recognized by its file and folder, because Wine may give it another drive. Paths that fail are set aside and can be shown; order is by restarts survived, then by length. If no path leads to the chosen address, nothing is removed. The last check can be undone until Stopar ends.
+- **Finding the value again:** Stopar follows all paths in the new process and counts where they end. The result of the scan with the most paths is suggested; the user confirms it.
+- **Load of the window:** with a changing value the window took 17 % of a core and 304 MB. Of samples in which it worked, 94 % were in handing the finished picture to the X server without a graphics card (Xvfb), not in drawing. It now reads and draws 5 times a second, twice when another window is active, and skips OpenGL drivers where Vulkan is available: 9 %, 4 % and 242 MB, the same way of measuring. If the window cannot be opened without OpenGL, Stopar starts again with it. The rest of the memory is mostly the graphics driver.
+
+**Not verified:** a real game, Wayland, the start with OpenGL after a failure of Vulkan, graphics cards other than NVIDIA, and the load on a real desktop.
 
 ## Order of steps
 
 1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. The findings of the helper review are fixed and the path through `pkexec` was verified again.
 2. **Done:** scan, filter for fluctuating values, snapshot groups.
 3. **Done, except for a check on Wayland:** UI: process picker, scan, results, table, freezing; `.CT`.
-4. Pointer scan, search for the base address, comparison after a restart.
-5. Disassembler, hex view, find what writes/accesses.
+4. **Done:** pointer scan, search for the base address, comparison after a restart.
+5. Disassembler, hex view, find what writes/accesses, and search for the base address through it.
 6. Auto Assembler, injection, speedhack. First, allocation through Wine for 32-bit programs.
 7. Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
 8. Basic Lua windows: reading `<Forms>`, controls and events, tests of closing and of imitating a dialog.

@@ -1,9 +1,9 @@
 <h1><img src="docs/banner.png" alt="Stopar: open-source memory scanner and debugger for single-player Linux and Proton games" width="100%"></h1>
 
 > [!IMPORTANT]
-> **Early development.** Stopar can find, change and freeze values and edit `.CT`
-> tables. Scripts, pointer scan, the memory view and the speedhack do not exist
-> yet. It has only been tried on a small test program, not on a real game, and
+> **Early development.** Stopar can find, change and freeze values, find pointer
+> paths that last over restarts, and edit `.CT` tables. Scripts, the memory view
+> and the speedhack do not exist yet. It has only been tried on a small test program, not on a real game, and
 > there are no packages: you build it from source.
 
 Stopar is a native memory scanner and debugger for single-player games on
@@ -23,6 +23,13 @@ writes it. It is written in Rust.
 *Screenshot, with a test program running in Proton. Scan on the left, results in
 the middle, the address table below. Entries that Stopar cannot use say why.*
 
+![Pointer paths: a guide on the left with the steps that are done, paths sorted by stability on the right, and the selected path step by step below](docs/screens/03-pointer-scan.png)
+
+*Screenshot, after two restarts of the test program in Proton. Games put a value at
+a new address each time they start; a pointer path finds it again. One command looks
+for paths, then a guide leads through restarting the game, finding the value again
+and removing the paths that broke.*
+
 ![Comparison of snapshots taken before and after an action](docs/screens/07-snapshots.png)
 
 *Screenshot. Snapshots before and after taking damage leave two addresses: the
@@ -41,11 +48,6 @@ in [docs/screens](docs/screens).
 
 *Design with sample data, not a screenshot. The code that writes a value, next to
 the script that changes it.*
-
-![Design of the pointer scan: steps on the left, pointer paths sorted by stability on the right](design/png/03-pointer-scan-1440x900.png)
-
-*Design with sample data, not a screenshot. Pointer paths, sorted by how many game
-restarts they survived.*
 
 ## Build and run
 
@@ -70,7 +72,7 @@ them it runs on.
 
 ## Status and roadmap
 
-Steps 1 to 3 are done, except for a check of the window on Wayland.
+Steps 1 to 4 are done, except for a check of the window on Wayland.
 
 What works:
 
@@ -85,6 +87,11 @@ What works:
   addresses that are the same within each group and differ between them.
 - **Address table:** groups, pointers (`game.exe+offset` and offsets), freezing,
   and undo for edits and written values. An address that cannot be read says why.
+- **Pointer scan:** from a selected address to its paths with one command
+  (`Ctrl B`). Stopar tries longer and longer paths by itself; the number and size of
+  offsets, negative ones and the module can also be set. Stopar notices when the game
+  runs again, suggests which address is the value, because most paths lead there, and
+  removes the paths that do not. The paths stay on the disk for the next time.
 - **`.CT` files:** an edit changes only the bytes of that value. Scripts and
   anything unknown stay in the file. A table without edits is saved byte for byte.
 - **Results:** live values as several types side by side, a filter, and a list that
@@ -92,13 +99,16 @@ What works:
 - **The game keeps running** during a scan. Memory that disappears meanwhile is
   skipped and reported.
 
-`cargo test` compares scans with a slow reference implementation on random data.
+`cargo test` compares scans with a slow reference implementation on random data, and
+pointer scans on 400 random graphs with cycles and negative offsets.
 It also checks these things on small programs built for the purpose, 64-bit and
 32-bit, running natively, under Wine and under Proton:
 
 - the scans, filters and snapshots above
 - the whole way: find a value, add it to the table, freeze it, save the table and
   open it again after a restart
+- pointer paths over three restarts with another layout of memory each time, also
+  after a restart of Stopar, and from a saved table after one more
 - frozen values are released when Stopar is killed
 - reading and writing memory, and listing ELF and Windows modules
 - finding the game process behind a launcher (Wine and Proton)
@@ -136,13 +146,30 @@ times end when the data is handed to the system, not when it reaches the drive.
 Real games will differ. To repeat it:
 `cargo run --release -p stopar-app --example scan_bench`.
 
+### Pointer scan speed
+
+| Search in 1.2 GB with 24 million pointers | Paths | Time, s | Peak RAM, MB | Peak disk, MB |
+|---|---|---|---|---|
+| Automatic | 65 thousand | 0.62 (0.61–0.63) | 829 | 167 |
+| Up to 4 offsets, each up to 400 | 2 | 0.14 (0.14–0.14) | 11 | 166 |
+| Up to 5 offsets, each up to 1000 | 65 thousand | 0.52 (0.52–0.54) | 829 | 167 |
+| Up to 5 offsets, each up to 4000 | 5 million, the limit | 1.25 (1.23–1.28) | 1067 | 210 |
+| Check of 5 million paths after a restart | 5 million | 0.62 (0.61–0.63) | 102 | 87 |
+
+Median of 5 runs with the lowest and highest time, on the same computer. Offsets are
+hexadecimal. The test program has 8 million objects of 96 bytes with three pointers
+each and 64 static pointers; the pointers of a real game are arranged differently.
+RAM is limited to 2 GiB and to a quarter of what is free; with less of it, long paths
+are left out and the window says so. To repeat it:
+`cargo run --release -p stopar-app --example pointer_bench`.
+
 Version 1 is planned in this order:
 
 1. ~~Test programs, access to game memory, and checks of watchpoints and code
    injection under Wine~~
 2. ~~Value scan, filter for values that change on their own, snapshot comparison~~
 3. ~~Main window, address table, freezing values, `.CT` files~~
-4. Pointer scan
+4. ~~Pointer scan, checks of paths after a restart~~
 5. Disassembler, hex view, "find what writes" and "find what accesses"
 6. Auto Assembler scripts, code injection, speedhack
 7. Lua scripts from tables, in a sandbox
@@ -158,7 +185,7 @@ The full plan is in [SPEC.md](SPEC.md).
 
 ```mermaid
 flowchart TD
-    %% Lua, pointers, assembler and speedhack are planned.
+    %% Lua, assembler and speedhack are planned.
     ui["Window (GPUI)"] --> app
     lua["Lua scripts, separate process"] --> app
     app["Shared commands and session"] --> core["Scan, snapshots, pointers"]
@@ -173,7 +200,7 @@ flowchart TD
 The helper makes every change to the game's code. It needs a password only if the
 system denies direct access to the game.
 
-Lua, pointers, the assembler and the speedhack are planned. The window uses, and
+Lua, the assembler and the speedhack are planned. The window uses, and
 scripts will use, the same commands. Each write is recorded with the original
 bytes, so that it can be undone.
 

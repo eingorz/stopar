@@ -12,7 +12,7 @@ jobs:
   test:
     name: Format, clippy and native tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: never
       # Overrides the version on the runner image. Keep in line with rust-version in Cargo.toml.
@@ -21,17 +21,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A 64-bit C compiler comes with the runner image; no other packages are installed.
+      # The window links these libraries. A 64-bit C compiler comes with the runner image.
+      - name: Install development files for the window
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
       - run: cargo fmt --check
-      # The window links libxcb, libxkbcommon and libxkbcommon-x11, whose development files are not on the
-      # runner. It is left out here until they are, and the summary says so.
-      - run: cargo clippy --locked --workspace --exclude stopar --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets -- -D warnings
       # Tests that cannot run here (32-bit, Wine, Proton) show up as ignored, each with its reason.
       - name: cargo test
         run: |
           set -o pipefail
-          cargo test --locked --workspace --exclude stopar 2>&1 | tee test.log
+          cargo test --locked 2>&1 | tee test.log
       - name: List skipped tests
         if: always()
         run: |
@@ -39,6 +41,5 @@ jobs:
             echo "### Skipped tests"
             echo '```'
             grep -E '\.\.\. ignored' test.log || echo "none"
-            echo "crates/stopar (the window) [libxkbcommon-x11 is not on the runner]"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

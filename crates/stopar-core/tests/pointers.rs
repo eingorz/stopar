@@ -224,7 +224,7 @@ fn check_keeps_what_still_leads_to_the_target() {
             let mut data = Vec::new();
             for word in old.0[page].chunks(8) {
                 let value = u64::from_le_bytes(word.try_into().unwrap());
-                let moved = if value >= GAME && value < 1 << 32 { slide(value) } else { value };
+                let moved = if (GAME..1 << 32).contains(&value) { slide(value) } else { value };
                 let moved = if random.below(20) == 0 { moved + 8 } else { moved };
                 data.extend(moved.to_le_bytes());
             }

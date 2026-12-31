@@ -20,7 +20,7 @@ use stopar_app::{
     Command, Config, JobState, Origin, PathOptions, PathsInfo, Reply, Session, Summary, ValueKind, core::Kind,
 };
 
-const RUNS: usize = 7;
+const RUNS: usize = 5;
 
 struct Target {
     child: Child,
@@ -106,6 +106,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("4 offsets up to 400", options(4, 0x400)),
         ("5 offsets up to 1000", options(5, 0x1000)),
         ("7 offsets up to 1000", options(7, 0x1000)),
+        ("5 offsets up to 4000", options(5, 0x4000)),
     ];
     let mut found: Vec<Vec<Sample>> = scenarios.iter().map(|_| Vec::new()).collect();
     let mut checked = Vec::new();

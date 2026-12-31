@@ -504,8 +504,16 @@ impl Scan {
         memory: &Arc<Memory>,
         work: impl FnOnce(&Engine, &Live, &Control) -> Result<(Found, Summary), Error> + Send + 'static,
     ) -> Result<(), Error> {
+        // By default the allocator starts to keep large blocks after the first ones are freed. A search needs
+        // hundreds of megabytes for a moment, which then belong to the game again.
+        const LARGE: libc::c_int = 128 << 10;
+        // SAFETY: only changes a setting of the allocator.
+        unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, LARGE) };
         self.start(memory, move |engine, live, control| {
-            let (found, summary) = work(engine, live, control)?;
+            let result = work(engine, live, control);
+            // SAFETY: only returns unused memory to the system.
+            unsafe { libc::malloc_trim(0) };
+            let (found, summary) = result?;
             Ok((Done::Paths(found), summary))
         })
     }
