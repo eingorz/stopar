@@ -6,6 +6,8 @@ Nativní linuxový memory scanner a debugger pro singleplayer hry, nativní i p�
 **Později:** Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
 **Nikdy:** DBVM, windowsový kernel driver, obcházení anti-cheatu. Proces se známým anti-cheatem Stopar neotevře.
 
+**Priority z průzkumu stížností:** nástroj se musí spustit, najít hodnotu pod Protonem a nikdy nezmrazit hru. Nativní Cheat Engine pro Linux už existuje (uzavřený trial), Stopar se proto liší otevřeným kódem, podporou `.CT` a Protonem v základu.
+
 **Hotovo, když:**
 1. `cargo test` projde postup od skenu po injection a speedhack na testovacím programu, nativně i přes Wine.
 2. Tabulka `.CT` z Cheat Enginu se otevře, funguje a uloží beze ztráty dat.
@@ -31,6 +33,12 @@ Doporučuji `gpui-kit` 1.2.0 (longbridge, dříve gpui-component), který přip�
 
 Sken běží paralelně po blocích na pozadí, výsledky leží v `mmap` souborech a UI čte jen viditelné řádky. Keystone (GPL-2.0) nepoužijeme; Auto Assembler skládá instrukce přes `iced-x86`, textový parser je vlastní.
 
+## Proton jako základ
+
+- **Skutečný proces hry:** projdeme strom procesů launcheru (Steam, Heroic, Lutris) a vybereme ten, který má v paměti herní `.exe`. Pomocné procesy Wine a launcheru skryjeme; při nejasnosti nabídneme výběr.
+- **Vlastní seznam modulů:** skládá se z `/proc/pid/maps`, PE hlaviček v paměti a seznamu loaderu v PEB, 32bit i 64bit. Nespoléhá na Windows API, které u 32bit her pod Wine vracelo prázdný seznam. Díky tomu funguje `game.exe+offset`.
+- **Prázdný sken** nikdy neskončí jen nulou: UI řekne, kolik paměti se přečetlo, co selhalo, a navrhne jiný typ hodnoty.
+
 ## Práva ke čtení paměti
 
 S `ptrace_scope=1` smí proces otevřít cizí paměť k zápisu jen svým potomkům, nebo s `CAP_SYS_PTRACE` v user namespace cíle.
@@ -49,8 +57,9 @@ Postup: nejdřív zkusit přímý přístup, při `EPERM` nabídnout helper. Hel
 
 - **Find what writes/accesses:** hardware watchpoint přes `perf_event_open`, který hru nezastavuje. Kernel u něj vyžaduje jen právo ke čtení, Yama ho tedy neomezuje. Ukazuje adresu za instrukcí, předchozí se dohledá disassemblerem. Nejvýš 4 najednou, po 8 bajtech. Záloha jsou debug registry přes ptrace.
 - **Wine:** `wineserver` používá ptrace také a proces může mít jen jeden tracer. Proto se připojujeme krátce a hned odpojujeme.
+- **Bezpečné odpojení:** tracer je helper, ne UI. Před každým zásahem si zapíše původní bajty a stav registrů. Při chybě, timeoutu nebo pádu UI vrátí bajty, vymaže debug registry, odpojí se a hru pustí dál. `perf` watchpointy zruší kernel sám. Pro pád samotného helperu drží záznam i hlídací proces. `PTRACE_O_EXITKILL` nepoužíváme. Test: `kill -9` UI i helperu během breakpointu, program musí běžet dál.
 - **32bit:** nové Wine (WoW64) spouští 32bit hru v 64bit procesu. Bitovost bereme z PE hlavičky a selektoru `CS`, ne z ELF.
-- **Injection:** zastavit vlákna, spustit `mmap` v cíli, zapsat kód, přepsat instrukce a vlákna pustit. Kód alokujeme do ±2 GB od hooku, u 32bit pod 4 GB. Pokud vlákno stojí uvnitř přepisovaných bajtů, posuneme ho.
+- **Injection:** zastavit vlákna, spustit `mmap` v cíli, zapsat kód, přepsat instrukce a vlákna pustit. Kód alokujeme do ±2 GB od hooku, u 32bit pod 4 GB. Na nových verzích Wine nemusí být u modulu volno. Pak zkusíme nevyužité místo v modulu, potom absolutní skok (14 bajtů, přesune víc instrukcí). Když nevyjde nic, skript se nezapne a řekne proč. Pokud vlákno stojí uvnitř přepisovaných bajtů, posuneme ho.
 - **Riziko:** Wine může zachytávat syscally přes syscall user dispatch. Na dobu injection ho vypneme přes `PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG`.
 
 ## Speedhack
@@ -64,7 +73,9 @@ Hook zdrojů času vrací `základ + (skutečný − základ) × rychlost`. Při
 
 XML s kořenem `CheatTable`: vnořené `CheatEntry`, `AssemblerScript`, `LuaScript`, `Structures`, `UserdefinedSymbols`, `CheatCodes`, `Comments`. Offsety jsou hex; poslední uvedený se aplikuje první, což odpovídá veřejné tabulce AssaultHook.
 
-Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. Lua ve v1 zachováme a označíme jako nepodporovanou, nespustíme.
+Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. Lua ve v1 zachováme, ale nespustíme.
+
+**Nepodporované části:** po načtení se ukáže souhrn, například „9 z 11 položek funguje, 2 potřebují Lua". Každá dotčená položka má vlastní důvod a nejde zapnout. Nic se nepřeskočí potichu a uložením se nic neztratí.
 
 ## Testovací programy
 
@@ -89,3 +100,13 @@ Malý program se známými hodnotami: HP jako int a float, pointer chain, kolís
 | Dialekt Auto Assembleru je široký | v1 podporuje vypsanou podmnožinu, jinak jasná chyba |
 | GPUI změní API | přesné verze, UI oddělené od jádra |
 | Snapshoty zaberou moc místa | jen zapisovatelná paměť, komprese, limit |
+
+## K rozhodnutí: Lua ve v1
+
+V rozboru 151 veřejných tabulek z GitHubu používá Lua 42 %, vlastní Lua formulář 7 %. **Schválený rozsah v1 Lua neobsahuje**, takže část tabulek nebude fungovat celá.
+
+**Možná malá podmnožina:** bloky `{$lua}` ve skriptech a tabulkový `LuaScript`, s funkcemi pro čtení a zápis paměti, `getAddress`, `AOBScan`, práci s položkami tabulky, `autoAssemble`, časovače a hotkeys. Bez formulářů, Mono, debuggeru, souborů, sítě a spouštění programů. Kandidát je `mlua` (MIT), stav jsem neověřoval.
+
+**Rizika:** cizí skript běží s přístupem k paměti hry, takže potřebuje sandbox, limit času a souhlas před spuštěním. API Cheat Enginu je velké a podmnožina nepokryje všechny tabulky; kolik z těch 42 % by spustila, nevíme.
+
+**Doporučení:** nechat v1 beze změny. Po kroku 6 změřit na vzorku tabulek, které funkce chybějí nejčastěji, a podle toho rozhodnout.

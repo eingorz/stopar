@@ -74,18 +74,23 @@ def addr(a, cls=""):
     return f'<span class="mono"><span class="t3">{h[:-6]}</span>{h[-6:]}</span>'
 def thumb(top, height): return f'<i class="thumb" style="top:{top}px;height:{height}px"></i>'
 
+def fbar(*items):
+    chips = "".join(f'<span class="chk">{cb(on)}{t}{f" <span class=t3>{n}</span>" if n else ""}</span>' for t, n, on in items)
+    return (f'<div class="fbar"><div class="in sm t3">{icon("list-filter")}Filter by address, value or module</div>{chips}</div>')
+
 def results():
     rows = []
     for i, (a, v, p, f, reg) in enumerate(SCAN_ROWS):
         c = "sel" if a == HP else "hov" if i == 6 else ""
-        live = "chg" if v == "86.4" else ""
-        rows.append((c, [addr(a), ">" + mono(v, live), ">" + mono(p, "t2"),
-                         ">" + mono(f, "t3"), f'<span class="t3">{"FMF2 .data" if reg == "static" else f"heap {a & ~0xFFFFF:X}"}</span>']))
-    t = table("112px 72px 72px 72px minmax(0,1fr)", ["Address", ">Value", ">Previous", ">First", "Region"], rows)
-    return (f'<section class="panel results"><div class="ph"><h2>Results</h2><span class="t2">214</span>'
-            f'<span class="t3 wide">1,906 self-changing hidden</span><span class="sp"></span>'
-            f'<div class="in sm" style="width:150px;color:var(--text-3)">{icon("list-filter")}Filter</div>'
-            f'<span class="btn sm">Add to table</span></div><div class="body">{t}{thumb(30, 44)}</div></section>')
+        raw = struct.pack("<f", float(v))
+        i32, i16 = struct.unpack("<i", raw)[0], struct.unpack("<h", raw[:2])[0]
+        rows.append((c, [addr(a), ">" + mono(v, "chg" if v == "86.4" else ""), ">" + mono(p, "t2"), ">" + mono(f"{i32}", "t3"),
+                         ">" + mono(str(i16), "t3"), ">" + mono(str(raw[0]), "t3"),
+                         f'<span class="t3 wide pl">{"FMF2 .data" if reg == "static" else f"heap {a & ~0xFFFFF:X}"}</span>']))
+    t = table("112px 56px 64px 88px 60px 40px minmax(0,1fr)", ["Address", ">Float", ">Previous", ">4 Bytes", ">2 Bytes", ">Byte", '<span class="wide pl">Region</span>'], rows)
+    return (f'<section class="panel results"><div class="ph"><h2>Results</h2><span class="t2">214</span><span class="sp"></span>'
+            f'<span class="btn sm ghost">Types{icon("chevron-down")}</span><span class="btn sm">Add to table</span></div>'
+            f'{fbar(("Hide self-changing", "1,906", True), ("Static only", "2", False))}<div class="body">{t}{thumb(30, 44)}</div></section>')
 
 def scan():
     hist = [("Exact 100", "2,418,902", ""), ("Unchanged for 5 s", "61,377", "t2"), ("Exact 87", "214", "")]
@@ -99,7 +104,7 @@ def scan():
 <div class="field"><label>Type</label><div class="in"><span class="sp">Float</span>{icon("chevron-down","t3")}</div></div></div>
 <div class="row"><span class="btn pri sp">Next scan{kbd("Enter")}</span><span class="btn">{icon("undo-2")}Undo</span></div>
 <div class="field opts"><label>Memory</label><div class="checks"><span class="chk">{cb(True)}Writable</span><span class="chk">{cb()}Executable</span>
-<span class="chk">{cb(True)}Aligned to 4</span><span class="chk">{cb(True)}Hide self-changing</span></div></div>
+<span class="chk">{cb(True)}Aligned to 4</span></div></div>
 <div class="field hist"><label>Steps</label><div class="steps">{h}</div></div>
 </div></section>'''
 
@@ -115,6 +120,7 @@ def address_table():
         ("", 1, "script", "No reload", "", "Auto Assembler", "enabled", "t2"),
         ("", 1, "bad", "No recoil", "", "Auto Assembler", "Pattern not found in FMF2", "err"),
         ("", 0, False, "Save slot name", "??", "String[32]", "Unreadable", "err"),
+        ("", 0, "bad", "Weapon menu", "", "Lua script", "Lua is not supported", "chg"),
     ]
     out = []
     for c, d, st, name, a, ty, v, vc in rows:
@@ -125,11 +131,11 @@ def address_table():
         ptr = a.startswith("P ")
         aa = (addr(int(a[2:], 16)) + ' <span class="t3">pointer</span>') if ptr else mono(a, "err")
         lock = icon("lock", "acc") if st is True else ""
-        val = f'<span class="row" style="justify-content:flex-end">{lock}{mono(v, vc) if vc != "err" and ty != "Auto Assembler" else f"<span class={vc!r}>{v}</span>"}</span>'
+        val = f'<span class="row" style="justify-content:flex-end">{lock}{mono(v, vc) if vc != "err" and ty not in ("Auto Assembler", "Lua script") else f"<span class={vc!r}>{v}</span>"}</span>'
         out.append((c, [box, f'<span {pad}><span style="padding-left:22px">{name}</span></span>', aa, f'<span class="t2">{ty}</span>', ">" + val]))
     t = table("14px minmax(150px,1fr) 170px 110px minmax(180px,.7fr)", ["", "Description", "Address", "Type", ">Value"], out)
     return (f'<section class="panel addrs"><div class="ph"><h2>Address table</h2><span class="t2">forgive-me-father-2.CT</span>'
-            f'<span class="t3">edited</span><span class="sp"></span><span class="btn sm ghost">{icon("plus")}Add</span>'
+            f'<span class="btn sm ghost chg">1 entry not supported</span><span class="sp"></span><span class="btn sm ghost">{icon("plus")}Add</span>'
             f'<span class="btn sm ghost">{icon("code")}Script</span><span class="btn sm">Save{kbd("Ctrl S")}</span></div><div class="body">{t}</div></section>')
 
 def obj_bytes():
@@ -151,7 +157,7 @@ def inspector():
     wr = "".join(f'<div class="wr{" on" if i==0 else ""}"><div class="row">{mono(MOD+"+"+a,"t2")}<span class="sp"></span>{mono(n+"×","t2")}</div>{mono(ins)}</div>' for i, (a, ins, n) in enumerate(w))
     near = [("+1A0", "87", "Health"), ("+1A4", "100", ""), ("+1A8", "42.5", "Armor"), ("+1AC", "100", ""), ("+1C4", "18", "Madness")]
     nr = "".join(f'<div class="nr mono"><span class="t3">{o}</span><span>{v}</span><span class="t2 ui">{n}</span></div>' for o, v, n in near)
-    acts = [("Find what writes", "F6"), ("Find what accesses", "F5"), ("Find pointer paths", "Ctrl P"), ("Open in memory view", "Ctrl B")]
+    acts = [("Find what writes", "F6"), ("Find what accesses", "F5"), ("Find pointer paths", "F7"), ("Open in memory view", "Ctrl B")]
     ac = "".join(f'<div class="act"><span>{a}</span><span class="sp"></span>{kbd(b)}</div>' for a, b in acts)
     return f'''<section class="panel insp"><div class="ph"><h2>Health</h2><span class="sp"></span>{mono(f"{HP:X}","t2")}</div>
 <div class="body"><div class="sec kv">{k}</div>
@@ -166,7 +172,7 @@ MAIN_CSS = '''
 .scan{grid-area:s}.results{grid-area:r}.addrs{grid-area:a}.insp{grid-area:i}
 .scanform{display:flex;flex-direction:column;gap:12px}.two{display:grid;grid-template-columns:1.35fr 1fr;gap:8px}.two>*{min-width:0}
 .btn.sp{flex:1}.checks{display:grid;grid-template-columns:1fr 1fr;gap:8px 6px;font-size:12.5px;white-space:nowrap}
-.steps{border:1px solid var(--line);border-radius:5px;overflow:hidden}
+.fbar{height:36px;flex:none;display:flex;align-items:center;gap:14px;padding:0 12px 0 8px;border-bottom:1px solid var(--line);white-space:nowrap}.fbar .in{flex:1;max-width:300px}.pl{padding-left:12px}.steps{border:1px solid var(--line);border-radius:5px;overflow:hidden}
 .hrow{display:grid;grid-template-columns:14px 1fr auto;gap:8px;padding:0 9px;height:26px;align-items:center;font-size:12.5px;border-bottom:1px solid var(--row-line)}
 .hrow:last-child{border:0}.hrow.on{background:var(--raised)}
 .sec{padding:12px;border-bottom:1px solid var(--line)}.sec.nop{padding:12px 0 0}.lab{font-size:12px;color:var(--text-2);margin-bottom:8px}
@@ -290,41 +296,43 @@ def pointers():
              ("6C7D9E0", "10 48 2A0 1A0", "2/3", 0, 0), ("6C7D9E0", "10 50 8 2A0 1A0", "2/3", 0, 0), ("66B2F58", "78 20 1F8 1A0", "2/3", 0, 0),
              ("66B2F58", "78 20 1F8 A8 F8", "1/3", 0, 0), ("6D01A30", "8 C0 18 2B0 1A0", "1/3", 0, 0), ("6D01A30", "8 C8 0 2B0 1A0", "1/3", 0, 0)]
     import random; rnd = random.Random(7)
-    more = []
-    for k in range(22):
-        o = [rnd.choice("8 10 18 20 28 38 40 58 A0 C0 118 1F8 250".split()) for _ in range(rnd.choice([2, 3, 3]))] + [rnd.choice(["1A0", "2B0 1A0"])]
-        more.append((f"{0x66B2F58 + rnd.randrange(0, 0x65E000, 8):X}", " ".join(o), "1/3" if k > 5 else "2/3", 0, 0))
-    paths += sorted(more, key=lambda m: m[2], reverse=True); paths.sort(key=lambda m: m[2], reverse=True)
+    good = [p for p in paths if p[2] == "3/3"]
+    for k in range(20):
+        o = [rnd.choice("8 10 18 20 28 38 40 58 A0 C0 118 1F8 250".split()) for _ in range(rnd.choice([1, 2, 3]))] + ["2B0", "1A0"]
+        good.append((f"{0x66B2F58 + rnd.randrange(0, 0x65E000, 8):X}", " ".join(o), "3/3", HP, 0))
     rows = []
-    for i, (b, o, s, a, cur) in enumerate(paths):
-        off = o.split(); good = s == "3/3"
-        cells = [addr(0x140000000 + int(b, 16))] + [mono(off[k] if k < len(off) else "") for k in range(5)]
-        res = addr(a) if a else '<span class="t3">Lost after restart</span>'
-        rows.append((("sel cur" if cur else "hov" if i == 3 else ""), cells + [f'<span class="{"" if good else "t3"} mono">{s}</span>', res, mono("87") if a else ""]))
-    t = table("104px repeat(5,52px) 60px 130px minmax(0,1fr)", ["Base", "Offset 1", "Offset 2", "Offset 3", "Offset 4", "Offset 5", "Restarts", "Points to", "Value"], rows)
+    for i, (b, o, _, a, cur) in enumerate(good):
+        off = o.split(); pct = 100 if i < 9 else 100 - (i - 8) * 2
+        rows.append(("sel cur" if cur else "hov" if i == 3 else "", [addr(0x140000000 + int(b, 16))] + [mono(off[k] if k < len(off) else "") for k in range(5)]
+                     + [">" + mono(f"{pct} %", "" if pct == 100 else "t2"), '<span class="pl">' + addr(a) + "</span>", mono("87")]))
+    t = table("104px repeat(5,52px) 60px 122px minmax(0,1fr)", ["Base", "Offset 1", "Offset 2", "Offset 3", "Offset 4", "Offset 5", ">Stable", '<span class="pl">Points to</span>', "Value"], rows)
     chain = [(f"{MOD}+6A1B240", "1F4A2C60E80", "+38"), ("1F4A2C60EB8", "1F4A71AFC10", "+2B0"), ("1F4A71AFEC0", f"{OBJ:X}", "+1A0"), (f"{HP:X}", "87", "")]
     ch = ""
     for i, (a, v, o) in enumerate(chain):
         last = not o
         ch += f'<div class="node{" last" if last else ""}"><div class="mono t2">{a}</div><div class="mono">{"= " if last else ""}{v}</div></div>'
         if o: ch += f'<div class="hop mono">{o}{icon("arrow-right","t3")}</div>'
-    sess = [("Today 21:14", f"{HP:X}", "412 left"), ("Today 20:52", "26C1F08AB60", "6,118 left"), ("Yesterday 23:07", "1D88E4417E0", "214,903 left")]
-    ss = "".join(f'<div class="sess"><div class="row">{icon("check","ok")}<span>{a}</span><span class="sp"></span><span class="t2">{n}</span></div>{mono(b,"t3")}</div>' for a, b, n in sess)
+    steps = [("done", "Scan for paths", "214,903 found"), ("done", "Restart the game", "new process 48213"), ("done", "Find Health again", f"{HP:X}"), ("done", "Remove broken paths", "412 left")]
+    ss = "".join(f'<div class="step"><span class="num">{icon("check")}</span><span>{a}</span><span class="t2 {"mono" if n[0] == "1" and "F4" in n else ""}">{n}</span></div>' for _, a, n in steps)
+    past = [("Restart 1", "6,118 left"), ("Restart 2", "931 left"), ("Restart 3", "412 left")]
+    ps = "".join(f'<div class="hrow"><span></span><span>{a}</span><span class="t2">{n}</span></div>' for a, n in past)
     return title("Pointers") + f'''<main class="grid">
-<section class="panel cfg"><div class="ph"><h2>Pointer scan</h2></div><div class="body pad form">
-<div class="field"><label>Target address</label><div class="in mono"><span class="sp">{HP:X}</span><span class="t3" style="font-family:Inter">Health</span></div></div>
-<div class="two"><div class="field"><label>Max depth</label><div class="in mono">5</div></div><div class="field"><label>Max offset</label><div class="in mono">800</div></div></div>
-<span class="chk">{cb(True)}Start only from module memory</span><span class="chk">{cb(True)}Aligned pointers only</span>
-<div class="row"><span class="btn sp">Scan from scratch</span></div></div></section>
-<section class="panel sessp"><div class="ph"><h2>Restarts</h2><span class="t2">3 compared</span></div><div class="body">{ss}</div><div class="pf form">
-<div class="t2">Restart the game, find Health again and enter its new address.</div>
-<div class="field"><label>New address of Health</label><div class="in focus mono"><span class="caret" style="margin:0"></span></div></div>
-<span class="btn pri">Narrow down paths{kbd("Enter")}</span></div></section>
-<section class="panel res"><div class="ph"><h2>Paths</h2><span class="t2">412</span><span class="t3">most stable first</span><span class="sp"></span><span class="btn sm">Add to table</span></div><div class="body">{t}{thumb(30, 36)}</div></section>
-<section class="panel chain"><div class="ph"><h2>Selected path</h2><span class="sp"></span><span class="t2">Led to Health after all 3 restarts</span></div><div class="body chainb">{ch}</div></section>
-</main>''' + status([("Enter", "Narrow down"), ("Tab", "Next panel"), ("Ctrl T", "Add path to table")], "<span>9.8 M pointers mapped in 1.9 s</span>")
+<section class="panel cfg"><div class="ph"><h2>Find pointer paths</h2><span class="sp"></span><span class="btn sm ghost">Start over</span></div>
+<div class="body"><div class="tgt row"><span class="m">Health</span><span class="sp"></span>{mono(f"{HP:X}","t2")}</div>{ss}
+<div class="past"><div class="steps">{ps}</div></div></div>
+<div class="pf form"><div class="t2">Restart once more to drop unstable paths. Stopar notices the new process and asks for the new address.</div>
+<span class="btn pri focusb">I will restart the game{kbd("Enter")}</span><span class="btn">Use the best path</span></div></section>
+<section class="panel res"><div class="ph"><h2>Paths</h2><span class="t2">412</span><span class="t3">most stable first</span><span class="sp"></span><span class="btn sm">Add to table</span></div>
+{fbar(("Up to 3 offsets", "38", False), ("Show removed", "214,491", False))}<div class="body">{t}{thumb(30, 36)}</div></section>
+<section class="panel chain"><div class="ph"><h2>Selected path</h2><span class="sp"></span><span class="t2">Led to Health after 3 of 3 restarts</span></div><div class="body chainb">{ch}</div></section>
+</main>''' + status([("Enter", "Continue"), ("Tab", "Next panel"), ("Ctrl T", "Add path to table")], "<span>9.8 M pointers mapped in 1.9 s</span>")
 page("03-pointer-scan", pointers(), '''
-.grid{grid-template:auto minmax(0,1fr) 108px/300px minmax(0,1fr);grid-template-areas:"c r" "s r" "s h"}.cfg{grid-area:c}.sessp{grid-area:s}.res{grid-area:r}.chain{grid-area:h}
+.grid{grid-template:minmax(0,1fr) 108px/300px minmax(0,1fr);grid-template-areas:"c r" "c h"}.cfg{grid-area:c}
+.tgt{height:40px;padding:0 12px;border-bottom:1px solid var(--line)}.step{display:grid;grid-template-columns:18px 1fr auto;gap:10px;align-items:center;height:36px;padding:0 12px}
+.num{width:18px;height:18px;border-radius:9px;border:1px solid var(--ok);color:var(--ok);display:grid;place-items:center}.num svg.i{width:10px;height:10px;stroke-width:3}
+.past{padding:8px 12px}.steps{border:1px solid var(--line);border-radius:5px;overflow:hidden}.hrow{display:grid;grid-template-columns:17px 1fr auto;gap:0 10px;height:28px;align-items:center;padding:0 9px 0 0;border-bottom:1px solid var(--row-line)}.hrow:last-child{border:0}
+.fbar{height:36px;flex:none;display:flex;align-items:center;gap:14px;padding:0 12px 0 8px;border-bottom:1px solid var(--line);white-space:nowrap}.fbar .in{flex:1;max-width:300px}.pl{padding-left:12px}
+.focusb{outline:1px solid var(--text);outline-offset:1px}.res{grid-area:r}.chain{grid-area:h}
 .form{display:flex;flex-direction:column;gap:12px}.pf.form{padding:12px;gap:10px}.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}.btn.sp{flex:1}
 .sess{padding:9px 12px;border-bottom:1px solid var(--row-line);display:grid;gap:2px}.sess .mono{padding-left:22px}
 .chainb{display:flex;align-items:center;padding:0 12px;gap:10px}.node{border:1px solid var(--line-strong);border-radius:5px;padding:6px 10px;background:var(--raised);white-space:nowrap}.node.last{border-color:var(--accent)}
@@ -349,31 +357,28 @@ def picker():
 PICK_CSS = '''.pick{width:760px;height:372px;top:120px}.ph.big{height:46px}.ph.big .caret{margin:0}.filt{padding:8px 12px;border-bottom:1px solid var(--line)}.pick .tr{height:32px}.dim{color:var(--text-3)}'''
 
 def empty_body():
-    games = "".join(f'<div class="g{" sel cur tr" if i == 0 else ""}"><div><div class="m">{t}</div><div class="mono t3">{e}</div></div><span class="t2">{k}</span>{mono(p,"t2 r")}<span class="{sc}">{s}</span></div>'
+    games = "".join(f'<div class="g{" sel cur tr" if i == 0 else ""}"><div><div class="m">{t}</div><div class="mono t3">{e}</div></div><span class="t2">{k}</span><span class="{sc}">{s}</span></div>'
                     for i, (_, e, t, k, p, m, s, sc) in enumerate(PROCS[:4]))
-    rec = [("forgive-me-father-2.CT", "Today 21:20", "9 entries"), ("signalis.CT", "28 Dec", "14 entries"), ("mafia2-money.CT", "12 Dec", "3 entries")]
-    rc = "".join(f'<div class="rc"><span class="mono">{a}</span><span class="sp"></span><span class="t3">{n}</span><span class="t2 r" style="width:80px">{d}</span></div>' for a, d, n in rec)
+    rec = [("forgive-me-father-2.CT", "Today 21:20", "11 entries, game is running"), ("signalis.CT", "28 Dec", "14 entries, game is running"), ("mafia2-money.CT", "12 Dec", "3 entries, game is running"), ("sprawl.CT", "2 Dec", "22 entries")]
+    rc = "".join(f'<div class="g two"><div><div class="mono">{a}</div><div class="t3">{n}</div></div><span class="t2">{d}</span></div>' for a, d, n in rec)
     return title("", False) + f'''<main class="grid">
-<section class="panel gm"><div class="ph"><h2>Running games</h2><span class="sp"></span><span class="btn sm ghost">All processes{kbd("Ctrl O")}</span></div><div class="body">{games}</div>
-<div class="pf row"><span class="t2">Games appear here when they start.</span><span class="sp"></span><span class="btn pri">Open process{kbd("Enter")}</span></div></section>
-<section class="panel rt"><div class="ph"><h2>Recent tables</h2><span class="sp"></span><span class="btn sm ghost">{icon("folder")}Open file</span></div><div class="body">{rc}</div></section>
-<section class="panel ac"><div class="ph"><h2>Memory access</h2></div><div class="body pad acb">
-<div class="row">{icon("check","ok")}<span>Proton games from Steam</span><span class="sp"></span><span class="t2">Ready</span></div>
-<div class="row">{icon("triangle-alert","chg")}<span>Native and plain Wine games</span><span class="sp"></span><span class="t2">Asks for a password</span></div>
-<p class="t2">Your system blocks programs from reading each other (<span class="mono">ptrace_scope 1</span>). Stopar leaves that setting alone and uses a small helper only for the game you open.</p></div></section>
-</main>''' + status([("↑ ↓", "Select"), ("Enter", "Open"), ("Ctrl O", "All processes"), ("Ctrl K", "Commands")])
+<section class="panel rt"><div class="ph"><h2>I have a cheat table</h2></div><div class="body">{rc}</div>
+<div class="pf row"><span class="t2">Or drop a .CT file here.</span><span class="sp"></span><span class="btn">{icon("folder")}Open table{kbd("Ctrl O")}</span></div></section>
+<section class="panel gm"><div class="ph"><h2>I want to find a value</h2><span class="sp"></span><span class="t3">launchers hidden</span></div><div class="body">{games}</div>
+<div class="pf row"><span class="btn ghost" style="margin-left:-7px">All processes{kbd("Ctrl P")}</span><span class="sp"></span><span class="btn pri">Start scanning{kbd("Enter")}</span></div></section>
+<section class="panel ac"><div class="acb row">{icon("triangle-alert","chg")}<span>Native and plain Wine games need your password, because the system keeps programs from reading each other.</span><span class="sp"></span><span class="btn sm">Allow for this session</span></div></section>
+</main>''' + status([("↑ ↓", "Select"), ("Tab", "Other panel"), ("Enter", "Open"), ("Ctrl K", "Commands")])
 page("04-process-picker", main_body() + picker(), MAIN_CSS + PICK_CSS)
 page("05-empty", empty_body(), '''
-.grid{flex:none;width:min(1060px,100%);margin:auto;grid-template:auto auto/minmax(0,1.55fr) minmax(0,1fr);grid-template-areas:"g t" "g a"}.gm{grid-area:g}.rt{grid-area:t}.ac{grid-area:a}
-.g{display:grid;grid-template-columns:minmax(0,1fr) 110px 56px 110px;gap:12px;align-items:center;height:52px;padding:0 12px;border-bottom:1px solid var(--row-line)}
-.rc{display:flex;align-items:center;gap:8px;height:34px;padding:0 12px;border-bottom:1px solid var(--row-line)}.acb{display:grid;gap:10px;align-content:start}.acb p{max-width:52ch}
-@media(max-width:1240px){}
+.grid{flex:none;width:min(1060px,100%);margin:auto;grid-template:auto auto/minmax(0,1fr) minmax(0,1.25fr);grid-template-areas:"t g" "a a"}.gm{grid-area:g}.rt{grid-area:t}.ac{grid-area:a}
+.g{display:grid;grid-template-columns:minmax(0,1fr) 104px 96px;gap:12px;align-items:center;height:52px;padding:0 12px;border-bottom:1px solid var(--row-line)}.g:last-child{border:0}.g.two{grid-template-columns:minmax(0,1fr) auto}
+.acb{height:44px;padding:0 8px 0 12px}
 ''')
 
 # ---------------------------------------------------------------- command palette (navíc)
 
 def palette():
-    items = [("Find what writes to Health", "Debugger", "F6"), ("Find what accesses Health", "Debugger", "F5"), ("Find pointer paths to Health", "Pointers", "Ctrl P"),
+    items = [("Find what writes to Health", "Debugger", "F6"), ("Find what accesses Health", "Debugger", "F5"), ("Find pointer paths to Health", "Pointers", "F7"),
              ("Find code pattern", "Scan", "Ctrl Shift F"), ("Find text in memory", "Scan", "")]
     it = "".join(f'<div class="pi{" sel cur tr" if i == 0 else ""}"><span>{a.replace("Find", "<b>Find</b>").replace("find", "<b>find</b>")}</span><span class="t3">{g}</span><span class="sp"></span>{kbd(k) if k else ""}</div>' for i, (a, g, k) in enumerate(items))
     return f'''<div class="scrim"></div><div class="dlg pal"><div class="ph big">{icon("search","t3")}<span>find</span><span class="caret" style="margin-left:-7px"></span></div>{it}</div>'''
@@ -400,4 +405,4 @@ def snapshots():
     res = (f'<section class="panel results"><div class="ph"><h2>Results</h2><span class="t2">10</span><span class="t3 wide">48,112 changed within a group</span><span class="sp"></span>'
            f'<span class="btn sm">Add to table</span></div><div class="body">{t}</div></section>')
     return title() + f'<main class="grid">{form}{res}{inspector()}{address_table()}</main>' + status([("Ctrl 1", "Snapshot before"), ("Ctrl 2", "Snapshot after"), ("Enter", "Compare")], "<span>5 snapshots, 1.9 GB on disk</span>")
-page("07-snapshots", snapshots(), MAIN_CSS + ".scanform .field>label{white-space:nowrap}@media(max-height:760px){.grid{grid-template-rows:366px minmax(0,1fr)}}")
+page("07-snapshots", snapshots(), MAIN_CSS + ".scanform .field>label{white-space:nowrap}@media(max-height:760px){.grid{grid-template-rows:398px minmax(0,1fr)}}")
