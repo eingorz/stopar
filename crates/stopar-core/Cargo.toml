@@ -1,0 +1,16 @@
+[package]
+name = "stopar-core"
+description = "Value scans, snapshots and value types, without UI and without access to processes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libc.workspace = true
+lz4_flex.workspace = true
+memchr.workspace = true
+memmap2.workspace = true

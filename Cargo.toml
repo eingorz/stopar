@@ -12,12 +12,23 @@ publish = false
 [workspace.dependencies]
 libc = "0.2.192"
 libtest-mimic = "0.8.2"
+lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
+memchr = "2.8.4"
+memmap2 = "0.9.12"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 stopar-app = { path = "crates/stopar-app" }
+stopar-core = { path = "crates/stopar-core" }
 stopar-helper = { path = "crates/stopar-helper" }
 stopar-target = { path = "crates/stopar-target" }
 stopar-testprogs = { path = "crates/stopar-testprogs" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+
+# Tests scan megabytes of memory; without optimization that takes minutes.
+[profile.dev.package.stopar-core]
+opt-level = 2
+
+[profile.dev.package.lz4_flex]
+opt-level = 2
