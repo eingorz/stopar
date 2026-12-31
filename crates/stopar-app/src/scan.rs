@@ -196,6 +196,7 @@ pub enum JobState {
     Failed(Arc<Error>),
 }
 
+#[derive(Clone)]
 struct Step {
     label: String,
     results: u64,
@@ -205,11 +206,21 @@ struct Step {
     in_modules: u64,
     /// Results of comparing snapshots, which replace those of a scan until undone.
     comparison: bool,
+    by_agent: bool,
+}
+
+/// Steps of the user that an agent has replaced. They come back with one undo.
+struct Kept {
+    steps: Vec<Step>,
+    hide_self_changing: bool,
+    /// How many steps the agent has made instead. What the user adds to them is undone first.
+    instead: usize,
 }
 
 struct Taken {
     info: SnapshotInfo,
     snapshot: Arc<Snapshot>,
+    by_agent: bool,
 }
 
 enum Done {
@@ -243,6 +254,7 @@ impl Drop for Filter {
 }
 
 struct Job {
+    by_agent: bool,
     control: Arc<Control>,
     thread: JoinHandle<Result<(Done, Summary), Error>>,
 }
@@ -250,7 +262,10 @@ struct Job {
 pub(crate) struct Scan {
     engine: Engine,
     disk_limit: u64,
+    /// The command that runs now comes from an agent.
+    pub by_agent: bool,
     steps: Vec<Step>,
+    kept: Option<Kept>,
     hide_self_changing: bool,
     snapshots: Vec<Taken>,
     next_id: u32,
@@ -265,7 +280,7 @@ pub(crate) struct Scan {
     places: Option<Arc<Places>>,
     version: u64,
     /// Left by a job for the pointer paths.
-    paths: Option<Found>,
+    paths: Option<(Found, bool)>,
 }
 
 /// Memory of the running target, limited to what it can read itself.
@@ -304,6 +319,12 @@ impl Source for Live<'_> {
         let len = buf.len().min((region.end - addr) as usize);
         self.memory.read_partial(addr, &mut buf[..len])
     }
+}
+
+fn ask_for_new_scan() -> Error {
+    let why = "this would delete results of the user for good. Ask them to press “New scan” in Stopar if they do not \
+               need them any more";
+    Error::Agent(why.into())
 }
 
 fn lower_priority() {
@@ -346,7 +367,9 @@ impl Scan {
         Self {
             engine,
             disk_limit: config.disk_limit,
+            by_agent: false,
             steps: Vec::new(),
+            kept: None,
             hide_self_changing: false,
             snapshots: Vec::new(),
             next_id: 1,
@@ -366,6 +389,7 @@ impl Scan {
     pub fn reset(&mut self, places: Option<Arc<Places>>) {
         self.cancel();
         self.steps.clear();
+        self.kept = None;
         self.snapshots.clear();
         self.hide_self_changing = false;
         self.last = JobState::Idle;
@@ -427,13 +451,14 @@ impl Scan {
             self.version += 1;
         }
         let Some(job) = self.job.take_if(|job| job.thread.is_finished()) else { return };
+        let by_agent = job.by_agent;
         self.last = match job.thread.join() {
             Ok(Ok((Done::Paths(found), summary))) => {
-                self.paths = Some(found);
+                self.paths = Some((found, by_agent));
                 JobState::Finished(Summary { paths: true, ..summary })
             }
             Ok(Ok((done, summary))) => {
-                self.accept(done);
+                self.accept(done, by_agent);
                 self.rows_changed();
                 JobState::Finished(summary)
             }
@@ -442,13 +467,23 @@ impl Scan {
         };
     }
 
-    fn accept(&mut self, done: Done) {
+    fn accept(&mut self, done: Done, by_agent: bool) {
         match done {
             Done::First(step) => {
-                self.steps = vec![step];
+                if by_agent {
+                    self.keep()
+                } else {
+                    self.kept = None
+                }
+                self.steps = vec![Step { by_agent, ..step }];
+                self.agent_went_on(by_agent, 0);
                 self.hide_self_changing = false;
             }
-            Done::Next(step) => self.steps.push(step),
+            Done::Next(step) => {
+                let before = self.steps.len();
+                self.steps.push(Step { by_agent, ..step });
+                self.agent_went_on(by_agent, before);
+            }
             Done::Marked(set) => {
                 if let Some(step) = self.steps.last_mut() {
                     step.set = Some(set);
@@ -458,10 +493,39 @@ impl Scan {
             Done::Snapshot(group, taken, snapshot) => {
                 let info = SnapshotInfo { id: self.next_id, group, taken, bytes: snapshot.len() };
                 self.next_id += 1;
-                self.snapshots.push(Taken { info, snapshot: Arc::new(snapshot) });
+                self.snapshots.push(Taken { info, snapshot: Arc::new(snapshot), by_agent });
             }
-            Done::Paths(found) => self.paths = Some(found),
+            Done::Paths(found) => self.paths = Some((found, by_agent)),
         }
+    }
+
+    /// Keeps steps of the user before an agent replaces them.
+    fn keep(&mut self) {
+        if self.kept.is_none() && self.steps.iter().any(|s| !s.by_agent) {
+            let (steps, hide_self_changing) = (self.steps.clone(), self.hide_self_changing);
+            self.kept = Some(Kept { steps, hide_self_changing, instead: 0 });
+        }
+    }
+
+    /// Steps of an agent right after those that are there instead of the kept ones belong to them.
+    fn agent_went_on(&mut self, by_agent: bool, before: usize) {
+        if let Some(kept) = self.kept.as_mut().filter(|k| by_agent && k.instead >= before) {
+            kept.instead = self.steps.len();
+        }
+    }
+
+    /// Whether the user has gone on from results of an agent. Then there would be two things to keep.
+    fn check_agent(&self) -> Result<(), Error> {
+        let goes_on = |kept: &Kept| self.steps.iter().skip(kept.instead).any(|s| !s.by_agent);
+        if self.by_agent && self.kept.as_ref().is_some_and(goes_on) { Err(ask_for_new_scan()) } else { Ok(()) }
+    }
+
+    pub fn is_snapshot_of_agent(&self, id: u32) -> bool {
+        self.snapshots.iter().any(|s| s.info.id == id && s.by_agent)
+    }
+
+    pub fn snapshots_of_agents(&self) -> usize {
+        self.snapshots.iter().filter(|s| s.by_agent).count()
     }
 
     pub fn state(&mut self) -> JobState {
@@ -495,7 +559,7 @@ impl Scan {
         work: impl FnOnce(&Engine, &Live, &Control) -> Result<(Done, Summary), Error> + Send + 'static,
     ) -> Result<(), Error> {
         self.idle()?;
-        self.make_room();
+        self.make_room()?;
         self.engine.disk.reset_peak();
         let (engine, memory) = (self.engine.clone(), memory.clone());
         let control = Arc::new(Control::default());
@@ -513,7 +577,7 @@ impl Scan {
                 Ok((done, Summary { elapsed: start.elapsed(), ..summary }))
             })
             .map_err(|e| Error::Target(stopar_target::Error::Io(e)))?;
-        self.job = Some(Job { control, thread });
+        self.job = Some(Job { by_agent: self.by_agent, control, thread });
         Ok(())
     }
 
@@ -537,7 +601,8 @@ impl Scan {
         })
     }
 
-    pub fn take_paths(&mut self) -> Option<Found> {
+    /// And whether an agent has looked for them.
+    pub fn take_paths(&mut self) -> Option<(Found, bool)> {
         self.paths.take()
     }
 
@@ -574,14 +639,25 @@ impl Scan {
 
     /// Adjusts the limit to the free space and drops the oldest steps if the next one, which is
     /// at most about as large as the last, would not fit.
-    fn make_room(&mut self) {
+    fn make_room(&mut self) -> Result<(), Error> {
         let disk = &self.engine.disk;
         let free = free_space(disk.dir()).unwrap_or(u64::MAX);
         disk.set_limit(self.disk_limit.min(disk.used().saturating_add(free.saturating_sub(DISK_RESERVE))));
         let next = self.current().map_or(0, ResultSet::disk_size);
+        let is_full = |disk: &Disk| disk.used() + next > disk.limit();
+        // The user has no use for steps from before once they go on themselves.
+        if is_full(&self.engine.disk) && self.kept.is_some() {
+            if self.by_agent {
+                return Err(ask_for_new_scan());
+            }
+            self.kept = None;
+        }
         for index in 0..self.steps.len().saturating_sub(1) {
             if self.engine.disk.used() + next <= self.engine.disk.limit() {
                 break;
+            }
+            if self.by_agent && !self.steps[index].by_agent && self.steps[index].set.is_some() {
+                return Err(ask_for_new_scan());
             }
             self.steps[index].set = None;
             self.steps[index].previous = None;
@@ -590,6 +666,7 @@ impl Scan {
                 self.steps[index + 1].previous = None;
             }
         }
+        Ok(())
     }
 
     pub fn set_disk_limit(&mut self, bytes: u64) {
@@ -623,6 +700,7 @@ impl Scan {
         selection: Selection,
     ) -> Result<(), Error> {
         self.idle()?;
+        self.check_agent()?;
         let query = Query::first(value_type, step, &compare, float_match)?;
         let regions = Self::regions(memory, &selection)?;
         let modules = self.modules();
@@ -639,6 +717,7 @@ impl Scan {
                     set: Some(set),
                     previous: None,
                     comparison: false,
+                    by_agent: false,
                     in_modules,
                 }),
                 summary,
@@ -661,13 +740,29 @@ impl Scan {
             summary.hint = hint(old.value_type(), step, &selection, &summary);
             let results = set.len();
             let label = compare.to_string();
-            let step = Step { label, results, set: Some(set), previous: Some(old), comparison: false, in_modules };
+            let step = Step {
+                label,
+                results,
+                set: Some(set),
+                previous: Some(old),
+                comparison: false,
+                by_agent: false,
+                in_modules,
+            };
             Ok((Done::Next(step), summary))
         })
     }
 
     pub fn undo(&mut self) -> Result<(), Error> {
         self.idle()?;
+        self.check_agent()?;
+        // Back to what the user had before the agent, in one step.
+        if let Some(kept) = self.kept.take_if(|k| self.steps.len() <= k.instead && (!self.by_agent || k.instead <= 1)) {
+            (self.steps, self.hide_self_changing) = (kept.steps, kept.hide_self_changing);
+            self.last = JobState::Idle;
+            self.rows_changed();
+            return Ok(());
+        }
         let last = self.steps.last().ok_or(Error::NothingToUndo)?;
         match self.steps.len() {
             1 if !last.comparison => return Err(Error::NothingToUndo),
@@ -675,7 +770,13 @@ impl Scan {
             n if self.steps[n - 2].set.is_none() => return Err(Error::StepDropped),
             _ => {}
         }
+        if self.by_agent && self.steps.last().is_some_and(|s| !s.by_agent) {
+            self.keep();
+        }
         self.steps.pop();
+        if let Some(kept) = self.kept.as_mut().filter(|_| self.by_agent) {
+            kept.instead = self.steps.len();
+        }
         self.last = JobState::Idle;
         self.rows_changed();
         Ok(())
@@ -683,6 +784,7 @@ impl Scan {
 
     pub fn clear(&mut self) -> Result<(), Error> {
         self.idle()?;
+        self.kept = None;
         self.steps.clear();
         self.hide_self_changing = false;
         self.last = JobState::Idle;
@@ -724,6 +826,9 @@ impl Scan {
     }
 
     pub fn remove_snapshot(&mut self, id: u32) -> Result<(), Error> {
+        if self.by_agent && self.snapshots.iter().any(|s| s.info.id == id && !s.by_agent) {
+            return Err(Error::Agent("this snapshot is one of the user, and you can delete only your own".into()));
+        }
         let before = self.snapshots.len();
         self.snapshots.retain(|s| s.info.id != id);
         if self.snapshots.len() == before { Err(Error::NoSnapshot) } else { Ok(()) }
@@ -761,6 +866,7 @@ impl Scan {
                 set: Some(found.after),
                 previous: Some(found.before),
                 comparison: true,
+                by_agent: false,
                 in_modules,
             };
             Ok((Done::Next(step), summary))
@@ -784,7 +890,8 @@ impl Scan {
             version: self.version,
             value_type: self.current().map(ResultSet::value_type),
             comparison: last.is_some_and(|s| s.comparison),
-            can_undo: earlier.unwrap_or(last.is_some_and(|s| s.comparison)),
+            can_undo: earlier.unwrap_or(last.is_some_and(|s| s.comparison))
+                || self.kept.as_ref().is_some_and(|k| self.steps.len() <= k.instead),
             snapshots: self.snapshots.iter().map(|s| s.info.clone()).collect(),
             disk_used: self.engine.disk.used(),
             disk_peak: self.engine.disk.peak(),

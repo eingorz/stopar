@@ -1003,6 +1003,17 @@ pub fn can_be_stopped(kind: Kind) -> Outcome {
     let p = Player::start(kind, Options::default())?;
     let before = code(&p.rig)?;
     let hp = p.addr("hp");
+    // The scripts say in memory of the game how far they are. A line of their output can be gone before anybody reads it,
+    // when a thousand others follow at once.
+    let flag = p.addr("scratch") + 4;
+    let begin = |end: &str| format!("writeInteger(0x{flag:X}, 77)\n{end}");
+    let has_begun = || -> Outcome {
+        wait_until("the endless part", || p.rig.mem.read_u32(flag).is_ok_and(|now| now == 77))
+            .map_err(|_| format!("the script did not get there: {:?}", p.info().map(|i| i.lines)))?;
+        let lines = p.info()?.lines;
+        ensure!(lines.iter().all(|l| l.kind != LineKind::Error), "{lines:?}");
+        Ok(())
+    };
     let setup = format!(
         "getAddressList()[0].Active = true autoAssemble('{:X}+2:\\ndb 90 90')\n\
          hotkey = createHotkey(function() print('key') end, VK_F1)\n\
@@ -1022,9 +1033,10 @@ pub fn can_be_stopped(kind: Kind) -> Outcome {
     ];
     let items = [value("HP", hp, "4 Bytes")];
     for (round, end) in stuck.iter().enumerate() {
-        p.open(&format!("{setup}print('stuck')\n{end}"), &items)?;
+        p.rig.mem.write(flag, &[0; 4])?;
+        p.open(&format!("{setup}{}", begin(end)), &items)?;
         p.allow()?;
-        p.printed("stuck")?;
+        has_begun()?;
         sleep(Duration::from_millis(50));
         ensure!(p.info()?.keys.len() == 1, "no hotkey");
         let mut slowest = Duration::ZERO;
@@ -1048,9 +1060,10 @@ pub fn can_be_stopped(kind: Kind) -> Outcome {
         hp_falls(&p.rig)?;
     }
     // Nothing of it is left behind.
-    p.open(&format!("{setup}print('stuck')\nwhile true do end"), &items)?;
+    p.rig.mem.write(flag, &[0; 4])?;
+    p.open(&format!("{setup}{}", begin("while true do end")), &items)?;
     p.allow()?;
-    p.printed("stuck")?;
+    has_begun()?;
     let Player { rig, worker, .. } = p;
     drop(worker);
     wait_until("the original code", || site_is_original(&rig))?;

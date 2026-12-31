@@ -165,7 +165,8 @@ pub fn script_parts(
     height: f32,
     warn: bool,
 ) -> Div {
-    let use_ = |title: &'static str, names: Vec<String>| {
+    let use_ = |title: &'static str, mut names: Vec<String>| {
+        names.iter_mut().for_each(|name| *name = crate::agents::shortened(name, 40));
         const SHOWN: usize = 6;
         let more = names.len().saturating_sub(SHOWN);
         let mut text = names.into_iter().take(SHOWN).collect::<Vec<_>>().join(", ");
@@ -230,6 +231,30 @@ pub fn script_parts(
     })
 }
 
+/// Columns of a line of a script in a question. A longer one goes on in the next row, so that nothing lies out of sight.
+const COLUMNS: usize = 60;
+
+/// Where rows begin and end, and the number of the line in the first row of each.
+fn rows_of(text: &str) -> Vec<(Range<usize>, Option<usize>)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (number, line) in text.split('\n').enumerate() {
+        let (mut from, mut used, mut first) = (start, 0, Some(number + 1));
+        for (at, c) in line.char_indices() {
+            // Letters of East Asia are twice as wide.
+            let wide = if c >= '\u{1100}' { 2 } else { 1 };
+            if used + wide > COLUMNS {
+                out.push((from..start + at, first.take()));
+                (from, used) = (start + at, 0);
+            }
+            used += wide;
+        }
+        out.push((from..start + line.len(), first));
+        start += line.len() + 1;
+    }
+    out
+}
+
 /// Lines of a text that can only be read, with numbers and colors. The parts are sorted and do not overlap.
 pub fn numbered(
     id: &'static str,
@@ -238,12 +263,10 @@ pub fn numbered(
     scroll: &UniformListScrollHandle,
 ) -> impl IntoElement + use<> {
     let (text, parts): (Rc<str>, _) = (text.into(), Rc::new(parts));
-    let mut starts = vec![0];
-    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
-    uniform_list(id, starts.len(), move |range, _, _| {
+    let rows = rows_of(&text);
+    uniform_list(id, rows.len(), move |range, _, _| {
         let row_of = |i: usize| {
-            let start = starts[i];
-            let end = starts.get(i + 1).map_or(text.len(), |next| next - 1);
+            let (Range { start, end }, number) = rows[i].clone();
             let from = parts.partition_point(|(part, _)| part.end <= start);
             let marks = parts[from..].iter().take_while(|(part, _)| part.start < end).map(|(part, color)| {
                 let range = part.start.max(start) - start..part.end.min(end) - start;
@@ -262,7 +285,7 @@ pub fn numbered(
                         .pr(px(12.))
                         .text_right()
                         .text_color(rgb(TEXT_3))
-                        .child(format!("{}", i + 1)),
+                        .child(number.map_or("…".into(), |n| n.to_string())),
                 )
                 .child(StyledText::new(line).with_highlights(marks.collect::<Vec<_>>()))
         };
@@ -714,5 +737,22 @@ impl Main {
                             .build(cx.listener(|this, _, window, cx| this.close_modal(window, cx))),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rows_of;
+
+    #[test]
+    fn long_lines_go_on_in_the_next_row() {
+        let text = format!("a\n\n{}\nžluť", "x".repeat(130));
+        let rows = rows_of(&text);
+        let shown: Vec<(usize, Option<usize>)> = rows.iter().map(|(r, n)| (r.len(), *n)).collect();
+        assert_eq!(shown, [(1, Some(1)), (0, Some(2)), (60, Some(3)), (60, None), (10, None), (6, Some(4))]);
+        // Nothing is left out.
+        let whole: String = rows.iter().map(|(r, _)| &text[r.clone()]).collect();
+        assert_eq!(whole, text.replace('\n', ""));
+        assert_eq!(rows_of(&"字".repeat(31)).len(), 2);
     }
 }

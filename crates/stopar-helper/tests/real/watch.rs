@@ -310,7 +310,13 @@ pub fn narrows_the_pointer_scan(kind: Kind) -> Outcome {
         ask!(u, Command::Paths { offset: 0, limit: usize::MAX }, Reply::PathRows(rows) => Ok((rows, info.options)))
     };
     let ((all, first), (exact, second)) = (find(None)?, find(Some(last))?);
-    ensure!(exact.iter().all(|r| r.offsets.last() == Some(&last) && r.end() == Some(health)), "{exact:?}");
+    // The microseconds since the start of the program pass through the addresses of its heap. When a search meets them
+    // there, paths begin with them that lead elsewhere a moment later. All the others have to hold.
+    let clock = u.rig.addr("elapsed_us");
+    let wrong =
+        |r: &&PathRow| r.offsets.last() != Some(&last) || r.through.first() != Some(&clock) && r.end() != Some(health);
+    let wrong: Vec<&PathRow> = exact.iter().filter(wrong).take(5).collect();
+    ensure!(wrong.is_empty(), "{wrong:?}");
     let way = [0x38, 0x2b0, last];
     ensure!(exact.iter().any(|r| r.offsets == way), "the path that always works is missing");
     // The automatic search tries longer paths and offsets until it has enough of them, so the second one may go
@@ -321,7 +327,7 @@ pub fn narrows_the_pointer_scan(kind: Kind) -> Outcome {
         let near = r.offsets.iter().all(|offset| reach.contains(&i64::from(*offset)));
         near && r.offsets.len() <= o.depth && (o.modules != PathModules::Main || *r.module == *exe)
     };
-    // A counter can look like a pointer for a moment, so it starts a path in one search and not in the other.
+    // The clock starts a path in one search and not in the other, and so may other counters.
     let bases: BTreeSet<u64> = all.iter().chain(&exact).map(|r| r.through[0]).collect();
     let rig = &u.rig;
     let values = || bases.iter().map(|base| rig.mem.read_u64(*base).ok()).collect::<Vec<_>>();
@@ -331,7 +337,7 @@ pub fn narrows_the_pointer_scan(kind: Kind) -> Outcome {
     let moving: BTreeSet<u64> = moving.filter(|(_, (before, now))| before != now).map(|(base, _)| *base).collect();
     let common = |rows: &[PathRow]| -> BTreeSet<(String, u64, Vec<i32>)> {
         let ours = rows.iter().filter(|r| r.offsets.last() == Some(&last) && tried(r, &first) && tried(r, &second));
-        let ours = ours.filter(|r| !moving.contains(&r.through[0]));
+        let ours = ours.filter(|r| r.through[0] != clock && !moving.contains(&r.through[0]));
         ours.map(|r| (r.module.to_string(), r.offset, r.offsets.clone())).collect()
     };
     let (of_all, of_exact) = (common(&all), common(&exact));

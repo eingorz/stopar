@@ -149,7 +149,7 @@ impl Main {
         row()
             .id("title")
             .flex_shrink_0()
-            .h(px(40.))
+            .h(px(TITLE))
             .pl(px(12.))
             .pr(px(8.))
             .gap(px(12.))

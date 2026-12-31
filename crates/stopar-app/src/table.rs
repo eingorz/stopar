@@ -1,7 +1,7 @@
 //! The address table of the session: its file, edits that can be undone, and live values of entries.
 
 use crate::{
-    Error,
+    Error, Origin,
     freeze::{Path as AddressPath, follow},
     lua,
     places::Places,
@@ -98,9 +98,12 @@ pub(crate) struct OpenTable {
     script: Option<(Key, u64)>,
     /// The next edit continues the last one.
     join: bool,
-    /// Edits come from Lua now. All of them in a row are one step for undo.
-    pub from_lua: bool,
-    lua_edit: Option<u64>,
+    /// Who edits now. All edits of Lua in a row are one step for undo, and so are those of agents.
+    pub from: Origin,
+    /// The game was changed since the last edit, which begins a new step for agents.
+    pub apart: bool,
+    /// Whose the last edit was, and when.
+    row: Option<(Origin, u64)>,
     /// With the version they belong to.
     reasons: RefCell<Option<(u64, Reasons)>>,
 }
@@ -188,12 +191,18 @@ impl OpenTable {
         }
         if before.source() != self.table.source() {
             self.version += 1;
-            let goes_on = self.from_lua && self.lua_edit.is_some() && self.lua_edit == self.last_edit();
+            let same = self.row.is_some() && self.row == self.last_edit().map(|time| (self.from, time));
+            let goes_on = same
+                && match self.from {
+                    Origin::User => false,
+                    Origin::Lua => true,
+                    Origin::Agent => !self.apart,
+                };
             if std::mem::take(&mut self.join) || goes_on {
                 return Ok(result?);
             }
             self.undo.push((time, before));
-            self.lua_edit = self.from_lua.then_some(time);
+            self.row = Some((self.from, time));
             let mut bytes = 0;
             let fits = |(_, t): &&(u64, Table)| {
                 bytes += t.source().len();

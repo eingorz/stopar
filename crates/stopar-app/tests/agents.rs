@@ -14,8 +14,9 @@ use std::{
 };
 use stopar_agent::{FromWindow, ToWindow, Tool, VERSION, connect, receive, send};
 use stopar_app::{
-    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, Key, Origin, Reply, Session,
-    ValueKind, Worker, core::Kind,
+    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, Key, Origin, Reply,
+    Selection, Session, ValueKind, Worker,
+    core::{Compare, FloatMatch, Kind, ValueType},
 };
 use stopar_testprogs::run;
 
@@ -246,14 +247,353 @@ fn an_agent_finds_a_value() {
     let table = agent.call("list_table", json!({})).unwrap();
     assert_eq!(table["rows"][0]["value"], cell.get().to_string());
     assert_eq!(table["rows"][0]["description"]["untrusted"], "Ammo");
-    // Both edits can be taken back.
-    user.ask(Command::UndoLast).unwrap();
+    // Both edits can be taken back, in one step.
     user.ask(Command::UndoLast).unwrap();
     assert_eq!(agent.call("list_table", json!({})).unwrap()["entries"], 0);
     let lines: Vec<String> = user.info().lines.into_iter().map(|l| l.text).collect();
     assert!(lines[0].starts_with("First scan, 4 bytes: Exact 10"), "{lines:?}");
     agent.call("undo_scan", json!({})).unwrap();
     assert!(agent.call("cancel_job", json!({})).is_err());
+}
+
+#[test]
+fn a_value_that_changes_all_the_time_can_be_changed() {
+    let user = User::with_agents("restless");
+    let mut agent = user.agent();
+    let cell = Cell::new(30);
+    let entry = user.number(cell.addr());
+    // One change is what the player does. What the user has seen as new still counts.
+    let id = agent.start("set_value", json!({"entry": entry, "value": 100}));
+    let question = user.question(0);
+    cell.set(29);
+    let shown = user.question(0);
+    assert!(shown.id == question.id && !shown.changing);
+    assert!(
+        matches!(&shown.change, AgentChange::Value { old, new, .. } if (old.as_str(), new.as_str()) == ("29", "100"))
+    );
+    for now in [28, 27, 26] {
+        cell.set(now);
+        user.info();
+    }
+    let shown = user.question(0);
+    assert!(shown.id == question.id && shown.changing, "{shown:?}");
+    // It changes once more after it was shown the last time.
+    cell.set(25);
+    user.answer(shown.id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    assert_eq!((cell.get(), user.info().question), (100, None));
+    // The history has what was really there.
+    user.ask(Command::Undo).unwrap();
+    assert_eq!(cell.get(), 25);
+
+    // Freezing without a value is about the one the user has seen, not about the one at the moment of the click.
+    let id = agent.start("freeze", json!({"entry": entry, "on": true}));
+    let question = user.question(0);
+    cell.set(24);
+    assert!(
+        matches!(user.question(0).change, AgentChange::Freeze { old, kept, path: None, .. } if (old.as_str(), kept.as_str()) == ("24", "25"))
+    );
+    user.answer(question.id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    until("the value that was shown", || cell.get() == 25);
+}
+
+#[test]
+fn what_cannot_be_shown_is_not_written() {
+    let user = User::with_agents("faithful");
+    let mut agent = user.agent();
+    let mut memory = *b"Player one\0and what is behind it.......";
+    let at = memory.as_mut_ptr() as u64;
+    let address = format!("{at:X}");
+    // SAFETY: reads the local array, which others may have changed.
+    let now = || unsafe { (at as *const [u8; 40]).read_volatile() };
+    let before = now();
+    let kind = ValueKind::Text { len: 40, wide: false };
+    let entry = user.entry(at, kind).number();
+    let wide = user.entry(at, ValueKind::Text { len: 20, wide: true }).number();
+    for bad in
+        ["safe\0DROP", "a\nb", "a\tb", "a\u{202e}b", "a\u{200b}b", "a\u{7f}", "a\u{a0}b", "\u{e0041}", "\u{1b}[0m"]
+    {
+        for text in [
+            agent.call("set_value", json!({"entry": entry, "value": bad})),
+            agent.call("set_value", json!({"entry": wide, "value": bad})),
+            agent.call("set_value", json!({"address": address, "type": "text", "value": bad})),
+            agent.call("set_value", json!({"address": address, "type": "text utf-16", "value": bad})),
+            agent.call("freeze", json!({"entry": entry, "on": true, "value": bad})),
+        ] {
+            assert!(text.unwrap_err().contains("could not show"), "{bad:?}");
+        }
+    }
+    assert!(agent.call("set_value", json!({"address": address, "type": "bytes", "value": "01 ??"})).is_err());
+    assert_eq!((now(), user.info().question), (before, None));
+
+    // Of a text, only what is shown is kept, not what lies behind its end.
+    let id = agent.start("freeze", json!({"entry": entry, "on": true}));
+    let question = user.question(0);
+    assert!(matches!(&question.change, AgentChange::Freeze { kept, .. } if kept == "Player one"));
+    user.answer(question.id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    // SAFETY: the address of the local array.
+    unsafe { ((at + 20) as *mut u8).write_volatile(b'!') };
+    sleep(Duration::from_millis(50));
+    assert_eq!(now()[20], b'!', "the rest stays free");
+    user.ask(Command::Freeze { key: Key::from_number(entry), on: false }).unwrap();
+    // Bytes that are no text cannot be frozen as one.
+    // SAFETY: as above.
+    unsafe { (at as *mut u8).write_volatile(0xff) };
+    assert!(agent.call("freeze", json!({"entry": entry, "on": true})).unwrap_err().contains("could not show"));
+
+    // Letters outside of ASCII take more bytes than characters.
+    for (kind, len) in [("text", "Příšera žluťoučká".len()), ("text utf-16", 34)] {
+        let id = agent.start("set_value", json!({"address": address, "type": kind, "value": "Příšera žluťoučká"}));
+        let question = user.question(0);
+        assert!(matches!(&question.change, AgentChange::Value { new, .. } if new == "Příšera žluťoučká"));
+        user.answer(question.id, true).unwrap();
+        agent.wait(id).unwrap().unwrap();
+        assert_eq!(now()[len], 0, "{kind}: its end is written too");
+    }
+}
+
+#[test]
+fn a_frozen_pointer_says_that_it_moves() {
+    let user = User::with_agents("pointer");
+    let mut agent = user.agent();
+    let cell = Cell::new(30);
+    let pointer = Box::new(cell.addr() - 0x20);
+    let address = format!("{:X}", &raw const *pointer as u64);
+    let args = json!({"address": address, "offsets": ["20"], "type": "4 bytes", "description": "Ammo"});
+    let entry = agent.call("add_address", args).unwrap()["entry"].clone();
+    let id = agent.start("freeze", json!({"entry": entry, "on": true}));
+    let question = user.question(0);
+    let expected = format!("{address} → +20");
+    assert!(
+        matches!(&question.change, AgentChange::Freeze { path: Some(path), .. } if *path == expected),
+        "{question:?}"
+    );
+    // The name is one the agent has chosen, until the user gives it another one.
+    assert!(question.named_by_agent);
+    let key = Key::from_number(entry.as_u64().unwrap() as u32);
+    user.ask(Command::RenameEntry { key, description: "Mine".into() }).unwrap();
+    assert!(!user.question(0).named_by_agent);
+    user.answer(question.id, false).unwrap();
+    agent.wait(id).unwrap().unwrap_err();
+}
+
+#[test]
+fn the_scan_of_the_user_comes_back_in_one_step() {
+    let user = User::with_agents("kept");
+    let mut agent = user.agent();
+    let cell = Cell::new(0x1357_9bdf);
+    let info = || match user.ask(Command::ScanInfo) {
+        Ok(Reply::Scan(info)) => info,
+        other => panic!("{other:?}"),
+    };
+    let steps = || info().steps.into_iter().map(|s| s.label).collect::<Vec<_>>();
+    let scan = |first: bool| {
+        let (compare, float_match) = (Compare::Exact(cell.get().to_string()), FloatMatch::Rounded);
+        let value_type = ValueType::Number(Kind::Bytes4);
+        user.ask(match first {
+            true => {
+                Command::FirstScan { value_type, compare, float_match, step: None, selection: Selection::default() }
+            }
+            false => Command::NextScan { compare, float_match },
+        })
+        .unwrap();
+        let wait = Command::WaitJob { time: Duration::from_secs(30) };
+        assert!(matches!(user.ask(wait), Ok(Reply::Job(stopar_app::JobState::Finished(_)))));
+    };
+    scan(true);
+    scan(false);
+    let mine = steps();
+    assert_eq!(mine.len(), 2);
+    // The agent begins anew and goes on. One undo of the user leads back.
+    let first = json!({"type": "4 bytes", "compare": "bigger", "value": 5});
+    agent.call("first_scan", first.clone()).unwrap();
+    agent.call("next_scan", json!({"compare": "unchanged"})).unwrap();
+    agent.call("first_scan", first.clone()).unwrap();
+    assert!(info().can_undo && steps() != mine);
+    user.ask(Command::UndoScan).unwrap();
+    assert_eq!(steps(), mine);
+    let Ok(Reply::Results(rows)) = user.ask(Command::Results { offset: 0, limit: 100 }) else { panic!() };
+    assert!(rows.iter().any(|r| r.addr == cell.addr()), "the results are there too");
+    // The agent takes back a step of the user.
+    agent.call("undo_scan", json!({})).unwrap();
+    assert_eq!(steps().len(), 1);
+    user.ask(Command::UndoScan).unwrap();
+    assert_eq!(steps(), mine);
+    // The user goes on from what the agent has found. Now both would have to be kept, so the agent has to ask.
+    agent.call("first_scan", json!({"type": "4 bytes", "compare": "exact", "value": cell.get()})).unwrap();
+    scan(false);
+    for (tool, args) in [("first_scan", first.clone()), ("undo_scan", json!({}))] {
+        assert!(agent.call(tool, args).unwrap_err().contains("New scan"), "{tool}");
+    }
+    user.ask(Command::UndoScan).unwrap();
+    user.ask(Command::UndoScan).unwrap();
+    assert_eq!(steps(), mine);
+    // Its own next steps are one undo each, as always.
+    agent.call("next_scan", json!({"compare": "unchanged"})).unwrap();
+    user.ask(Command::UndoScan).unwrap();
+    assert_eq!(steps(), mine);
+    user.ask(Command::ClearScan).unwrap();
+    assert!(!info().can_undo && agent.call("first_scan", first).is_ok());
+}
+
+#[test]
+fn snapshots_of_the_user_stay_and_those_of_agents_have_a_limit() {
+    let user = User::with_agents("snapshots");
+    let mut agent = user.agent();
+    // A small part of memory, so that it is quick.
+    let selection = Selection { to: 1 << 40, ..Selection::default() };
+    let _ = user.ask(Command::TakeSnapshot { group: stopar_app::Group::Before, selection });
+    let own = user.ask(Command::TakeSnapshot { group: stopar_app::Group::Before, selection: Selection::default() });
+    let wait = || user.ask(Command::WaitJob { time: Duration::from_secs(30) }).unwrap();
+    wait();
+    if own.is_err() {
+        user.ask(Command::TakeSnapshot { group: stopar_app::Group::Before, selection: Selection::default() }).unwrap();
+        wait();
+    }
+    let all = |agent: &mut Agent| agent.call("status", json!({})).unwrap()["scan"]["snapshots"].clone();
+    let mine = all(&mut agent)[0].clone();
+    assert_eq!(mine["of_user"], true);
+    let e = agent.call("remove_snapshot", json!({"snapshot": mine["snapshot"]})).unwrap_err();
+    assert!(e.contains("one of the user"), "{e}");
+    for _ in 0..6 {
+        agent.call("take_snapshot", json!({"group": "after"})).unwrap();
+    }
+    assert!(agent.call("take_snapshot", json!({"group": "after"})).unwrap_err().contains("6 snapshots"));
+    let last = all(&mut agent).as_array().unwrap().last().unwrap()["snapshot"].clone();
+    agent.call("remove_snapshot", json!({"snapshot": last})).unwrap();
+    agent.call("take_snapshot", json!({"group": "after"})).unwrap();
+}
+
+#[test]
+fn agents_do_not_crowd_the_table() {
+    let user = User::with_agents("crowd");
+    let mut agent = user.agent();
+    let cell = Cell::new(30);
+    let mine = user.number(cell.addr());
+    let e = agent.call("rename_entry", json!({"entry": mine, "description": "Gold"})).unwrap_err();
+    assert!(e.contains("belongs to the user"), "{e}");
+    user.ask(Command::RenameEntry { key: Key::from_number(mine), description: "Bullets".into() }).unwrap();
+    let mut last = json!(0);
+    for i in 0..500 {
+        last = agent.call("add_group", json!({"description": format!("{i}")})).unwrap()["entry"].clone();
+    }
+    assert!(agent.call("add_group", json!({"description": "x"})).unwrap_err().contains("500 entries"));
+    // One that the user has given another name is not for the agent to rename any more.
+    agent.call("rename_entry", json!({"entry": last, "description": "y"})).unwrap();
+    let key = Key::from_number(last.as_u64().unwrap() as u32);
+    user.ask(Command::RenameEntry { key, description: "z".into() }).unwrap();
+    assert!(agent.call("rename_entry", json!({"entry": last, "description": "y"})).is_err());
+    user.ask(Command::UndoLast).unwrap();
+    // All of it is one step, and what the user did before it can still be undone.
+    let table = || match user.ask(Command::TableInfo) {
+        Ok(Reply::Table(table)) => table.entries,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(table().len(), 501);
+    user.ask(Command::UndoLast).unwrap();
+    assert_eq!((table().len(), table()[0].description.as_str()), (1, "Bullets"));
+    user.ask(Command::UndoLast).unwrap();
+    assert_eq!(table()[0].description, "Ammo");
+    // A change of the game in between begins a new step, or one undo would skip it.
+    agent.call("add_group", json!({"description": "a"})).unwrap();
+    let id = agent.start("set_value", json!({"entry": mine, "value": 31}));
+    user.answer(user.question(0).id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    agent.call("add_group", json!({"description": "b"})).unwrap();
+    user.ask(Command::UndoLast).unwrap();
+    assert_eq!((table().len(), cell.get()), (2, 31));
+    user.ask(Command::UndoLast).unwrap();
+    assert_eq!((table().len(), cell.get()), (2, 30));
+    // Scripts take room.
+    let text = format!("[ENABLE]\n//{}\n[DISABLE]\n", "x".repeat(65_000));
+    let added =
+        (0..40).take_while(|_| agent.call("add_script", json!({"text": text, "description": "x"})).is_ok()).count();
+    assert_eq!(added, 16);
+}
+
+#[test]
+fn questions_nobody_answers_make_a_pause() {
+    let user = User::with_agents("pause");
+    let mut agent = user.agent();
+    let cell = Cell::new(30);
+    let entry = user.number(cell.addr());
+    let id = agent.start("set_value", json!({"entry": entry, "value": 1}));
+    user.question(0);
+    send(&mut agent.stream, &ToWindow::Cancel { id }).unwrap();
+    agent.wait(id).unwrap().unwrap_err();
+    // Also for one that connects anew.
+    for mut other in [agent, user.agent()] {
+        let e = other.call("set_value", json!({"entry": entry, "value": 2})).unwrap_err();
+        assert!(e.contains("does not ask again"), "{e}");
+    }
+    assert_eq!(user.info().question, None);
+    // Three of them in a row, and there is the long pause, however short the others are.
+    let user = User::new("pause-late", Duration::from_millis(120));
+    user.allow(true);
+    let mut agent = user.agent();
+    let entry = user.number(cell.addr());
+    for value in 1..4 {
+        let e = agent.call("set_value", json!({"entry": entry, "value": value})).unwrap_err();
+        assert!(e.contains("has not answered"), "{e}");
+        sleep(Duration::from_millis(30));
+    }
+    assert!(agent.call("set_value", json!({"entry": entry, "value": 5})).unwrap_err().contains("in a row"));
+}
+
+#[test]
+fn a_cancelled_call_leaves_the_question_of_another_alone() {
+    let user = User::with_agents("tickets");
+    let mut agent = user.agent();
+    let cell = Cell::new(30);
+    let entry = user.number(cell.addr());
+    let bytes = json!({"address": format!("{:X}", cell.addr()), "bytes": "01"});
+    let first = agent.start("write_bytes", bytes);
+    let question = user.question(0);
+    let other = agent.start("find_fluctuating", json!({"seconds": 1}));
+    agent.wait(other).unwrap().unwrap_err();
+    // Another call of the same agent, which has never got to ask, is cancelled.
+    let second = agent.start("set_value", json!({"entry": entry, "value": 5}));
+    assert!(agent.wait(second).unwrap().unwrap_err().contains("still deciding"));
+    send(&mut agent.stream, &ToWindow::Cancel { id: second }).unwrap();
+    sleep(Duration::from_millis(250));
+    assert_eq!(user.question(0).id, question.id);
+    // Asked again under another number, it still belongs to the same call.
+    cell.set(31);
+    user.answer(question.id, true).unwrap();
+    let again = user.question(question.id);
+    send(&mut agent.stream, &ToWindow::Cancel { id: first }).unwrap();
+    assert!(agent.wait(first).unwrap().is_err());
+    assert!(user.info().question.is_none() && user.answer(again.id, true).is_err());
+}
+
+#[test]
+fn what_the_user_has_agreed_to_has_a_true_answer() {
+    let user = User::with_agents("true-answer");
+    let mut agent = user.agent();
+    let cell = Cell::new(30);
+    let entry = user.number(cell.addr());
+    // Almost fits everywhere, so looking for it takes long, and it is not there in the end.
+    let zeros = std::hint::black_box(vec![0u8; 8 << 20]);
+    let pattern = format!("{}1?", "?0 ".repeat(300));
+    let text = format!("[ENABLE]\naobscan(place,{pattern})\nplace:\nnop\n[DISABLE]\n");
+    let script = agent.call("add_script", json!({"text": text, "description": "x"})).unwrap()["entry"].clone();
+    let first = agent.start("toggle_script", json!({"entry": script, "on": true}));
+    let agreed = user.question(0);
+    user.answer(agreed.id, true).unwrap();
+    // Meanwhile another call asks, and the first one is cancelled.
+    let second = agent.start("set_value", json!({"entry": entry, "value": 5}));
+    let open = user.question(agreed.id);
+    send(&mut agent.stream, &ToWindow::Cancel { id: first }).unwrap();
+    let e = agent.wait(first).unwrap().unwrap_err();
+    assert!(e.contains("place") && !e.contains("cancelled"), "{e}");
+    assert_eq!(user.question(0).id, open.id, "the question of the other call stays");
+    user.answer(open.id, true).unwrap();
+    agent.wait(second).unwrap().unwrap();
+    assert_eq!((cell.get(), zeros[0]), (5, 0));
+    let status = agent.call("status", json!({})).unwrap();
+    assert!(status["last_change"].as_str().unwrap().contains("it is done"), "{status}");
 }
 
 /// The tools that write to values, each with what the cell holds after the user has agreed.
@@ -362,6 +702,10 @@ fn a_question_without_an_answer_ends_as_refused() {
         assert!(text.contains("has not answered"), "{tool}: {text}");
         assert!(user.answer(question.id, true).is_err(), "{tool}: it is too late");
         assert_eq!((cell.get(), user.info().question), (30, None));
+        // Without this, the pause would come sooner than all of them.
+        user.allow(false);
+        user.allow(true);
+        agent = user.agent();
     }
 }
 
@@ -371,21 +715,19 @@ fn what_has_changed_meanwhile_is_asked_again() {
     let mut agent = user.agent();
     let cell = Cell::new(30);
     let entry = user.number(cell.addr());
-    for (tool, args, after) in changes(entry, cell.addr()) {
-        cell.set(30);
-        let id = agent.start(tool, args);
-        let first = user.question(0);
-        cell.set(29);
-        user.answer(first.id, true).unwrap();
-        let second = user.question(first.id);
-        assert!(second.again && second.change != first.change, "{tool}: {second:?}");
-        assert_eq!(cell.get(), 29, "{tool}: nothing has happened yet");
-        assert!(user.answer(first.id, true).is_err(), "{tool}: an old answer does not count for the new question");
-        user.answer(second.id, true).unwrap();
-        agent.wait(id).unwrap().unwrap();
-        until(tool, || cell.get() == after);
-    }
-    user.ask(Command::Freeze { key: Key::from_number(entry), on: false }).unwrap();
+    // Bytes are a promise about what is there as well.
+    let bytes = json!({"address": format!("{:X}", cell.addr()), "bytes": "2B 00 00 00"});
+    let id = agent.start("write_bytes", bytes);
+    let first = user.question(0);
+    cell.set(29);
+    user.answer(first.id, true).unwrap();
+    let second = user.question(first.id);
+    assert!(second.again && second.change != first.change, "{second:?}");
+    assert_eq!(cell.get(), 29, "nothing has happened yet");
+    assert!(user.answer(first.id, true).is_err(), "an old answer does not count for the new question");
+    user.answer(second.id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    assert_eq!(cell.get(), 43);
 
     // The entry leads elsewhere.
     let other = Cell::new(29);
@@ -400,6 +742,18 @@ fn what_has_changed_meanwhile_is_asked_again() {
     let second = user.question(first.id);
     assert!(matches!(second.change, AgentChange::Value { addr, .. } if addr == other.addr()));
     assert_eq!((cell.get(), other.get()), (29, 29));
+    user.answer(second.id, false).unwrap();
+    assert!(agent.wait(id).unwrap().is_err());
+
+    // Another type of the same entry.
+    let id = agent.start("set_value", json!({"entry": entry, "value": 79}));
+    let first = user.question(second.id);
+    let address = format!("{:X}", other.addr());
+    let fields = Fields { description: "Ammo".into(), address, offsets: vec![], kind: ValueKind::Number(Kind::Bytes2) };
+    user.ask(Command::EditEntry { key: Key::from_number(entry), fields }).unwrap();
+    user.answer(first.id, true).unwrap();
+    let second = user.question(first.id);
+    assert!(second.again && other.get() == 29);
     user.answer(second.id, false).unwrap();
     assert!(agent.wait(id).unwrap().is_err());
 
@@ -468,7 +822,9 @@ fn a_script_is_shown_whole_and_stays_foreign() {
 
 #[test]
 fn two_agents_take_turns() {
-    let user = User::with_agents("two");
+    // The pause after a question nobody has answered is half a second here.
+    let user = User::new("two", Duration::from_secs(6));
+    user.allow(true);
     let (mut one, mut two) = (user.agent_named("One"), user.agent_named("Two"));
     let cell = Cell::new(30);
     let entry = user.number(cell.addr());
@@ -483,6 +839,8 @@ fn two_agents_take_turns() {
     until("the question goes away", || user.info().question.is_none());
     assert!(user.answer(question.id, true).is_err());
     let _ = id;
+    assert!(two.call("set_value", json!({"entry": entry, "value": 42})).unwrap_err().contains("does not ask again"));
+    sleep(Duration::from_millis(600));
     let id = two.start("set_value", json!({"entry": entry, "value": 42}));
     user.answer(user.question(0).id, true).unwrap();
     two.wait(id).unwrap().unwrap();

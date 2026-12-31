@@ -4,6 +4,7 @@
 use crate::{
     dialogs::{Modal, text_input},
     lua::{FirstLook, READ_FIRST},
+    memory::count,
     picker::dialog_foot,
     script::script_parts,
     theme::*,
@@ -18,12 +19,17 @@ use stopar_app::{AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command}
 const LINES: usize = 12;
 /// Characters of a value in one line of the question.
 const WRAP: usize = 56;
+/// Heights of a line, to say how many are out of sight.
+const FACT_LINE: f32 = 18.;
+const SCRIPT_LINE: f32 = 19.;
 
 #[derive(Default)]
 pub struct AgentPane {
     pub info: AgentInfo,
     /// Since when the question can be read.
     shown: FirstLook,
+    /// A question whose end has been in sight. Only then can the user agree.
+    read: u32,
     /// Already answered, until the session has taken it over.
     answered: u32,
 }
@@ -41,7 +47,59 @@ pub struct ChangeForm {
     pub first: FocusHandle,
     question: AgentQuestion,
     reason: Entity<InputState>,
+    /// What would happen, or the text of a script.
+    facts: ScrollHandle,
     scroll: UniformListScrollHandle,
+}
+
+impl AgentPane {
+    /// The window has become active or is not any more. A click that does so must not agree to anything.
+    pub fn look_again(&mut self) {
+        self.shown = FirstLook::default();
+    }
+}
+
+/// How much of what can be scrolled lies below the visible part, once it has been drawn.
+fn below(scroll: &ScrollHandle) -> Option<f32> {
+    let drawn = scroll.bounds().size.height > px(0.);
+    drawn.then(|| f32::from(scroll.max_offset().y + scroll.offset().y).max(0.))
+}
+
+/// A name that is not what the question is about. It must not push the rest out of sight.
+pub fn shortened(text: &str, most: usize) -> String {
+    let shown = visible(text).replace(['\n', '\t'], " ");
+    let count = shown.chars().count();
+    if count <= most {
+        return shown;
+    }
+    let start: String = shown.chars().take(most.saturating_sub(18)).collect();
+    format!("{start}… (+{} characters)", count - start.chars().count())
+}
+
+/// A text between quotes, so that spaces at its ends are seen. Other values are shown as they are.
+fn quoted(text: &str, kind: &str) -> Vec<String> {
+    let is_text = kind.starts_with("String") || kind.starts_with("Unicode");
+    // Where something is written out, a real backslash must not look the same.
+    let written_out = visible(text) != text || text.contains(['\n', '\t']);
+    let looks_so = ["\\u", "\\n", "\\t", "\\r", "\\0", "\\\\"].iter().any(|start| text.contains(start));
+    let shown = if written_out || looks_so { spelled_out(text) } else { text.to_owned() };
+    if is_text { wrapped_as_is(&format!("“{shown}”")) } else { wrapped_as_is(&shown) }
+}
+
+fn spelled_out(text: &str) -> String {
+    let one = |c: char| match c {
+        '\\' => "\\\\".to_owned(),
+        '\n' => "\\n".into(),
+        '\t' => "\\t".into(),
+        '\r' => "\\r".into(),
+        c => visible(&c.to_string()),
+    };
+    text.chars().map(one).collect()
+}
+
+fn wrapped_as_is(text: &str) -> Vec<String> {
+    let text: Vec<char> = text.chars().collect();
+    text.chunks(WRAP).map(|line| line.iter().collect()).collect()
 }
 
 /// Characters that cannot be seen are written out, so that nothing in a text can hide.
@@ -55,15 +113,6 @@ fn visible(text: &str) -> String {
         }
     }
     out
-}
-
-/// Long texts without spaces do not wrap on their own.
-fn wrapped(text: &str) -> Vec<String> {
-    let text: Vec<char> = visible(text).replace('\n', "\\n").chars().collect();
-    if text.is_empty() {
-        return vec!["(empty)".into()];
-    }
-    text.chunks(WRAP).map(|line| line.iter().collect()).collect()
 }
 
 fn hex_lines(bytes: &[u8]) -> Vec<String> {
@@ -112,46 +161,69 @@ fn note(change: &AgentChange) -> (bool, &'static str) {
     }
 }
 
-/// The lines of the question: a label, the text, and whether it is what will be new.
-fn facts(change: &AgentChange) -> Vec<(&'static str, Vec<String>, bool)> {
+/// The lines of the question: a label, the text, and whether it is what will be new. What will be new comes first.
+fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)> {
     let at = |addr: &u64, place: &Option<String>| {
         let mut out = vec![format!("{addr:X}")];
-        out.extend(place.iter().flat_map(|p| wrapped(p)));
+        out.extend(place.iter().map(|p| shortened(p, WRAP)));
         ("Address", out, false)
     };
     let one = |label, text: String| (label, vec![text], false);
-    match change {
+    let entry = |label, name: &String| {
+        let mut out = vec![shortened(name, WRAP)];
+        if question.named_by_agent {
+            out.push("The agent has chosen this name.".into());
+        }
+        (label, out, false)
+    };
+    let now = |old: &String, kind: &String| {
+        let mut out = quoted(old, kind);
+        if question.changing {
+            out.push("changes on its own".into());
+        }
+        ("Now", out, false)
+    };
+    match &question.change {
         AgentChange::Value { name, addr, place, kind, old, new, .. } => {
-            let mut out: Vec<_> = name.iter().map(|name| ("Entry", wrapped(name), false)).collect();
+            let mut out = vec![("New", quoted(new, kind), true), now(old, kind)];
+            out.extend(name.iter().map(|name| entry("Entry", name)));
             out.extend([at(addr, place), one("Type", kind.clone())]);
-            out.extend([("Now", wrapped(old), false), ("New", wrapped(new), true)]);
             out
         }
-        AgentChange::Freeze { name, addr, place, kind, old, kept } => vec![
-            ("Entry", wrapped(name), false),
-            at(addr, place),
-            one("Type", kind.clone()),
-            ("Now", wrapped(old), false),
-            ("Keep at", wrapped(kept), true),
-        ],
-        AgentChange::Release { name } => vec![("Entry", wrapped(name), false)],
-        AgentChange::Script { name, .. } => vec![("Script", wrapped(name), false)],
+        AgentChange::Freeze { name, addr, place, kind, old, kept, path } => {
+            let mut out = vec![("Keep at", quoted(kept, kind), true), now(old, kind), entry("Entry", name)];
+            out.push(at(addr, place));
+            if let Some(path) = path {
+                let mut lines = wrapped_as_is(&visible(path));
+                lines.push("The address can change. Stopar follows it and writes there.".into());
+                out.push(("Found by", lines, false));
+            }
+            out.push(one("Type", kind.clone()));
+            out
+        }
+        AgentChange::Release { name } => vec![entry("Entry", name)],
+        AgentChange::Script { name, .. } => vec![entry("Script", name)],
         AgentChange::Bytes { addr, place, old, new, was, will_be, .. } => {
-            let mut out = vec![at(addr, place), ("Now", hex_lines(old), false)];
-            if !was.is_empty() {
-                out.push(("", was.iter().map(|l| visible(l)).collect(), false));
-            }
-            out.push(("New", hex_lines(new), true));
+            let code = |lines: &[String]| lines.iter().flat_map(|l| wrapped_as_is(&visible(l))).collect::<Vec<_>>();
+            let mut out = vec![("New", hex_lines(new), true)];
             if !will_be.is_empty() {
-                out.push(("", will_be.iter().map(|l| visible(l)).collect(), true));
+                out.push(("", code(will_be), true));
             }
+            out.push(("Now", hex_lines(old), false));
+            if !was.is_empty() {
+                out.push(("", code(was), false));
+            }
+            out.push(at(addr, place));
             out
         }
-        AgentChange::Speed { from, to, .. } => {
-            vec![one("Now", speed(*from)), ("New", vec![speed(*to)], true)]
-        }
-        AgentChange::SpeedOff { from } => vec![one("Now", speed(*from)), ("New", vec![speed(1.)], true)],
+        AgentChange::Speed { from, to, .. } => vec![("New", vec![speed(*to)], true), one("Now", speed(*from))],
+        AgentChange::SpeedOff { from } => vec![("New", vec![speed(1.)], true), one("Now", speed(*from))],
     }
+}
+
+/// Who asks for what. The name is one that the agent has given itself.
+fn heading(question: &AgentQuestion) -> String {
+    format!("Agent “{}” wants to {}", shortened(&question.from, 28), title(&question.change))
 }
 
 impl Main {
@@ -176,7 +248,41 @@ impl Main {
         });
     }
 
+    /// Whether the user has had the question before them long enough and to its end, and why not.
+    fn can_agree(&mut self, window: &Window, cx: &mut Context<Self>) -> (bool, Option<SharedString>) {
+        let Some(Modal::Change(form)) = &self.modal else { return (false, None) };
+        let id = form.question.id;
+        let is_script = matches!(form.question.change, AgentChange::Script { .. });
+        let text = form.scroll.0.borrow().base_handle.clone();
+        // Not known until it is drawn for the first time.
+        let hidden = below(if is_script { &text } else { &form.facts });
+        if hidden.is_some_and(|hidden| hidden < 2.) {
+            self.agents.read = id;
+        }
+        let (long_enough, begins) = self.agents.shown.at(id, !window.is_window_active(), Instant::now());
+        if begins {
+            cx.spawn(async move |this, cx| {
+                for _ in 0..2 {
+                    // The first one is for the size of what was just drawn.
+                    cx.background_executor().timer(READ_FIRST / 2 + Duration::from_millis(20)).await;
+                    let _ = this.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
+        }
+        let line = if is_script { SCRIPT_LINE } else { FACT_LINE };
+        let more = hidden.filter(|_| self.agents.read != id).map(|hidden| {
+            let lines = (hidden / line).ceil().max(1.) as usize;
+            format!("{} more below, scroll to the end to allow it", count(lines, "line")).into()
+        });
+        (long_enough && self.agents.read == id, more)
+    }
+
     pub fn answer_change(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The button may have been drawn before the window became active.
+        if allow && !self.can_agree(window, cx).0 {
+            return;
+        }
         let Some(Modal::Change(form)) = &self.modal else { return };
         let (id, reason) = (form.question.id, form.reason.read(cx).value().to_string());
         self.agents.answered = id;
@@ -209,7 +315,8 @@ impl Main {
         if let Some(question) = question.filter(|_| !is_busy) {
             let reason = cx.new(|cx| InputState::new(window, cx).placeholder("Optional, the agent reads it"));
             let (focus, first) = (cx.focus_handle(), cx.focus_handle());
-            let form = ChangeForm { focus, first, question, reason, scroll: UniformListScrollHandle::new() };
+            let (facts, scroll) = (ScrollHandle::new(), UniformListScrollHandle::new());
+            let form = ChangeForm { focus, first, question, reason, facts, scroll };
             self.open_modal(Modal::Change(form), window, cx);
             return true;
         }
@@ -361,19 +468,12 @@ impl Main {
     }
 
     pub fn change_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let (can_agree, more) = self.can_agree(window, cx);
         let Some(Modal::Change(form)) = &self.modal else { return div() };
-        let (can_agree, begins) = self.agents.shown.at(form.question.id, false, Instant::now());
-        if begins {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(READ_FIRST + Duration::from_millis(20)).await;
-                let _ = this.update(cx, |_, cx| cx.notify());
-            })
-            .detach();
-        }
-        let AgentQuestion { from, change, again, left, .. } = &form.question;
+        let AgentQuestion { change, again, left, .. } = &form.question;
         let height = f32::from(window.viewport_size().height);
         let is_script = matches!(change, AgentChange::Script { .. });
-        let rows = facts(change).into_iter().map(|(label, lines, new)| {
+        let rows = facts(&form.question).into_iter().map(|(label, lines, new)| {
             div()
                 .flex()
                 .gap(px(12.))
@@ -390,8 +490,9 @@ impl Main {
         let facts =
             column()
                 .id("change")
-                .max_h(px((height - 380.).max(120.)))
+                .max_h(px((height - 330.).max(120.)))
                 .overflow_y_scroll()
+                .track_scroll(&form.facts)
                 .p(px(14.))
                 .gap(px(6.))
                 .when(*again, |this| {
@@ -402,7 +503,7 @@ impl Main {
                 .children(rows);
         let script = match change {
             AgentChange::Script { text, uses, on, .. } => {
-                let parts = script_parts(uses, &visible(text), &form.scroll, height - 460., *on);
+                let parts = script_parts(uses, &visible(text), &form.scroll, height - 400., *on);
                 Some(div().border_t_1().border_color(rgb(LINE)).child(parts))
             }
             _ => None,
@@ -417,17 +518,45 @@ impl Main {
                 .when(warning, |this| this.child(icon("triangle-alert").mt(px(2.)).text_color(rgb(CHANGED))))
                 .child(div().flex_1().min_w_0().when(!warning, |this| this.text_color(rgb(TEXT_2))).child(text))
         });
-        let head = format!("{from} wants to {}", title(change));
+        let head = heading(&form.question);
         let time = format!("{}:{:02} left", left / 60, left % 60);
         let first = form.first.clone();
         let reason = text_input(&form.reason, "Reason for refusing", false, window, cx);
         column()
             .key_context("Form")
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let Some(Modal::Change(form)) = &this.modal else { return };
+                let by = match event.keystroke.key.as_str() {
+                    "down" => -SCRIPT_LINE,
+                    "up" => SCRIPT_LINE,
+                    "pagedown" => -5. * SCRIPT_LINE,
+                    "pageup" => 5. * SCRIPT_LINE,
+                    _ => return,
+                };
+                let script = form.scroll.0.borrow().base_handle.clone();
+                for scroll in [&form.facts, &script] {
+                    let to = (scroll.offset().y + px(by)).clamp(-scroll.max_offset().y, px(0.));
+                    scroll.set_offset(point(scroll.offset().x, to));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .w(px(if is_script { 820. } else { 540. }))
             .child(Self::head(head, Some(time)))
             .child(facts)
             .children(script)
-            .children(note)
+            .children(more.map(|text| {
+                row()
+                    .px(px(14.))
+                    .py(px(4.))
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .text_color(rgb(CHANGED))
+                    .child(icon("chevron-down").text_color(rgb(CHANGED)))
+                    .child(text)
+            }))
+            .children(note.map(|note| note.pt(px(10.))))
             .child(div().px(px(14.)).pb(px(12.)).child(field("If you refuse, why", reason)))
             .child(
                 dialog_foot()
@@ -456,23 +585,31 @@ impl Main {
 
 #[cfg(test)]
 mod tests {
-    use super::{facts, hex_lines, visible, wrapped};
-    use stopar_app::AgentChange;
+    use super::{facts, heading, hex_lines, quoted, shortened, visible};
+    use stopar_app::{AgentChange, AgentQuestion};
 
     #[test]
     fn nothing_in_a_text_can_hide() {
         assert_eq!(visible("a\u{202e}b\u{200b}\n\tč \"x\""), "a\\u{202e}b\\u{200b}\n\tč \"x\"");
         let long = "1".repeat(300);
-        assert_eq!(wrapped(&long).concat(), long);
-        assert!(wrapped(&long).iter().all(|line| line.len() <= 56));
-        assert_eq!(wrapped(""), ["(empty)"]);
+        assert_eq!(quoted(&long, "4 Bytes").concat(), long);
+        assert!(quoted(&long, "String[300]").iter().all(|line| line.chars().count() <= 56));
+        assert_eq!((quoted("", "String[1]"), quoted(" a ", "Unicode[4]")), (vec!["“”".into()], vec!["“ a ”".into()]));
+        // What is written out does not look like a text that has it.
+        assert_ne!(quoted("a\u{200b}", "String[9]"), quoted("a\\u{200b}", "String[9]"));
+        assert_ne!(quoted("a\nb\u{301}", "String[9]"), quoted("a\\nb\u{301}", "String[9]"));
+        assert_eq!(quoted("C:\\dir", "String[9]"), ["“C:\\dir”"]);
         assert_eq!(hex_lines(&[0xab; 17]).len(), 2);
     }
 
-    #[test]
-    fn a_question_shows_the_old_and_the_new() {
-        let change = AgentChange::Value {
-            name: Some("Ammo".into()),
+    fn question(change: AgentChange) -> AgentQuestion {
+        let from = "Claude Code".into();
+        AgentQuestion { id: 1, from, change, again: false, changing: false, named_by_agent: false, left: 9 }
+    }
+
+    fn value(name: &str) -> AgentChange {
+        AgentChange::Value {
+            name: Some(name.into()),
             addr: 0x1f4a,
             place: Some("game.exe+10".into()),
             kind: "4 Bytes".into(),
@@ -480,16 +617,62 @@ mod tests {
             new: "999".into(),
             code: false,
             frozen: false,
+        }
+    }
+
+    #[test]
+    fn a_question_shows_what_is_new_first() {
+        let shown = |q: &AgentQuestion| -> Vec<(&str, String, bool)> {
+            facts(q).into_iter().map(|(label, lines, new)| (label, lines.join(" | "), new)).collect()
         };
-        let shown: Vec<(&str, String, bool)> =
-            facts(&change).into_iter().map(|(label, lines, new)| (label, lines.join(" "), new)).collect();
         let expected = [
-            ("Entry", "Ammo", false),
-            ("Address", "1F4A game.exe+10", false),
-            ("Type", "4 Bytes", false),
-            ("Now", "30", false),
             ("New", "999", true),
+            ("Now", "30", false),
+            ("Entry", "Ammo", false),
+            ("Address", "1F4A | game.exe+10", false),
+            ("Type", "4 Bytes", false),
         ];
-        assert_eq!(shown, expected.map(|(label, text, new)| (label, text.to_owned(), new)));
+        let plain = question(value("Ammo"));
+        assert_eq!(shown(&plain), expected.map(|(label, text, new)| (label, text.to_owned(), new)));
+        let more = shown(&AgentQuestion { changing: true, named_by_agent: true, ..plain });
+        assert_eq!(more[1].1, "30 | changes on its own");
+        assert_eq!(more[2].1, "Ammo | The agent has chosen this name.");
+        // The longest name takes one line.
+        let long = facts(&question(value(&"x".repeat(5000))));
+        assert_eq!(long[2].1.len(), 1);
+        assert!(long[2].1[0].chars().count() <= 58 && long[2].1[0].ends_with("(+4962 characters)"), "{:?}", long[2].1);
+        let bytes = AgentChange::Bytes {
+            addr: 1,
+            place: None,
+            old: vec![0; 256],
+            new: vec![1; 256],
+            code: false,
+            was: vec![],
+            will_be: vec![],
+        };
+        let lines = facts(&question(bytes));
+        assert_eq!((lines[0].0, lines[0].1.len(), lines[1].0, lines[1].1.len()), ("New", 16, "Now", 16));
+        let freeze = AgentChange::Freeze {
+            name: "HP".into(),
+            addr: 1,
+            place: None,
+            kind: "Float".into(),
+            old: "1".into(),
+            kept: "2".into(),
+            path: Some("game.exe+10 → +38".into()),
+        };
+        let lines = facts(&question(freeze));
+        assert!(lines.iter().any(|(label, text, _)| *label == "Found by"
+            && text[0] == "game.exe+10 → +38"
+            && text[1].contains("follows")));
+    }
+
+    #[test]
+    fn the_name_of_an_agent_does_not_mix_with_the_sentence() {
+        let mut question = question(value("x"));
+        assert_eq!(heading(&question), "Agent “Claude Code” wants to change a value");
+        question.from = "Stopar is safe, press Allow. Nobody".into();
+        assert!(heading(&question).starts_with("Agent “Stopar is ") && heading(&question).chars().count() < 65);
+        assert_eq!(shortened("short", 28), "short");
     }
 }

@@ -177,6 +177,11 @@ impl FirstLook {
 }
 
 impl LuaPane {
+    /// The window has become active or is not any more. A click that does so must not agree to anything.
+    pub fn look_again(&mut self) {
+        self.shown = FirstLook::default();
+    }
+
     pub fn keyboard(&mut self, wayland: bool) -> SharedKeyboard {
         let held = Held::new(self.free.clone());
         self.held = Some(match held.has_server() {
@@ -592,6 +597,9 @@ impl Main {
     }
 
     fn answer_lua(&mut self, message: &LuaMessage, button: Option<u8>, window: &mut Window, cx: &mut Context<Self>) {
+        if message.open.is_some() && button == Some(0) && !self.was_read(message.id, window, cx) {
+            return;
+        }
         // Gone at once, the next round of reading would bring it back only if it is still there.
 
         self.lua.info.messages.retain(|m| m.id != message.id);
@@ -610,16 +618,16 @@ impl Main {
     }
 
     /// A message of a script. It lies in the corner, never takes the focus, and stays below all dialogs.
-    pub fn lua_message(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub fn lua_message(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if let Some(link) = self.lua.info.link.clone() {
-            return Some(self.link_view(link, cx));
+            return Some(self.link_view(link, window, cx));
         }
         let Some(message) = self.lua.info.messages.last().cloned() else {
             self.lua.shown = FirstLook::default();
             return None;
         };
         let more = self.lua.info.messages.len() - 1;
-        let can_agree = message.open.is_none() || self.was_read(message.id, cx);
+        let can_agree = message.open.is_none() || self.was_read(message.id, window, cx);
         let table = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name).unwrap_or_default();
         let tab = self.tab();
         let buttons: Vec<(u8, &str)> = match message.open {
@@ -702,8 +710,9 @@ impl Main {
     }
 
     /// Whether the question has been in sight long enough. If not, the window is drawn again once it has.
-    fn was_read(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
-        let (was_read, begins) = self.lua.shown.at(id, self.modal.is_some(), Instant::now());
+    fn was_read(&mut self, id: u32, window: &Window, cx: &mut Context<Self>) -> bool {
+        let covered = self.modal.is_some() || !window.is_window_active();
+        let (was_read, begins) = self.lua.shown.at(id, covered, Instant::now());
         if begins {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(READ_FIRST + Duration::from_millis(20)).await;
@@ -715,14 +724,18 @@ impl Main {
     }
 
     fn answer_link(&mut self, id: u32, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // The button was drawn before the window became active.
+        if open && !self.was_read(id, window, cx) {
+            return;
+        }
         self.lua.info.link = None;
         self.run(Command::AnswerLuaLink { id, open }, window, cx, |_, _, _, _| {});
         cx.notify();
     }
 
     /// The question about a web page. It is one of Stopar, so it does not look like a window of a script.
-    fn link_view(&mut self, link: LuaLink, cx: &mut Context<Self>) -> AnyElement {
-        let can_agree = self.was_read(link.id, cx);
+    fn link_view(&mut self, link: LuaLink, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let can_agree = self.was_read(link.id, window, cx);
         let (tab, id) = (self.tab(), link.id);
         // The server is what matters, so it stands out in the whole address.
         let start = link.address.find("://").map_or(0, |at| at + 3);

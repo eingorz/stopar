@@ -22,6 +22,9 @@ use std::{
 const MAX_CLIENTS: usize = 4;
 /// Lines about what agents did that are kept.
 const MAX_LINES: usize = 200;
+/// Most entries of agents in the table, and bytes of their scripts together.
+const MAX_ENTRIES: usize = 500;
+const MAX_SCRIPTS: usize = 1 << 20;
 /// Longest scan of an agent. The user would have to end it otherwise.
 const LONGEST_JOB: Duration = Duration::from_secs(600);
 
@@ -227,6 +230,10 @@ pub struct AgentQuestion {
     pub change: AgentChange,
     /// The user has agreed to an earlier question, but something was no longer as it had shown.
     pub again: bool,
+    /// The value has changed a few times while the question was open. Agreeing is about the new one.
+    pub changing: bool,
+    /// An agent has given the entry its name.
+    pub named_by_agent: bool,
     /// Seconds until it counts as refused.
     pub left: u64,
 }
@@ -267,8 +274,13 @@ pub(crate) struct Agents {
     next_job: u64,
     /// Searches for instructions with the agents that started them.
     watches: Vec<(u32, u32)>,
-    /// Scripts in the table that agents have added.
-    scripts: HashSet<Key>,
+    /// Entries of the table that agents have added, and those whose name is from an agent.
+    entries: HashSet<Key>,
+    names: HashSet<Key>,
+    /// Until when there is no other question, because nobody has answered the last one.
+    quiet: Option<Instant>,
+    /// What came of the last change, also when nobody waited for it any more.
+    last_change: Option<String>,
 }
 
 impl Agents {
@@ -289,26 +301,39 @@ impl Agents {
             job: None,
             next_job: 0,
             watches: Vec::new(),
-            scripts: HashSet::new(),
+            entries: HashSet::new(),
+            names: HashSet::new(),
+            quiet: None,
+            last_change: None,
         }
     }
 
     pub fn wrote(&mut self, origin: Origin, key: Key) {
         if origin == Origin::Agent {
-            self.scripts.insert(key);
+            self.entries.insert(key);
+            self.names.insert(key);
         } else {
             // The number of an entry that was undone.
-            self.scripts.remove(&key);
+            self.entries.remove(&key);
+            self.names.remove(&key);
+        }
+    }
+
+    /// The user has taken over the name of an entry.
+    pub fn named(&mut self, origin: Origin, key: Key) {
+        if origin == Origin::User {
+            self.names.remove(&key);
         }
     }
 
     pub fn is_author(&self, key: Key) -> bool {
-        self.scripts.contains(&key)
+        self.entries.contains(&key)
     }
 
     /// Another table is open.
-    pub fn forget_scripts(&mut self) {
-        self.scripts.clear();
+    pub fn forget_entries(&mut self) {
+        self.entries.clear();
+        self.names.clear();
     }
 
     pub fn connect(&mut self, queue: Sender<Message>) {
@@ -320,7 +345,7 @@ impl Agents {
             on: self.server.is_some(),
             clients: self.clients.clone(),
             lines: self.lines.iter().cloned().collect(),
-            question: self.question.as_ref().map(Question::show),
+            question: self.question.as_ref().map(|q| q.show(&self.names)),
         }
     }
 
@@ -330,6 +355,7 @@ impl Agents {
             && let Some(question) = self.question.take()
         {
             question.timed_out(self.patience);
+            self.nobody_answered();
         }
         if let Some(job) = &self.job {
             if scan.idle().is_ok() {
@@ -339,6 +365,12 @@ impl Agents {
                 self.job = None;
             }
         }
+    }
+
+    /// A question was open for nothing. The next one has to wait, so that they cannot take the window from the user.
+    fn nobody_answered(&mut self) {
+        self.quiet = Some(Instant::now() + self.patience / 12);
+        self.in_a_row = (self.in_a_row.0 + 1, Instant::now());
     }
 
     /// Addresses in a question mean nothing in another game.
@@ -407,6 +439,7 @@ impl crate::Session {
             stopped.for_each(|l| l.state = AgentLineState::Failed);
             self.agents.refused.clear();
             self.agents.in_a_row.0 = 0;
+            self.agents.quiet = None;
             return Ok(());
         }
         let queue = self.agents.queue.clone().ok_or(Error::Internal)?;
@@ -423,10 +456,33 @@ impl crate::Session {
         Ok(())
     }
 
+    /// Limits of what agents add to the table, and the entries they may rename.
+    pub(crate) fn check_agent_edit(&self, command: &Command) -> Result<(), Error> {
+        if let Command::RenameEntry { key, .. } = command {
+            let own = self.agents.entries.contains(key) && self.agents.names.contains(key);
+            let why = "this entry belongs to the user, and you can rename only those you have added";
+            return if own { Ok(()) } else { Err(Error::Agent(why.into())) };
+        }
+        let entries = self.table.table.entries().iter().filter(|e| self.agents.entries.contains(&e.key));
+        if entries.clone().count() >= MAX_ENTRIES {
+            let why = format!("agents can have {MAX_ENTRIES} entries in the table. Ask the user to delete some");
+            return Err(Error::Agent(why));
+        }
+        if let Command::AddScript { text, .. } = command {
+            let used: usize = entries.filter_map(|e| self.table.table.script(e.key)).map(|s| s.len()).sum();
+            if used + text.len() > MAX_SCRIPTS {
+                let why = "scripts of agents take too much room in the table. Ask the user to delete some";
+                return Err(Error::Agent(why.into()));
+            }
+        }
+        Ok(())
+    }
+
     /// Ends all that runs only for this agent. What the user has agreed to stays, for example frozen values.
     fn stop_agent(&mut self, client: u32) {
         if self.agents.question.as_ref().is_some_and(|q| q.client == client) {
             self.agents.question = None;
+            self.agents.nobody_answered();
         }
         if self.agents.job.take_if(|job| job.client == client).is_some() {
             self.scan.cancel();

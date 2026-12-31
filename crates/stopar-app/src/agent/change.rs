@@ -11,6 +11,7 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     sync::mpsc::Sender,
     time::{Duration, Instant},
 };
@@ -20,6 +21,8 @@ use stopar_table::{Style, ValueKind};
 /// How long the same change, or any after several refusals, is refused without asking the user.
 const PAUSE: Duration = Duration::from_secs(120);
 const REFUSALS: u32 = 3;
+/// So many changes of a value under a question are not by the hand of the player any more.
+const CHANGING: u32 = 3;
 /// Most bytes at once outside of code.
 const MAX_BYTES: usize = 256;
 
@@ -47,6 +50,8 @@ pub enum AgentChange {
         kind: String,
         old: String,
         kept: String,
+        /// How the address is found, when it can lead elsewhere later.
+        path: Option<String>,
     },
     Release {
         name: String,
@@ -70,7 +75,7 @@ pub enum AgentChange {
     Speed {
         from: f64,
         to: f64,
-        /// It is the first change, for which code is added to the game.
+        /// Code is added to the game for it, the first time or again.
         adds_code: bool,
     },
     SpeedOff {
@@ -110,6 +115,42 @@ pub(super) enum Goal {
     SpeedOff,
 }
 
+impl Plan {
+    /// What the user agrees to. For a value, the one that is there before is only information: the address, the type
+    /// and the new value count.
+    fn promise(&self) -> Self {
+        let mut out = self.clone();
+        match (&mut out.change, &mut out.act) {
+            (AgentChange::Value { old: shown, .. }, Act::Write { old, new, .. }) => {
+                shown.clear();
+                old.clear();
+                // Bits next to those that change. What is shown as new says the rest.
+                new.clear();
+            }
+            (AgentChange::Freeze { old: shown, .. }, Act::Freeze { old, kept, .. }) => {
+                shown.clear();
+                old.clear();
+                kept.clear();
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+/// How bytes are shown, if that says all about them: whoever types it gets exactly these bytes, and nothing in it is
+/// invisible.
+fn faithful(kind: ValueKind, style: Style, bytes: &[u8]) -> Result<String, Error> {
+    let text = kind.show(bytes, style);
+    let same = kind.parse(&text, style, bytes).is_ok_and(|again| again == bytes);
+    if same && text.chars().all(|c| c == ' ' || !c.is_whitespace() && super::is_seen(&c)) {
+        return Ok(text);
+    }
+    let why = "this value contains something that Stopar could not show to the user, such as a zero byte, a line break \
+               or an invisible character. Use a plain value, or write_bytes";
+    Err(Error::Agent(why.into()))
+}
+
 impl Act {
     fn goal(&self) -> Goal {
         match self.clone() {
@@ -146,22 +187,33 @@ pub(super) enum Outcome {
 
 pub(super) struct Question {
     id: u32,
+    /// Stays the same when the question is asked again.
+    ticket: u32,
     pub client: u32,
     from: String,
     wish: Wish,
     plan: Plan,
     again: bool,
     until: Instant,
+    /// How many times the value was another one than before, while the question was open.
+    changes: u32,
     answer: Sender<Outcome>,
 }
 
 impl Question {
-    pub fn show(&self) -> AgentQuestion {
+    pub fn show(&self, names: &HashSet<Key>) -> AgentQuestion {
+        let key = match (&self.wish, &self.plan.act) {
+            (Wish::Value(wish), _) => wish.entry.map(Key::from_number),
+            (_, Act::Freeze { key, .. } | Act::Release { key } | Act::Script { key, .. }) => Some(*key),
+            _ => None,
+        };
         AgentQuestion {
             id: self.id,
             from: self.from.clone(),
             change: self.plan.change.clone(),
             again: self.again,
+            changing: self.changes >= CHANGING,
+            named_by_agent: key.is_some_and(|key| names.contains(&key)),
             left: self.until.saturating_duration_since(Instant::now()).as_secs(),
         }
     }
@@ -213,7 +265,9 @@ impl Session {
                 if from == *speed && on {
                     return Ok(Planned::Done("The game runs at this speed already."));
                 }
-                let change = AgentChange::Speed { from, to: *speed, adds_code: self.speed.is_none() };
+                // After it was turned off, the original code is back, so it has to be added once more.
+                let adds_code = self.speed.as_ref().is_none_or(Speed::needs_helper);
+                let change = AgentChange::Speed { from, to: *speed, adds_code };
                 Plan { change, act: Act::Speed(*speed) }
             }
             Wish::SpeedOff => {
@@ -244,13 +298,21 @@ impl Session {
                 let addr = super::tools::resolve(self, address)?;
                 let most = wish.value.split_whitespace().count().clamp(1, MAX_BYTES);
                 // A text covers what was typed and its end.
-                let len = if kind == stopar_agent::ValueType::Bytes { most } else { wish.value.chars().count() + 1 };
+                let len = match kind {
+                    stopar_agent::ValueType::Bytes => most,
+                    stopar_agent::ValueType::TextUtf16 => wish.value.encode_utf16().count() + 1,
+                    _ => wish.value.len() + 1,
+                };
                 (None, addr, super::tools::kind(kind, len.min(MAX_BYTES)), Style::default(), None)
             }
             _ => return Err(only_one()),
         };
+        if matches!(kind, ValueKind::Bytes(_)) && wish.value.contains('?') {
+            return Err(Error::Agent("write out all of the bytes".into()));
+        }
         let old = self.read_value(addr, kind)?;
         let new = kind.parse(&wish.value, style, &old)?;
+        let shown = faithful(kind, style, &new)?;
         let code = self.is_code(Origin::Agent, addr, new.len())?;
         if code {
             self.check_code(addr, new.len())?;
@@ -262,7 +324,7 @@ impl Session {
             place: self.place_of(addr),
             kind: kind.to_string(),
             old: kind.show(&old, style),
-            new: kind.show(&new, style),
+            new: shown,
             code,
             frozen,
         };
@@ -293,21 +355,25 @@ impl Session {
         let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
         let old = self.read_value(addr, kind)?;
         let kept = match &wish.value {
-            Some(value) => {
-                let mut kept = kind.parse(value, style, &old)?;
-                // The rest of a longer text stays as it is.
-                kept.extend_from_slice(old.get(kept.len()..).unwrap_or_default());
-                kept
+            Some(value) if matches!(kind, ValueKind::Bytes(_)) && value.contains('?') => {
+                return Err(Error::Agent("write out all of the bytes".into()));
             }
-            None => old.clone(),
+            Some(value) => kind.parse(value, style, &old)?,
+            // Of a text only what belongs to it. What lies behind its end would not be shown.
+            None => match kind.parse(&kind.show(&old, style), style, &old) {
+                Ok(kept) if matches!(kind, ValueKind::Text { .. }) && old.starts_with(&kept) => kept,
+                _ => old.clone(),
+            },
         };
+        let shown = faithful(kind, style, &kept)?;
         let change = AgentChange::Freeze {
             name,
             addr,
             place: self.place_of(addr),
             kind: kind.to_string(),
             old: kind.show(&old, style),
-            kept: kind.show(&kept, style),
+            kept: shown,
+            path: self.moving_path(&path, addr),
         };
         Ok(Planned::Plan(Box::new(Plan { change, act: Act::Freeze { key, path, kind, addr, old, kept } })))
     }
@@ -349,6 +415,7 @@ impl Session {
             return Err(Error::Agent("write out all of the bytes".into()));
         }
         let new = new.parse(&wish.bytes, Style::default(), &[])?;
+        faithful(ValueKind::Bytes(new.len()), Style::default(), &new)?;
         let old = self.read_value(addr, ValueKind::Bytes(new.len()))?;
         let code = self.has_code(addr, new.len(), true);
         let (mut was, mut will_be) = (Vec::new(), Vec::new());
@@ -363,8 +430,12 @@ impl Session {
     }
 
     /// Puts a question before the user. Its end comes through `answer`, at once if there is nothing to ask about.
-    pub(super) fn ask_user(&mut self, client: u32, wish: Wish, answer: Sender<Outcome>) {
-        let end = |outcome| drop(answer.send(outcome));
+    /// Returns the ticket with which it can be withdrawn.
+    pub(super) fn ask_user(&mut self, client: u32, mut wish: Wish, answer: Sender<Outcome>) -> u32 {
+        let end = |outcome| {
+            let _ = answer.send(outcome);
+            0
+        };
         if self.agents.question.is_some() {
             let text = "The user is still deciding about another change. Wait for the answer to that one first.";
             return end(Outcome::Failed(text.into()));
@@ -374,6 +445,10 @@ impl Session {
             Ok(Planned::Done(text)) => return end(Outcome::Done(json!({ "done": true, "note": text }))),
             Err(e) => return end(Outcome::Failed(super::tools::tell(&e))),
         };
+        // From now on it is about this value, whatever the game does with it meanwhile.
+        if let (Wish::Freeze(wish), AgentChange::Freeze { kept, .. }) = (&mut wish, &plan.change) {
+            wish.value = Some(kept.clone());
+        }
         let agents = &mut self.agents;
         agents.refused.retain(|(_, when)| when.elapsed() < PAUSE);
         if agents.in_a_row.1.elapsed() >= PAUSE {
@@ -381,8 +456,15 @@ impl Session {
         }
         if agents.in_a_row.0 >= REFUSALS {
             return end(Outcome::Refused(format!(
-                "The user has refused {REFUSALS} changes in a row, so Stopar does not ask for {} minutes. Talk to them.",
+                "The user has refused or not answered {REFUSALS} questions in a row, so Stopar does not ask for {} minutes. \
+                 Talk to them.",
                 PAUSE.as_secs() / 60
+            )));
+        }
+        if let Some(left) = agents.quiet.and_then(|until| until.checked_duration_since(Instant::now())) {
+            return end(Outcome::Failed(format!(
+                "Nobody has answered the last question, so Stopar does not ask again for {} s. Talk to the user first.",
+                left.as_secs() + 1
             )));
         }
         let goal = plan.act.goal();
@@ -394,7 +476,7 @@ impl Session {
             ));
         }
         let from = agents.name(client);
-        self.show_question(client, from, wish, plan, false, answer);
+        self.show_question(client, from, wish, plan, None, answer)
     }
 
     fn show_question(
@@ -403,17 +485,56 @@ impl Session {
         from: String,
         wish: Wish,
         plan: Plan,
-        again: bool,
+        again: Option<u32>,
         answer: Sender<Outcome>,
-    ) {
+    ) -> u32 {
         self.agents.next_question += 1;
         let (id, until) = (self.agents.next_question, Instant::now() + self.agents.patience);
-        self.agents.question = Some(Question { id, client, from, wish, plan, again, until, answer });
+        let (ticket, again) = (again.unwrap_or(id), again.is_some());
+        self.agents.question =
+            Some(Question { id, ticket, client, from, wish, plan, again, until, changes: 0, answer });
+        ticket
     }
 
-    /// The agent does not wait for the answer any more.
-    pub(super) fn withdraw_question(&mut self, client: u32) {
-        self.agents.question.take_if(|q| q.client == client);
+    /// The agent does not wait for the answer any more. Returns `false` when the question is over already.
+    pub(super) fn withdraw_question(&mut self, ticket: u32) -> bool {
+        let withdrawn = self.agents.question.take_if(|q| q.ticket == ticket).is_some();
+        if withdrawn {
+            self.agents.nobody_answered();
+        }
+        withdrawn
+    }
+
+    /// Shows the value as it is now. Agreeing does not depend on it.
+    pub(crate) fn refresh_question(&mut self) {
+        let Some(mut question) = self.agents.question.take() else { return };
+        if matches!(question.wish, Wish::Value(_) | Wish::Freeze(_))
+            && let Ok(Planned::Plan(plan)) = self.plan(&question.wish)
+            && *plan != question.plan
+            && plan.promise() == question.plan.promise()
+        {
+            question.changes += 1;
+            question.plan = *plan;
+        }
+        self.agents.question = Some(question);
+    }
+
+    /// The entry and the pointers through which a value is found, unless its address always stays the same.
+    fn moving_path(&self, path: &freeze::Path, addr: u64) -> Option<String> {
+        if let [(address, offsets)] = path.as_slice() {
+            let module = self.target.as_ref()?.places.module(addr).map(|(name, _)| name.to_lowercase());
+            let plain = address.trim().trim_start_matches("0x");
+            let is_number = plain.chars().all(|c| c.is_ascii_hexdigit());
+            let in_module = module.is_some_and(|name| address.to_lowercase().contains(&name));
+            if offsets.is_empty() && !address.contains('[') && (is_number || in_module) {
+                return None;
+            }
+        }
+        let steps = path.iter().flat_map(|(address, offsets)| {
+            // The last offset in the file is applied first.
+            std::iter::once(address.clone()).chain(offsets.iter().rev().map(|o| format!("+{o}")))
+        });
+        Some(steps.collect::<Vec<_>>().join(" → "))
     }
 
     pub(crate) fn answer_agent(&mut self, id: u32, allow: bool, reason: &str) -> Result<(), Error> {
@@ -428,10 +549,12 @@ impl Session {
             let _ = question.answer.send(Outcome::Refused(text));
             return Ok(());
         }
-        match self.plan(&question.wish) {
-            Ok(Planned::Plan(plan)) if *plan == question.plan => {}
+        let act = match self.plan(&question.wish) {
+            // What is done is what was worked out now, so that the history gets the value that was really there.
+            Ok(Planned::Plan(plan)) if plan.promise() == question.plan.promise() => plan.act,
             Ok(Planned::Plan(plan)) => {
-                self.show_question(question.client, question.from, question.wish, *plan, true, question.answer);
+                let again = Some(question.ticket);
+                self.show_question(question.client, question.from, question.wish, *plan, again, question.answer);
                 return Ok(());
             }
             Ok(Planned::Done(text)) => {
@@ -442,16 +565,18 @@ impl Session {
                 let _ = question.answer.send(Outcome::Failed(super::tools::tell(&e)));
                 return Err(e);
             }
-        }
+        };
         self.agents.in_a_row.0 = 0;
-        if let Act::Script { key, on, text } = question.plan.act {
+        if let Act::Script { key, on, text } = act {
             return self.toggle_for_agent(question.client, key, on, &text, question.answer);
         }
-        let result = self.act(question.plan.act);
-        let _ = question.answer.send(match &result {
+        let result = self.act(act);
+        let outcome = match &result {
             Ok(value) => Outcome::Done(value.clone()),
             Err(e) => Outcome::Failed(super::tools::tell(e)),
-        });
+        };
+        self.agents.note(&outcome);
+        let _ = question.answer.send(outcome);
         result.map(drop)
     }
 
@@ -514,16 +639,33 @@ impl Session {
             .spawn(move || {
                 let prepared = job.prepare();
                 let work = move |session: &mut Session| {
-                    let _ = answer.send(match session.finish_script(prepared) {
-                        Ok(Reply::Disabled(notes)) => Outcome::Done(json!({ "done": true, "notes": notes })),
+                    let outcome = match session.finish_script(prepared) {
+                        Ok(Reply::Disabled(notes)) => {
+                            // They may quote the script and names of modules.
+                            let notes: Vec<Value> =
+                                notes.iter().take(20).map(|n| super::tools::untrusted(n, 200)).collect();
+                            Outcome::Done(json!({ "done": true, "notes": notes }))
+                        }
                         Ok(_) => Outcome::Done(json!({ "done": true })),
                         Err(e) => Outcome::Failed(super::tools::tell(&e)),
-                    });
+                    };
+                    session.agents.note(&outcome);
+                    let _ = answer.send(outcome);
                 };
                 let _ = queue.send(Message::Agent(access, Box::new(work)));
             })
             .map_err(|_| Error::Internal)?;
         Ok(())
+    }
+}
+
+impl super::Agents {
+    /// Remembers what came of a change the user has agreed to, for an agent that does not wait for it any more.
+    fn note(&mut self, outcome: &Outcome) {
+        self.last_change = Some(match outcome {
+            Outcome::Done(_) => "The user has agreed, and it is done.".into(),
+            Outcome::Failed(why) | Outcome::Refused(why) => format!("The user has agreed, but it has failed: {why}"),
+        });
     }
 }
 

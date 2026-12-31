@@ -280,7 +280,13 @@ impl Main {
         let (value, upto) = (input("Value to find"), input("and"));
         let filter = input("Filter by address, value or module");
         let subscriptions = vec![
-            cx.observe_window_activation(window, |this, window, _| this.tell_if_free(window)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.tell_if_free(window);
+                // The time to read a question counts only while the window is active, and from its start.
+                this.lua.look_again();
+                this.agents.look_again();
+                cx.notify();
+            }),
             cx.subscribe_in(&filter, window, |this, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.apply_filter(cx);
@@ -1099,7 +1105,7 @@ impl Render for Main {
         let body = self.body(window, cx);
         let status = self.status_bar(window, cx);
         let modal = self.modal_layer(window, cx);
-        let script = self.lua_message(cx);
+        let script = self.lua_message(window, cx);
         column()
             .key_context("Stopar")
             .track_focus(&self.focus)

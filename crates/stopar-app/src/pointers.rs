@@ -473,6 +473,8 @@ pub(crate) struct Pointers {
     /// For which results of the scan the suggestion was looked for.
     suggested: Option<(u64, Option<Suggestion>)>,
     missed: Option<u64>,
+    /// An agent has found the paths, so another search of an agent may replace them.
+    pub by_agent: bool,
     view: View,
     /// Positions that match the text: which set, and where in it.
     filter: Option<(Task<Positions>, Positions)>,
@@ -498,6 +500,7 @@ impl Pointers {
             paths_to: None,
             suggested: None,
             missed: None,
+            by_agent: false,
             view: View::default(),
             filter: None,
             version: 0,
@@ -515,6 +518,8 @@ impl Pointers {
             self.count_ends(game, scan);
         } else {
             self.set(None);
+            // Of those on the disk nobody knows any more.
+            self.by_agent = false;
             let (dir, program, engine) = (self.dir.clone(), game.details.program.clone(), scan.engine());
             self.aside = Some(Task::start(move |_| {
                 Aside::Loaded(Search::load(&dir, &program, &engine).map(|s| s.map(Arc::new)))
@@ -584,10 +589,14 @@ impl Pointers {
         }
     }
 
-    pub fn accept(&mut self, found: Found) {
+    pub fn accept(&mut self, found: Found, by_agent: bool) {
         self.missed = None;
         match found {
             Found::Search(search) => {
+                // A check after a restart does not change whose they are.
+                if search.before.is_none() {
+                    self.by_agent = by_agent;
+                }
                 if let Some(run) = &mut self.run {
                     run.2 = true;
                 }

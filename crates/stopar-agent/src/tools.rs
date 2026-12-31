@@ -525,7 +525,7 @@ impl Tool {
                 short(&a.address)
                     && short(&a.description)
                     && a.offsets.len() <= 32
-                    && a.offsets.iter().all(|o| short(o))
+                    && a.offsets.iter().all(|o| o.len() <= 64)
             }
             Tool::AddGroup(a) => short(&a.description),
             Tool::RenameEntry(a) => short(&a.description),

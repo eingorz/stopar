@@ -612,6 +612,8 @@ impl Main {
         let top = match modal {
             Modal::Palette(_) => 96.,
             Modal::Speed(_) | Modal::Agents(_) => 42.,
+            // There may be a lot to read, and it is below the title bar.
+            Modal::Change(_) => 16.,
             _ => 120.,
         };
         let content = match modal {
@@ -661,6 +663,8 @@ impl Main {
             .id("scrim")
             .absolute()
             .inset_0()
+            // The title bar stays free during the question of an agent, so that one click ends the access.
+            .when(matches!(self.modal, Some(Modal::Change(_))), |this| this.top(px(TITLE)))
             .occlude()
             .when(!hangs, |this| this.bg(scrim()))
             .flex()

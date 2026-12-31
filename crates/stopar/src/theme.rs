@@ -35,6 +35,8 @@ pub const OK: u32 = 0x86b88a;
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
 pub const ROW: f32 = 25.;
+/// Height of the title bar.
+pub const TITLE: f32 = 40.;
 
 /// Below this width the detail is hidden, below this height some of the scan form.
 pub const NARROW: Pixels = px(1240.);

@@ -269,6 +269,21 @@ pub fn changes_code(kind: Kind) -> Outcome {
     ensure!(speed().is_some_and(|s| s.speed == 2. && s.state == SpeedState::On), "{:?}", speed());
     p.agree("turn_off_speed", json!({}))?;
     wait_until("the real time", || speed().is_some_and(|s| s.state == SpeedState::Off))?;
+    // The original code is back, so another speed adds code once more, and the user is told so. The next one does not.
+    for (value, adds) in [(3., true), (4., false)] {
+        let shown = |c: &AgentChange| matches!(c, AgentChange::Speed { adds_code, .. } if *adds_code == adds);
+        p.change("set_speed", json!({"speed": value}), true, shown)??;
+    }
+    p.agree("turn_off_speed", json!({}))?;
+    wait_until("the real time again", || speed().is_some_and(|s| s.state == SpeedState::Off))?;
+
+    // What Stopar says about turning a script off quotes the script, so it is marked and short.
+    let text = format!("[ENABLE]\n{:X}:\ndb 90 90\n[DISABLE]\nnothing_{}.dll+5:\nnop\n", site + 2, "x".repeat(400));
+    let script = p.agent.get("add_script", json!({"text": text.clone(), "description": "Wrong end"}))?;
+    p.agree("toggle_script", json!({"entry": script["entry"], "on": true}))?;
+    let off = p.agree("toggle_script", json!({"entry": script["entry"], "on": false}))?;
+    let note = off["notes"][0]["untrusted"].as_str().ok_or(format!("no note: {off}"))?;
+    ensure!(note.contains("could not be carried out") && note.chars().count() <= 201, "{note}");
     code_unchanged(&p.rig, &before)?;
     runs(&p.rig)
 }
@@ -305,7 +320,23 @@ pub fn keeps_pointers(kind: Kind) -> Outcome {
     let mut p = Player::start(kind, &["--world"])?;
     let health = format!("{:X}", p.addr("player_health"));
     let args = json!({"address": health, "type": "float", "name": "Health"});
-    let mut found = p.agent.get("find_pointers", args.clone())?;
+    // Paths of the user stay until they delete them, also when no restart has checked them.
+    let addr = p.addr("player_health");
+    let kind_of = stopar_app::ValueKind::Number(stopar_app::core::Kind::Float);
+    let find = Command::FindPaths { addr, kind: kind_of, name: "Mine".into(), options: None, last: None };
+    ask(&p.worker, find)?;
+    ask(&p.worker, Command::WaitJob { time: Duration::from_secs(60) })?;
+    let e = p.agent.call("find_pointers", args.clone())?;
+    ensure!(e.as_ref().is_err_and(|e| e.contains("the user has found")), "{e:?}");
+    ask(&p.worker, Command::ForgetPaths)?;
+    // Its own may be replaced.
+    for _ in 0..2 {
+        let mut found = p.agent.get("find_pointers", args.clone())?;
+        while found["running"] == true {
+            found = p.agent.get("wait_job", json!({"seconds": 10}))?;
+        }
+    }
+    let mut found = p.agent.get("pointer_paths", json!({}))?;
     let deadline = Instant::now() + Duration::from_secs(60);
     while found["running"] == true {
         ensure!(Instant::now() < deadline, "{found}");

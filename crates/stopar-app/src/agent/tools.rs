@@ -33,6 +33,8 @@ const MAX_LEN: u32 = 256;
 /// Longest text from the game or from a table, in characters.
 const MAX_TEXT: usize = 120;
 const SCRIPT_LINES: usize = 200;
+/// Snapshots of agents at once. Each of them can take gigabytes.
+const MAX_SNAPSHOTS: usize = 6;
 
 pub(super) enum Fail {
     Failed(String),
@@ -67,7 +69,7 @@ pub(super) fn tell(e: &Error) -> String {
     }
 }
 
-fn untrusted(text: &str, most: usize) -> Value {
+pub(super) fn untrusted(text: &str, most: usize) -> Value {
     json!({ "untrusted": plain(text, most) })
 }
 
@@ -265,7 +267,11 @@ fn scan_state(session: &mut Session) -> Result<Value, Error> {
     let snapshots: Vec<Value> = info
         .snapshots
         .iter()
-        .map(|s| json!({ "snapshot": s.id, "group": if s.group == Group::Before { "before" } else { "after" } }))
+        .map(|s| {
+            let group = if s.group == Group::Before { "before" } else { "after" };
+            let of_user = !session.scan.is_snapshot_of_agent(s.id);
+            object(json!({ "snapshot": s.id, "group": group, "of_user": of_user }))
+        })
         .collect();
     let skip = info.steps.len().saturating_sub(10);
     Ok(object(json!({
@@ -341,6 +347,7 @@ fn status(session: &mut Session) -> Result<Value, Error> {
         "searches": (!searches.is_empty()).then_some(searches),
         "speed": (speed.state != crate::SpeedState::Off).then_some(speed.speed),
         "question_open": session.agents.question.is_some(),
+        "last_change": session.agents.last_change.clone(),
     })))
 }
 
@@ -665,6 +672,11 @@ impl Tools<'_> {
                 self.with(scan_state)
             }
             Tool::TakeSnapshot(wish) => {
+                let count = self.caller.with(|session| session.scan.snapshots_of_agents())?;
+                if count >= MAX_SNAPSHOTS {
+                    let text = format!("Agents can have {MAX_SNAPSHOTS} snapshots. Delete one with remove_snapshot.");
+                    return Err(text.into());
+                }
                 let group = if wish.group == ask::Group::Before { Group::Before } else { Group::After };
                 self.job(Command::TakeSnapshot { group, selection: Selection::default() })
             }
@@ -904,13 +916,14 @@ impl Tools<'_> {
 
     fn find_pointers(&self, wish: ask::FindPointers) -> Result<Value, Fail> {
         let command = self.caller.with(move |session| -> Result<Command, Error> {
-            // Paths that the user has checked by restarting the game would be gone for good.
+            // Paths of the user, and those that took a restart to check, would be gone for good.
             if let Some(info) = get!(session, Command::PathsInfo, Reply::Paths(info) => info)
-                && info.rounds.len() > 1
+                && (info.rounds.len() > 1 || !session.pointers.by_agent)
             {
                 return Err(Error::Agent(
-                    "there are paths for this game that were checked after a restart, and a new search would delete \
-                     them. Ask the user to delete them under Pointers in Stopar if they are not needed"
+                    "there are paths for this game that the user has found or that were checked after a restart, and a \
+                     new search would delete them. Ask the user to delete them under Pointers in Stopar if they are \
+                     not needed"
                         .into(),
                 ));
             }
@@ -940,7 +953,8 @@ impl Tools<'_> {
     fn ask(&self, wish: Wish) -> Result<Value, Fail> {
         let client = self.caller.client();
         let (sender, answer) = channel();
-        self.caller.with(move |session| session.ask_user(client, wish, sender))?;
+        let ticket = self.caller.with(move |session| session.ask_user(client, wish, sender))?;
+        let mut cancelled = false;
         let mut told = Instant::now();
         loop {
             match answer.recv_timeout(Duration::from_millis(100)) {
@@ -950,9 +964,12 @@ impl Tools<'_> {
                 Err(RecvTimeoutError::Disconnected) => return Err(Fail::Failed(ENDED.into())),
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            if self.call.is_cancelled() {
-                self.caller.with(move |session| session.withdraw_question(client))?;
-                return Err(Fail::Failed("cancelled".into()));
+            if self.call.is_cancelled() && !cancelled {
+                // Once the user has agreed, it is being done, and what comes of it is the true answer.
+                if self.caller.with(move |session| session.withdraw_question(ticket))? {
+                    return Err(Fail::Failed("cancelled".into()));
+                }
+                cancelled = true;
             }
             if told.elapsed() >= TELL {
                 told = Instant::now();

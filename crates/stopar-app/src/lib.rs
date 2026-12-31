@@ -88,8 +88,9 @@ const MAX_LUA_WRITES: usize = 10_000;
 const MAX_SYMBOLS: usize = 20_000;
 const MAX_TEXTS: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Origin {
+    #[default]
     User,
     Lua,
     /// An AI agent. It may look; what changes the game needs the consent of the user each time.
@@ -1038,8 +1039,8 @@ impl Session {
     /// Takes over what finished in the background.
     fn settle(&mut self) {
         self.scan.settle();
-        if let Some(found) = self.scan.take_paths() {
-            self.pointers.accept(found);
+        if let Some((found, by_agent)) = self.scan.take_paths() {
+            self.pointers.accept(found, by_agent);
         }
         self.pointers.settle(self.target.as_ref().map(Target::game).as_ref(), &self.scan);
         self.agents.settle(&mut self.scan);
@@ -1106,7 +1107,7 @@ impl Session {
         if origin == Origin::Agent {
             agent::check(&command)?;
             if agent::edits_table(&command) {
-                self.before_agent_edits()?;
+                self.before_agent_edits(&command)?;
             }
         }
         if origin == Origin::Lua {
@@ -1116,7 +1117,8 @@ impl Session {
                 _ => {}
             }
         }
-        self.table.from_lua = origin == Origin::Lua;
+        (self.table.from, self.table.apart) = (origin, self.last_written() > self.table.last_edit());
+        self.scan.by_agent = origin == Origin::Agent;
         if let (
             Origin::Lua,
             Command::EditEntry { key, .. } | Command::MoveEntry { key, .. } | Command::RemoveEntry { key },
@@ -1126,6 +1128,20 @@ impl Session {
         {
             return Err(Error::LuaNotShown(lua::NOT_TOGGLE));
         }
+        if origin != Origin::Lua
+            && let Command::RenameEntry { key, .. } | Command::EditEntry { key, .. } = &command
+        {
+            self.agents.named(origin, *key);
+        }
+        let result = self.run(origin, command);
+        if let Ok(Reply::Added(keys)) = &result {
+            keys.iter().for_each(|key| self.agents.wrote(origin, *key));
+        }
+        result
+    }
+
+    /// The command itself, once it is clear that it may run.
+    fn run(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -1373,7 +1389,6 @@ impl Session {
             Command::AddScript { parent, description, text } => {
                 let key = self.edit(|t| t.add_script(parent, &description, &text))?;
                 self.trust(origin, key);
-                self.agents.wrote(origin, key);
                 Ok(Reply::Added(vec![key]))
             }
             Command::ReplaceScript { key, old, text } => {
@@ -1415,7 +1430,6 @@ impl Session {
                 let text = text.map_err(Error::NoTemplate)?;
                 let key = self.edit(|t| t.add_script(None, &description, &text))?;
                 self.trust(origin, key);
-                self.agents.wrote(origin, key);
                 Ok(Reply::Added(vec![key]))
             }
             Command::AllowScript { key, text, remember } => {
@@ -1572,7 +1586,10 @@ impl Session {
                 Ok(Reply::Done)
             }
             Command::AllowAgents { on } => done(self.allow_agents(on)),
-            Command::AgentInfo => Ok(Reply::Agents(self.agents.info())),
+            Command::AgentInfo => {
+                self.refresh_question();
+                Ok(Reply::Agents(self.agents.info()))
+            }
             Command::AnswerAgent { id, allow, reason } => done(self.answer_agent(id, allow, &reason)),
             Command::JobStatus => Ok(Reply::Job(self.scan.state())),
             Command::WaitJob { time } => {
@@ -2251,11 +2268,12 @@ impl Session {
 
     /// Lua finds entries by their names, so what an agent puts into the table could lead it elsewhere. The user has
     /// agreed to Lua of the table as it was.
-    fn before_agent_edits(&mut self) -> Result<(), Error> {
+    fn before_agent_edits(&mut self, command: &Command) -> Result<(), Error> {
         if self.lua.is_running() {
             let why = "Lua of the table is running and could use what you add. Ask the user to stop Lua first";
             return Err(Error::Agent(why.into()));
         }
+        self.check_agent_edit(command)?;
         self.lua.consented = false;
         self.lua.covered.clear();
         Ok(())
@@ -2290,7 +2308,7 @@ impl Session {
 
     fn forget_lua(&mut self) {
         self.lua.forget();
-        self.agents.forget_scripts();
+        self.agents.forget_entries();
         if let Some(target) = &self.target {
             // All names are from scripts of the table before, and would lead entries of the new one elsewhere.
             target.places.keep_symbols(|_| false);
@@ -2853,6 +2871,32 @@ mod tests {
         assert!(matches!(session.script_job(Origin::Lua, &on), Err(Error::NotAllowed)));
         session.execute(Origin::User, Command::AllowScript { key: keys[0], text, remember: false }).unwrap();
         assert!(session.script_job(Origin::Lua, &on).is_ok());
+    }
+
+    /// Once the table is saved and opened, a script of an agent is one of somebody else like any other. The question about
+    /// Lua says that it can add code.
+    #[test]
+    fn the_question_counts_scripts_of_agents_after_opening_again() {
+        let own = "function go() getAddressList()[1].Active = true end";
+        let (mut session, key, _) = session_with_lua(own, "readInteger(2)");
+        session.execute(Origin::User, Command::RemoveEntry { key }).unwrap();
+        let code = |session: &Session| session.lua_question().uses.abilities.contains_key(&Ability::Code);
+        assert!(!code(&session), "there is nothing to turn on");
+        let text = "[ENABLE]\nnop\n[DISABLE]\n".to_owned();
+        let add = Command::AddScript { parent: None, description: "A".into(), text };
+        let Ok(Reply::Added(keys)) = session.execute(Origin::Agent, add) else { panic!() };
+        assert!(session.agents.is_author(keys[0]) && code(&session));
+        // Not in the folder of this run, which another test deletes at its end.
+        let dir = stopar_testprogs::run::dir().parent().unwrap().to_owned();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("of-an-agent-{}.CT", std::process::id()));
+        session.execute(Origin::User, Command::SaveTable { path: Some(path.clone()), overwrite: true }).unwrap();
+        session.execute(Origin::User, Command::OpenTable { path: path.clone() }).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let key = session.table.table.entries()[0].key;
+        assert!(!session.agents.is_author(key) && code(&session));
+        let Ok(Reply::Script(info)) = session.execute(Origin::User, Command::Script { key }) else { panic!() };
+        assert!(!info.allowed, "turning it on by hand asks as well");
     }
 
     #[test]
