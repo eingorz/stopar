@@ -3,10 +3,12 @@
 //! that only the user can answer, see [`change`].
 
 mod change;
+pub(crate) mod guided;
 mod server;
 mod tools;
 
 pub use change::AgentChange;
+pub use guided::{GuidedInfo, GuidedRound, KeysWork, PlayerKey, PlayerKeys};
 
 use crate::{Command, Config, Error, Key, Origin, scan::Scan, worker::Message};
 use change::Question;
@@ -25,6 +27,10 @@ const MAX_LINES: usize = 200;
 /// Most entries of agents in the table, and bytes of their scripts together.
 const MAX_ENTRIES: usize = 500;
 const MAX_SCRIPTS: usize = 1 << 20;
+/// Changes without a question in one minute. Then Stopar asks until there is room again.
+const CHANGES_A_MINUTE: usize = 20;
+/// Changes of the game that are listed.
+const MAX_CHANGES: usize = 20;
 /// Longest scan of an agent. The user would have to end it otherwise.
 const LONGEST_JOB: Duration = Duration::from_secs(600);
 
@@ -125,6 +131,10 @@ fn may(command: &Command) -> May {
         // Consents, settings and answers.
         | Command::AllowScript { .. }
         | Command::AllowAgents { .. }
+        | Command::LetAgentChange { .. }
+        | Command::AgentKeys(_)
+        | Command::PressAgentKey(_)
+        | Command::EndGuided
         | Command::AgentInfo
         | Command::AnswerAgent { .. }
         | Command::SetDiskLimit { .. }
@@ -154,6 +164,22 @@ pub(crate) fn check(command: &Command) -> Result<(), Error> {
         May::Asks => Err(Error::NeedsConsent),
         May::Never => Err(Error::UserOnly),
     }
+}
+
+/// Whether the command replaces results of the scan or adds to them.
+pub(crate) fn is_scan(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::FirstScan { .. }
+            | Command::NextScan { .. }
+            | Command::UndoScan
+            | Command::ClearScan
+            | Command::CompareSnapshots { .. }
+            | Command::TakeSnapshot { .. }
+            | Command::FindSelfChanging { .. }
+            | Command::FindPaths { .. }
+            | Command::ComparePaths { .. }
+    )
 }
 
 pub(crate) fn edits_table(command: &Command) -> bool {
@@ -245,6 +271,14 @@ pub struct AgentInfo {
     /// The oldest first.
     pub lines: Vec<AgentLine>,
     pub question: Option<AgentQuestion>,
+    /// The user lets the first agent change values without a question.
+    pub free: bool,
+    /// What agents have changed in the game, the last one at the end.
+    pub changes: Vec<String>,
+    /// The search an agent does with the player.
+    pub guided: Option<GuidedInfo>,
+    /// Counts finished searches with the player, so that the window can tell when one ends.
+    pub guided_ended: u64,
 }
 
 /// The scan, search for pointers or snapshot an agent has started and that still runs.
@@ -281,6 +315,22 @@ pub(crate) struct Agents {
     quiet: Option<Instant>,
     /// What came of the last change, also when nobody waited for it any more.
     last_change: Option<String>,
+    /// Who may change values without a question.
+    free: Option<Free>,
+    /// Values that agents have frozen, not the user.
+    frozen: HashSet<Key>,
+    changes: VecDeque<String>,
+    pub keys: PlayerKeys,
+    guided: Option<guided::Guided>,
+    guided_ended: u64,
+}
+
+/// The permission to change values without a question. Only the user gives it, and it is never saved.
+struct Free {
+    /// `None` until the first agent connects.
+    client: Option<u32>,
+    /// When it was used lately.
+    used: VecDeque<Instant>,
 }
 
 impl Agents {
@@ -305,6 +355,12 @@ impl Agents {
             names: HashSet::new(),
             quiet: None,
             last_change: None,
+            free: None,
+            frozen: HashSet::new(),
+            changes: VecDeque::new(),
+            keys: PlayerKeys::default(),
+            guided: None,
+            guided_ended: 0,
         }
     }
 
@@ -346,6 +402,10 @@ impl Agents {
             clients: self.clients.clone(),
             lines: self.lines.iter().cloned().collect(),
             question: self.question.as_ref().map(|q| q.show(&self.names)),
+            free: self.free.is_some(),
+            changes: self.changes.iter().cloned().collect(),
+            guided: self.guided.as_ref().map(guided::Guided::show),
+            guided_ended: self.guided_ended,
         }
     }
 
@@ -367,6 +427,54 @@ impl Agents {
         }
     }
 
+    /// The user decides whether the agent may change values by itself. With more agents it is about the first one.
+    pub fn let_change(&mut self, on: bool) -> Result<(), Error> {
+        if on && self.server.is_none() {
+            return Err(Error::Agent("turn on the access for agents first".into()));
+        }
+        self.free = on.then(|| Free { client: self.clients.first().map(|c| c.id), used: VecDeque::new() });
+        Ok(())
+    }
+
+    /// What `status` says about changes. An agent cannot change it, and has no way to ask for it in the window.
+    fn change_mode(&self, client: u32) -> &'static str {
+        if self.may_change(client) {
+            "The user lets you change and freeze values in data of the game by yourself, except for those that they have \
+             set. Scripts, bytes, code and the speed ask each time."
+        } else {
+            "Stopar asks the user before each change."
+        }
+    }
+
+    fn may_change(&self, client: u32) -> bool {
+        self.free.as_ref().is_some_and(|free| free.client == Some(client))
+    }
+
+    /// Whether one more change without a question is within the limit.
+    fn count_change(&mut self) -> bool {
+        let Some(free) = &mut self.free else { return false };
+        free.used.retain(|at| at.elapsed() < Duration::from_secs(60));
+        let fits = free.used.len() < CHANGES_A_MINUTE;
+        if fits {
+            free.used.push_back(Instant::now());
+        }
+        fits
+    }
+
+    fn changed(&mut self, text: String) {
+        if self.changes.len() == MAX_CHANGES {
+            self.changes.pop_front();
+        }
+        self.changes.push_back(text);
+    }
+
+    /// The user freezes or releases a value, so it is theirs from now on.
+    pub fn user_took(&mut self, command: &Command) {
+        if let Command::Freeze { key, .. } | Command::SetEntryValue { key, .. } = command {
+            self.frozen.remove(key);
+        }
+    }
+
     /// A question was open for nothing. The next one has to wait, so that they cannot take the window from the user.
     fn nobody_answered(&mut self) {
         self.quiet = Some(Instant::now() + self.patience / 12);
@@ -375,6 +483,9 @@ impl Agents {
 
     /// Addresses in a question mean nothing in another game.
     pub fn game_changed(&mut self) {
+        self.free = None;
+        self.frozen.clear();
+        self.end_guided(guided::End::Game);
         self.job = None;
         self.watches.clear();
         if let Some(question) = self.question.take() {
@@ -394,6 +505,9 @@ impl Agents {
     fn join(&mut self, client: AgentClient) -> Result<(), String> {
         if self.clients.len() >= MAX_CLIENTS {
             return Err("Too many agents are connected to Stopar already.".into());
+        }
+        if let Some(free) = self.free.as_mut().filter(|free| free.client.is_none()) {
+            free.client = Some(client.id);
         }
         self.clients.push(client);
         Ok(())
@@ -432,6 +546,7 @@ impl crate::Session {
         if !on {
             // First, so that nobody can send anything more.
             self.agents.server = None;
+            self.agents.free = None;
             for client in std::mem::take(&mut self.agents.clients) {
                 self.stop_agent(client.id);
             }
@@ -480,6 +595,10 @@ impl crate::Session {
 
     /// Ends all that runs only for this agent. What the user has agreed to stays, for example frozen values.
     fn stop_agent(&mut self, client: u32) {
+        self.agents.free.take_if(|free| free.client == Some(client));
+        if self.agents.guided.as_ref().is_some_and(|g| g.client == client) {
+            self.end_guided(guided::End::Agent);
+        }
         if self.agents.question.as_ref().is_some_and(|q| q.client == client) {
             self.agents.question = None;
             self.agents.nobody_answered();
@@ -517,6 +636,11 @@ mod tests {
             // Turning its own access on, and answering its own question.
             Command::AllowAgents { on: true },
             Command::AnswerAgent { id: 1, allow: true, reason: String::new() },
+            // Changing values without a question, and the keys of the player.
+            Command::LetAgentChange { on: true },
+            Command::AgentKeys(PlayerKeys::default()),
+            Command::PressAgentKey(PlayerKey::Changed),
+            Command::EndGuided,
             // The choice of the game, with the list of programs and the warning about anti-cheat.
             Command::Attach { pid },
             Command::ListProcesses { root: None },

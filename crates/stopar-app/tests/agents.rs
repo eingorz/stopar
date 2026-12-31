@@ -14,18 +14,20 @@ use std::{
 };
 use stopar_agent::{FromWindow, ToWindow, Tool, VERSION, connect, receive, send};
 use stopar_app::{
-    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, Key, Origin, Reply,
-    Selection, Session, ValueKind, Worker,
+    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, GuidedInfo, Key, KeysWork,
+    Origin, PlayerKey, PlayerKeys, Reply, Selection, Session, ValueKind, Worker,
     core::{Compare, FloatMatch, Kind, ValueType},
 };
+use stopar_target::Memory;
 use stopar_testprogs::run;
 
 /// Memory that others change while the test runs.
 struct Cell(UnsafeCell<[u32; 4]>);
 
 impl Cell {
-    fn new(value: u32) -> Box<Self> {
-        Box::new(Self(UnsafeCell::new([value, 0, 0, 0])))
+    /// Never freed, because Stopar may still keep a frozen value there when a test ends.
+    fn new(value: u32) -> &'static Self {
+        Box::leak(Box::new(Self(UnsafeCell::new([value, 0, 0, 0]))))
     }
 
     fn addr(&self) -> u64 {
@@ -40,6 +42,52 @@ impl Cell {
     fn set(&self, value: u32) {
         // SAFETY: as above.
         unsafe { self.0.get().cast::<u32>().write_volatile(value) }
+    }
+}
+
+/// A program of its own, in which only this test changes something.
+struct Game {
+    child: std::process::Child,
+    memory: Memory,
+    health: u64,
+}
+
+impl Game {
+    fn start(name: &str) -> Self {
+        let report = run::dir().join(format!("{name}.report"));
+        fs::create_dir_all(run::dir()).unwrap();
+        let child = std::process::Command::new(stopar_testprogs::linux64().unwrap())
+            .args(["--life=300".to_owned(), format!("--report={}", report.display())])
+            .spawn()
+            .unwrap();
+        let mut text = String::new();
+        until("the program", || {
+            text = fs::read_to_string(&report).unwrap_or_default();
+            text.ends_with(".\n")
+        });
+        let health = text.split(' ').find_map(|pair| pair.strip_prefix("health_int=")).unwrap();
+        let memory = Memory::open(child.id() as i32).unwrap();
+        Self { child, memory, health: u64::from_str_radix(health, 16).unwrap() }
+    }
+
+    fn get(&self) -> u32 {
+        self.memory.read_u32(self.health).unwrap()
+    }
+
+    fn set(&self, value: u32) {
+        self.memory.write(self.health, &value.to_le_bytes()).unwrap();
+    }
+
+    fn is_in(&self, answer: &Value) -> bool {
+        let address = format!("{:X}", self.health);
+        answer["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r["address"] == address.as_str()))
+    }
+}
+
+impl Drop for Game {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -91,6 +139,7 @@ impl User {
     }
 
     /// Waits for a question other than the one before.
+    #[track_caller]
     fn question(&self, before: u32) -> AgentQuestion {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -596,6 +645,307 @@ fn what_the_user_has_agreed_to_has_a_true_answer() {
     assert!(status["last_change"].as_str().unwrap().contains("it is done"), "{status}");
 }
 
+impl User {
+    fn open(&self, game: &Game) {
+        self.ask(Command::Attach { pid: game.child.id() as i32 }).unwrap();
+    }
+
+    /// The player presses a key.
+    fn press(&self, key: PlayerKey) {
+        self.ask(Command::PressAgentKey(key)).unwrap();
+    }
+
+    /// Waits until the search with the player reads no memory, which is when they hear the sound.
+    fn sound(&self) -> GuidedInfo {
+        let mut last = None;
+        until("the end of a round", || {
+            last = self.info().guided;
+            last.as_ref().is_some_and(|g| !g.reading && g.results.is_some())
+        });
+        last.expect("the search goes on")
+    }
+}
+
+#[test]
+fn the_player_leads_a_search_with_two_keys() {
+    let user = User::with_agents("guided");
+    let keys = PlayerKeys { changed: "Insert".into(), same: "Delete".into(), work: KeysWork::InGame };
+    user.ask(Command::AgentKeys(keys.clone())).unwrap();
+    let mut agent = user.agent();
+    let status = agent.call("status", json!({})).unwrap();
+    assert_eq!(
+        status["player_keys"],
+        json!({"it_changed": "Insert", "nothing_happened": "Delete", "work": "in the game"})
+    );
+    let cell = Game::start("guided");
+    cell.set(1_000_000);
+    user.open(&cell);
+    let instruction = "Fire a shot,\u{202e} then press Insert\n".to_owned() + &"x".repeat(500);
+    let id = agent.start("search_with_player", json!({"instruction": instruction, "change": "decreased"}));
+    let first = user.sound();
+    assert!(
+        first.rounds.is_empty() && first.keys == keys && first.change == "It went down" && first.from == "Test agent"
+    );
+    assert!(
+        first.instruction.starts_with("Fire a shot, then press Insert") && first.instruction.chars().count() == 161
+    );
+    // Nothing else may touch the results meanwhile.
+    let mut other = user.agent();
+    for (tool, args) in [("next_scan", json!({"compare": "changed"})), ("undo_scan", json!({}))] {
+        assert!(other.call(tool, args).unwrap_err().contains("with the player"), "{tool}");
+    }
+    assert!(other.call("search_with_player", json!({"instruction": "x", "change": "changed"})).is_err());
+    let mut left = first.results.unwrap();
+    for key in [PlayerKey::Changed, PlayerKey::Same, PlayerKey::Changed, PlayerKey::Changed, PlayerKey::Same] {
+        if user.info().guided.is_none() {
+            break;
+        }
+        if key == PlayerKey::Changed {
+            cell.set(cell.get() - 7);
+        }
+        user.press(key);
+        let Some(now) = user.info().guided.map(|_| user.sound()) else { break };
+        assert!(now.results.unwrap() <= left);
+        left = now.results.unwrap();
+        // As long as people take for the next thing.
+        sleep(Duration::from_millis(1050));
+    }
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert!(cell.is_in(&answer), "{answer}");
+    assert!(answer["ended"].as_str().unwrap().contains("few enough"), "{answer}");
+    assert_eq!(
+        (&answer["rounds"][0]["keys"], &answer["rounds"][0]["compared"]),
+        (&json!("Insert"), &json!("Decreased"))
+    );
+    assert!(answer["first_scan"]["seconds"].is_number() && answer["first_scan"]["disk_mb"].is_number());
+    assert_eq!(user.info().guided_ended, 1);
+    // A key after the end does nothing.
+    user.press(PlayerKey::Changed);
+}
+
+/// The player does not wait for the sound at all. The value goes there and back, so a comparison with values from the
+/// middle would lose it.
+#[test]
+fn keys_that_come_too_fast_never_lose_the_value() {
+    let user = User::with_agents("fast-keys");
+    let mut agent = user.agent();
+    let cell = Game::start("fast-keys");
+    user.open(&cell);
+    for change in ["changed", "decreased"] {
+        cell.set(500_000);
+        let args = json!({"instruction": "Fire", "change": change, "until_results": 1});
+        let id = agent.start("search_with_player", args);
+        until("the search begins", || user.info().guided.is_some());
+        for round in 0..12 {
+            // Before the first values are there as well.
+            if round % 4 != 3 {
+                cell.set(if change == "changed" { cell.get() ^ 1 } else { cell.get() - 1 });
+                user.press(PlayerKey::Changed);
+            } else {
+                user.press(PlayerKey::Same);
+            }
+            sleep(Duration::from_millis([0, 3, 40, 150][round % 4]));
+        }
+        user.sound();
+        sleep(Duration::from_millis(1050));
+        // Two clean rounds at the end.
+        for _ in 0..2 {
+            if user.info().guided.is_some() {
+                cell.set(cell.get() - 1);
+                user.press(PlayerKey::Changed);
+                user.sound();
+                sleep(Duration::from_millis(1050));
+            }
+        }
+        if user.info().guided.is_some() {
+            user.ask(Command::EndGuided).unwrap();
+        }
+        let answer = agent.wait(id).unwrap().unwrap();
+        // All keys are in the rounds, also those that were joined.
+        let rounds = answer["rounds"].as_array().unwrap();
+        let keys: usize = rounds.iter().map(|r| r["keys"].as_str().unwrap().split(' ').count()).sum();
+        assert!(keys >= 10, "{keys} keys in {rounds:?}");
+        assert!(rounds.iter().any(|r| r["keys"].as_str().unwrap().contains(' ')), "{rounds:?}");
+        // The value is among the results, however many of them are left.
+        let found = agent.call("next_scan", json!({"compare": "exact", "value": cell.get()})).unwrap();
+        assert!(cell.is_in(&found), "{change}: {found} after {rounds:?}");
+    }
+}
+
+#[test]
+fn a_search_with_the_player_ends_in_every_way() {
+    let user = User::with_agents("guided-ends");
+    let mut agent = user.agent();
+    let cell = Game::start("guided-ends");
+    cell.set(77);
+    user.open(&cell);
+    let args = json!({"instruction": "Fire", "change": "changed", "until_results": 1});
+    let ended = |answer: Value| answer["ended"].as_str().unwrap().to_owned();
+    // The user ends it, or scans themselves.
+    for command in [Command::EndGuided, Command::UndoScan] {
+        let id = agent.start("search_with_player", args.clone());
+        user.sound();
+        let _ = user.ask(command);
+        assert!(ended(agent.wait(id).unwrap().unwrap()).contains("the user has ended it"));
+    }
+    // The agent does not wait any more.
+    let id = agent.start("search_with_player", args.clone());
+    user.sound();
+    send(&mut agent.stream, &ToWindow::Cancel { id }).unwrap();
+    assert!(agent.wait(id).unwrap().is_err() && user.info().guided.is_none());
+    // The number is not there.
+    let missing = json!({"instruction": "Fire", "change": "changed", "value": 0x5eed_1234 ^ cell.get()});
+    let answer = agent.call("search_with_player", missing).unwrap();
+    assert!(ended(answer.clone()).contains("nothing is left") || answer["results"].as_u64() < Some(3), "{answer}");
+    // Nothing changes, and the results stay about the same.
+    let id = agent.start("search_with_player", args.clone());
+    user.sound();
+    while user.info().guided.is_some() {
+        user.press(PlayerKey::Same);
+        until("the end of a round", || user.info().guided.is_none_or(|g| !g.reading));
+        sleep(Duration::from_millis(1050));
+    }
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert!(ended(answer.clone()).contains("hardly") && answer["rounds"].as_array().unwrap().len() < 10, "{answer}");
+    // Another game, and the end of the access.
+    let id = agent.start("search_with_player", args.clone());
+    user.sound();
+    user.ask(Command::Attach { pid: std::process::id() as i32 }).unwrap();
+    assert!(ended(agent.wait(id).unwrap().unwrap()).contains("another one was opened"));
+    agent.start("search_with_player", args.clone());
+    user.sound();
+    user.allow(false);
+    assert!(user.info().guided.is_none());
+    for bad in [
+        json!({"instruction": " ", "change": "changed"}),
+        json!({"instruction": "x", "change": "changed", "type": "text"}),
+    ] {
+        user.allow(true);
+        assert!(user.agent().call("search_with_player", bad).is_err());
+    }
+}
+
+#[test]
+fn an_agent_changes_values_alone_only_when_the_user_lets_it() {
+    let user = User::with_agents("alone");
+    let mut agent = user.agent();
+    let mode = |agent: &mut Agent| agent.call("status", json!({})).unwrap()["changes"].as_str().unwrap().to_owned();
+    assert!(mode(&mut agent).contains("before each change"));
+    user.ask(Command::LetAgentChange { on: true }).unwrap();
+    assert!(mode(&mut agent).contains("by yourself") && user.info().free);
+    let cell = Cell::new(30);
+    let entry = agent
+        .call("add_address", json!({"address": format!("{:X}", cell.addr()), "type": "4 bytes", "description": "Ammo"}))
+        .unwrap()["entry"]
+        .clone();
+    agent.call("set_value", json!({"entry": entry, "value": 31})).unwrap();
+    assert_eq!(cell.get(), 31);
+    agent.call("freeze", json!({"entry": entry, "on": true, "value": 40})).unwrap();
+    until("the frozen value", || cell.get() == 40);
+    agent.call("freeze", json!({"entry": entry, "on": true, "value": 50})).unwrap();
+    until("the new frozen value", || cell.get() == 50);
+    agent.call("freeze", json!({"entry": entry, "on": false})).unwrap();
+    assert_eq!(user.info().changes, ["Ammo: 30 → 31", "Ammo: frozen at 40", "Ammo: frozen at 50", "Ammo: released"]);
+    // Each of them can be taken back: released, frozen at another value, frozen, and written.
+    let frozen =
+        || match user.ask(Command::EntryValues { keys: vec![Key::from_number(entry.as_u64().unwrap() as u32)] }) {
+            Ok(Reply::Values(values)) => values[0].frozen,
+            other => panic!("{other:?}"),
+        };
+    cell.set(1);
+    user.ask(Command::Undo).unwrap();
+    until("it is frozen again", || cell.get() == 50 && frozen());
+    user.ask(Command::Undo).unwrap();
+    until("at the value from before", || cell.get() == 40);
+    user.ask(Command::Undo).unwrap();
+    assert!(!frozen() && cell.get() == 31);
+    user.ask(Command::Undo).unwrap();
+    assert_eq!(cell.get(), 30);
+
+    // Everything else asks as before.
+    let script = json!({"text": "[ENABLE]\n[DISABLE]\n", "description": "s"});
+    let script = agent.call("add_script", script).unwrap()["entry"].clone();
+    let asks = |agent: &mut Agent, tool: &str, args: Value| {
+        let what = format!("{tool} {args}");
+        let id = agent.start(tool, args);
+        until(&what, || user.info().question.is_some());
+        let question = user.question(0);
+        user.answer(question.id, false).unwrap();
+        agent.wait(id).unwrap().unwrap_err();
+        // Refusals would make a pause.
+        user.allow(false);
+        user.allow(true);
+        *agent = user.agent();
+        user.ask(Command::LetAgentChange { on: true }).unwrap();
+    };
+    asks(&mut agent, "write_bytes", json!({"address": format!("{:X}", cell.addr()), "bytes": "01"}));
+    asks(&mut agent, "toggle_script", json!({"entry": script, "on": true}));
+    asks(&mut agent, "set_speed", json!({"speed": 2}));
+    // Memory that can run, also when it can be written.
+    // SAFETY: a new mapping of one page, which nobody else knows.
+    let page = unsafe {
+        let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
+        libc::mmap(std::ptr::null_mut(), 4096, all, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+    };
+    asks(&mut agent, "set_value", json!({"address": format!("{:X}", page as u64), "type": "4 bytes", "value": 5}));
+    // A value the user has changed, also only a part of it.
+    let kind = ValueKind::Number(Kind::Byte);
+    user.ask(Command::WriteValue { addr: cell.addr() + 3, kind, text: "1".into() }).unwrap();
+    asks(&mut agent, "set_value", json!({"entry": entry, "value": 33}));
+    asks(&mut agent, "freeze", json!({"entry": entry, "on": true}));
+    // One the user has frozen.
+    let other = Cell::new(7);
+    let mine = user.number(other.addr());
+    user.ask(Command::Freeze { key: Key::from_number(mine), on: true }).unwrap();
+    asks(&mut agent, "freeze", json!({"entry": mine, "on": false}));
+    asks(&mut agent, "freeze", json!({"entry": mine, "on": true, "value": 9}));
+    asks(&mut agent, "set_value", json!({"address": format!("{:X}", other.addr() + 1), "type": "byte", "value": 9}));
+    assert_eq!(other.get(), 7);
+}
+
+#[test]
+fn the_permission_to_change_values_ends_by_itself() {
+    let user = User::with_agents("alone-ends");
+    let cell = Cell::new(30);
+    let entry = user.number(cell.addr());
+    let let_it = || user.ask(Command::LetAgentChange { on: true }).unwrap();
+    // It is about the first agent that comes, and not about others.
+    let_it();
+    let (mut one, mut two) = (user.agent(), user.agent());
+    one.call("set_value", json!({"entry": entry, "value": 31})).unwrap();
+    let id = two.start("set_value", json!({"entry": entry, "value": 32}));
+    user.answer(user.question(0).id, false).unwrap();
+    two.wait(id).unwrap().unwrap_err();
+    // It goes with that agent.
+    drop(one);
+    until("the agent is gone", || user.info().clients.len() == 1);
+    assert!(!user.info().free);
+    // With one click, with the access, and with the game.
+    let_it();
+    user.ask(Command::LetAgentChange { on: false }).unwrap();
+    assert!(!user.info().free);
+    let_it();
+    user.ask(Command::Attach { pid: std::process::id() as i32 }).unwrap();
+    assert!(!user.info().free);
+    let_it();
+    user.allow(false);
+    assert!(user.ask(Command::LetAgentChange { on: true }).is_err());
+    user.allow(true);
+    assert!(!user.info().free);
+    // After many changes in a minute, Stopar asks again.
+    let_it();
+    let mut agent = user.agent();
+    for value in 0..20 {
+        agent.call("set_value", json!({"entry": entry, "value": 100 + value})).unwrap();
+    }
+    let id = agent.start("set_value", json!({"entry": entry, "value": 500}));
+    let question = user.question(0);
+    assert_eq!(cell.get(), 119);
+    user.answer(question.id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    assert_eq!((cell.get(), user.info().changes.len()), (500, 20));
+}
+
 /// The tools that write to values, each with what the cell holds after the user has agreed.
 fn changes(entry: u32, addr: u64) -> Vec<(&'static str, Value, u32)> {
     let addr = format!("{addr:X}");
@@ -644,8 +994,11 @@ fn a_change_happens_only_after_the_user_agrees() {
     cell.set(1);
     sleep(Duration::from_millis(50));
     assert_eq!(cell.get(), 1, "the value is free again");
-    // The history of writes belongs to the user, who can take them back.
-    cell.set(43);
+    // The history belongs to the user, who can take all of it back: the release, the freezing, and the writes.
+    user.ask(Command::UndoAnyway).unwrap();
+    until("the value is frozen again", || cell.get() == 44);
+    user.ask(Command::UndoAnyway).unwrap();
+    assert_eq!(cell.get(), 43);
     for before in [42, 41, 30] {
         user.ask(Command::UndoAnyway).unwrap();
         assert_eq!(cell.get(), before);

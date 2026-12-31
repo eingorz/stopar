@@ -83,6 +83,11 @@ tools! {
         "Narrows the results down by the values they have now. Ask the player to change the value in the game first, or \
          to do something that does not change it.";
     "undo_scan" UndoScan(Nothing) Shares "Returns to the results before the last scan.";
+    "search_with_player" SearchWithPlayer(SearchWithPlayer) Shares
+        "Finds a value while the player stays in the game. They press one key after the value has changed and another \
+         one when nothing has happened; Stopar does a round after each and plays a sound. Tell them the whole plan and \
+         the keys from `status` first. It returns when few results are left, when the time is over or when the player \
+         ends it.";
     "scan_results" ScanResults(Page) Reads
         "Found addresses with the value at the last scan and now. `leading_paths` counts the pointer paths that lead \
          there after a restart: the address with the most is the right one.";
@@ -182,6 +187,14 @@ fn sixteen() -> u32 {
     16
 }
 
+fn four_byte_scan() -> ScanType {
+    ScanType::Bytes4
+}
+
+fn five() -> u32 {
+    5
+}
+
 fn four_bytes() -> ValueType {
     ValueType::Bytes4
 }
@@ -257,6 +270,11 @@ choice! {
         Changed = "changed",
         Unchanged = "unchanged",
     }
+    enum Change {
+        Changed = "changed",
+        Decreased = "decreased",
+        Increased = "increased",
+    }
     enum Group {
         Before = "before",
         After = "after",
@@ -304,6 +322,25 @@ args! {
         /// The upper end for `between`.
         #[serde(default, deserialize_with = "typed_or_none")]
         value2: Option<String>,
+    }
+    struct SearchWithPlayer {
+        /// What the player is to do, in one short sentence, for example "Fire one shot, then press Home". The window
+        /// shows it as your words.
+        instruction: String,
+        /// What the key for a change means. `decreased` and `increased` narrow down much faster than `changed`.
+        change: Change,
+        /// The default finds whole numbers and most floats too. `all` takes several times more time and disk space.
+        #[serde(rename = "type", default = "four_byte_scan")]
+        value_type: ScanType,
+        /// The number the game shows now. Leave it out when there is none.
+        #[serde(default, deserialize_with = "typed_or_none")]
+        value: Option<String>,
+        /// Ends when so few results are left, 1 to 100.
+        #[serde(default = "ten")]
+        until_results: u32,
+        /// Ends after so many minutes, 1 to 15.
+        #[serde(default = "five")]
+        minutes: u32,
     }
     struct Page {
         #[serde(default)]
@@ -513,6 +550,7 @@ impl Tool {
         let fits = match self {
             Tool::FirstScan(a) => some(&a.value) && some(&a.value2),
             Tool::NextScan(a) => some(&a.value) && some(&a.value2),
+            Tool::SearchWithPlayer(a) => short(&a.instruction) && some(&a.value),
             Tool::Inspect(a) => short(&a.address),
             Tool::CheckPointers(a) => short(&a.address),
             Tool::ListModules(a) => some(&a.name),

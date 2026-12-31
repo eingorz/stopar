@@ -12,6 +12,8 @@ pub enum Compare {
     Between(String, String),
     /// Unknown initial value: keeps every address.
     Unknown,
+    /// Keeps all that can be read, with the values there are now. Later scans compare with them.
+    Now,
     Increased,
     Decreased,
     IncreasedBy(String),
@@ -34,6 +36,7 @@ impl fmt::Display for Compare {
             Compare::Decreased => write!(f, "Decreased"),
             Compare::IncreasedBy(v) => write!(f, "Increased by {v}"),
             Compare::DecreasedBy(v) => write!(f, "Decreased by {v}"),
+            Compare::Now => write!(f, "Values now"),
             Compare::Changed => write!(f, "Changed"),
             Compare::Unchanged => write!(f, "Unchanged"),
             Compare::UnchangedFor(time) => write!(f, "Unchanged for {} s", time.as_secs_f64()),
@@ -140,7 +143,7 @@ fn number(kind: Kind, compare: &Compare, float_match: FloatMatch) -> Result<Test
         _ => int_delta(kind, by),
     };
     match compare {
-        Compare::Unknown => Ok(Test::Any),
+        Compare::Unknown | Compare::Now => Ok(Test::Any),
         Compare::Increased => Ok(Test::Increased),
         Compare::Decreased => Ok(Test::Decreased),
         Compare::Changed => Ok(Test::Changed),

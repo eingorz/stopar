@@ -140,6 +140,11 @@ impl Freezer {
         }
     }
 
+    /// What is needed to freeze the value again: the way to it, its type and bytes.
+    pub fn held(&self, key: Key) -> Option<(Path, ValueKind, Vec<u8>)> {
+        self.state().frozen.iter().find(|f| f.key == key).map(|f| (f.path.clone(), f.kind, f.bytes.clone()))
+    }
+
     /// Whether it was frozen.
     pub fn release(&self, key: Key) -> bool {
         let mut state = self.state();

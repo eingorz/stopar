@@ -782,6 +782,20 @@ impl Scan {
         Ok(())
     }
 
+    /// Throws away the last step of an agent, whose values were read at a wrong time. The one before is there again.
+    pub fn take_back(&mut self) -> Result<(), Error> {
+        self.idle()?;
+        if self.steps.len() < 2 || self.steps[self.steps.len() - 2].set.is_none() {
+            return Err(Error::StepDropped);
+        }
+        self.steps.pop();
+        if let Some(kept) = &mut self.kept {
+            kept.instead = kept.instead.min(self.steps.len());
+        }
+        self.rows_changed();
+        Ok(())
+    }
+
     pub fn clear(&mut self) -> Result<(), Error> {
         self.idle()?;
         self.kept = None;

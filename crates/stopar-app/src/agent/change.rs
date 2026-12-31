@@ -4,7 +4,7 @@
 
 use super::{Access, AgentQuestion};
 use crate::{
-    Command, Error, Key, Origin, Reply, ScriptUses, Session, SpeedState, freeze,
+    Command, Error, Frozen, HistoryEntry, Key, Origin, Reply, ScriptUses, Session, SpeedState, freeze,
     memory::CodeLine,
     speed::{SPEEDS, Speed},
     worker::Message,
@@ -96,10 +96,31 @@ pub(super) enum Wish {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Act {
-    Write { addr: u64, old: Vec<u8>, new: Vec<u8>, code: bool },
-    Freeze { key: Key, path: freeze::Path, kind: ValueKind, addr: u64, old: Vec<u8>, kept: Vec<u8> },
-    Release { key: Key },
-    Script { key: Key, on: bool, text: String },
+    /// `shown` is for the list of changes.
+    Write {
+        addr: u64,
+        old: Vec<u8>,
+        new: Vec<u8>,
+        code: bool,
+        shown: String,
+    },
+    Freeze {
+        key: Key,
+        path: freeze::Path,
+        kind: ValueKind,
+        addr: u64,
+        old: Vec<u8>,
+        kept: Vec<u8>,
+        shown: String,
+    },
+    Release {
+        key: Key,
+    },
+    Script {
+        key: Key,
+        on: bool,
+        text: String,
+    },
     Speed(f64),
     SpeedOff,
 }
@@ -121,8 +142,9 @@ impl Plan {
     fn promise(&self) -> Self {
         let mut out = self.clone();
         match (&mut out.change, &mut out.act) {
-            (AgentChange::Value { old: shown, .. }, Act::Write { old, new, .. }) => {
+            (AgentChange::Value { old: shown, .. }, Act::Write { old, new, shown: list, .. }) => {
                 shown.clear();
+                list.clear();
                 old.clear();
                 // Bits next to those that change. What is shown as new says the rest.
                 new.clear();
@@ -318,6 +340,7 @@ impl Session {
             self.check_code(addr, new.len())?;
         }
         let frozen = key.is_some_and(|key| self.target.as_ref().is_some_and(|t| t.freezer.keys().contains(&key)));
+        let listed = format!("{} → {shown}", kind.show(&old, style));
         let change = AgentChange::Value {
             name,
             addr,
@@ -328,7 +351,7 @@ impl Session {
             code,
             frozen,
         };
-        Ok(Plan { change, act: Act::Write { addr, old, new, code } })
+        Ok(Plan { change, act: Act::Write { addr, old, new, code, shown: listed } })
     }
 
     fn plan_freeze(&mut self, wish: &Freeze) -> Result<Planned, Error> {
@@ -372,10 +395,10 @@ impl Session {
             place: self.place_of(addr),
             kind: kind.to_string(),
             old: kind.show(&old, style),
-            kept: shown,
+            kept: shown.clone(),
             path: self.moving_path(&path, addr),
         };
-        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Freeze { key, path, kind, addr, old, kept } })))
+        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Freeze { key, path, kind, addr, old, kept, shown } })))
     }
 
     fn plan_script(&mut self, wish: &ToggleScript) -> Result<Planned, Error> {
@@ -426,7 +449,8 @@ impl Session {
         }
         let place = self.place_of(addr);
         let change = AgentChange::Bytes { addr, place, old: old.clone(), new: new.clone(), code, was, will_be };
-        Ok(Plan { change, act: Act::Write { addr, old, new, code } })
+        let shown = format!("{} bytes", new.len());
+        Ok(Plan { change, act: Act::Write { addr, old, new, code, shown } })
     }
 
     /// Puts a question before the user. Its end comes through `answer`, at once if there is nothing to ask about.
@@ -468,6 +492,17 @@ impl Session {
             )));
         }
         let goal = plan.act.goal();
+        let refused_before = agents.refused.iter().any(|(refused, _)| *refused == goal);
+        // Bytes ask each time, also where they would be a value.
+        let is_value = matches!(wish, Wish::Value(_) | Wish::Freeze(_));
+        if is_value && !refused_before && self.may_do_alone(client, &plan.act) {
+            let result = self.act(client, plan.act);
+            return end(match result {
+                Ok(value) => Outcome::Done(value),
+                Err(e) => Outcome::Failed(super::tools::tell(&e)),
+            });
+        }
+        let agents = &mut self.agents;
         if agents.refused.iter().any(|(refused, _)| *refused == goal) {
             return end(Outcome::Refused(
                 "The user has refused exactly this a moment ago, so Stopar has not asked again. Talk to them, or try \
@@ -570,7 +605,7 @@ impl Session {
         if let Act::Script { key, on, text } = act {
             return self.toggle_for_agent(question.client, key, on, &text, question.answer);
         }
-        let result = self.act(act);
+        let result = self.act(question.client, act);
         let outcome = match &result {
             Ok(value) => Outcome::Done(value.clone()),
             Err(e) => Outcome::Failed(super::tools::tell(e)),
@@ -580,22 +615,88 @@ impl Session {
         result.map(drop)
     }
 
-    fn act(&mut self, act: Act) -> Result<Value, Error> {
+    /// Whether the user lets this agent do it without a question: only values in data of the game, and none that the
+    /// user has frozen or changed.
+    fn may_do_alone(&mut self, client: u32, act: &Act) -> bool {
+        if !self.agents.may_change(client) {
+            return false;
+        }
+        let range = match act {
+            Act::Write { addr, new, code: false, .. } => *addr..addr.saturating_add(new.len() as u64),
+            Act::Freeze { key, addr, kept, .. } => {
+                if self.is_frozen_by_others(*key) {
+                    return false;
+                }
+                *addr..addr.saturating_add(kept.len() as u64)
+            }
+            Act::Release { key } => return !self.is_frozen_by_others(*key) && self.agents.count_change(),
+            _ => return false,
+        };
+        // Memory that can run is code, whatever else is in it.
+        if range.is_empty() || self.has_code(range.start, (range.end - range.start) as usize, true) {
+            return false;
+        }
+        let overlaps = |start: u64, len: usize| start < range.end && range.start < start.saturating_add(len as u64);
+        let by_user = self.history.iter().any(|h| h.origin == Origin::User && overlaps(h.addr, h.after.len()));
+        let held = self.target.as_ref().map(|t| t.freezer.keys()).unwrap_or_default();
+        let frozen = held.into_iter().filter(|key| !self.agents.frozen.contains(key)).any(|key| {
+            // One whose address is not known now could be anywhere.
+            self.entry_place(key).is_none_or(|(addr, len)| overlaps(addr, len))
+        });
+        !by_user && !frozen && self.agents.count_change()
+    }
+
+    fn is_frozen_by_others(&self, key: Key) -> bool {
+        let held = self.target.as_ref().is_some_and(|t| t.freezer.keys().contains(&key));
+        held && !self.agents.frozen.contains(&key)
+    }
+
+    /// For the list of what agents have changed.
+    fn list_change(&mut self, client: u32, addr: u64, text: &str) {
+        let name = self.names().into_iter().find(|(at, _)| *at == addr).map(|(_, name)| name);
+        let name = name.unwrap_or_else(|| format!("{addr:X}"));
+        let from =
+            if self.agents.clients.len() > 1 { format!("{}: ", self.agents.name(client)) } else { String::new() };
+        self.agents.changed(format!("{from}{}: {}", super::plain(&name, 40), super::plain(text, 80)));
+    }
+
+    fn act(&mut self, client: u32, act: Act) -> Result<Value, Error> {
         match act {
-            Act::Write { addr, new, code, .. } => {
+            Act::Write { addr, new, code, old, shown } => {
+                let _ = old;
                 if code {
                     self.write_code(Origin::Agent, addr, new)?;
                 } else {
                     self.write(Origin::Agent, addr, new)?;
                 }
+                self.list_change(client, addr, &shown);
                 return Ok(json!({ "done": true, "note": "The user can take it back with Ctrl Z." }));
             }
-            Act::Freeze { key, path, kind, kept, .. } => {
+            Act::Freeze { key, path, kind, kept, addr, old, shown } => {
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                target.freezer.freeze(key, path, kind, kept, false, false);
+                let freeze = match target.freezer.held(key) {
+                    Some((path, kind, bytes)) => Frozen::Again { key, path, kind, bytes },
+                    None => Frozen::Release(key),
+                };
+                target.freezer.freeze(key, path, kind, kept.clone(), false, false);
+                self.agents.frozen.insert(key);
+                let mut before = old;
+                before.truncate(kept.len());
+                let origin = Origin::Agent;
+                self.remember(HistoryEntry { origin, addr, before, after: kept, patch: None, freeze: Some(freeze) });
+                self.list_change(client, addr, &format!("frozen at {shown}"));
+                return Ok(json!({ "done": true, "note": "The user can take it back with Ctrl Z." }));
             }
             Act::Release { key } => {
+                let held = self.target()?.freezer.held(key);
                 self.target()?.freezer.release(key);
+                self.agents.frozen.remove(&key);
+                if let (Some((path, kind, bytes)), Ok(addr)) = (held, self.entry_address(key)) {
+                    let freeze = Some(Frozen::Again { key, path, kind, bytes });
+                    let (origin, before, after) = (Origin::Agent, Vec::new(), Vec::new());
+                    self.remember(HistoryEntry { origin, addr, before, after, patch: None, freeze });
+                    self.list_change(client, addr, "released");
+                }
             }
             Act::Speed(speed) => {
                 self.set_speed(speed)?;

@@ -4,12 +4,13 @@
 use super::{
     AgentLineState, Job, LONGEST_JOB,
     change::{Outcome, Wish},
-    plain,
+    guided, plain,
     server::{Call, Caller, ENDED},
 };
 use crate::{
-    Command, EntryKind, Error, Fields, Group, Hint, JobState, Key, Live, Origin, PathModules, PathOptions, PathStage,
-    Reply, ResultRow, Rule, Selection, Session, ValueKind, WatchInfo, WatchState, Watching,
+    Command, EntryKind, Error, Fields, Group, GuidedRound, Hint, JobState, Key, KeysWork, Live, Origin, PathModules,
+    PathOptions, PathStage, PlayerKey, Reply, ResultRow, Rule, Selection, Session, ValueKind, WatchInfo, WatchState,
+    Watching,
     core::{Compare, Encoding, FloatMatch, Kind, Relation, Value as Found, ValueType},
 };
 use serde_json::{Map, Value, json};
@@ -152,6 +153,7 @@ fn describe(tool: &Tool) -> String {
         Tool::FirstScan(a) => format!("First scan, {}: {}", a.value_type.text(), scan(first_compare(a))),
         Tool::NextScan(a) => format!("Next scan: {}", scan(next_compare(a))),
         Tool::UndoScan(_) => "Undoes the last scan".into(),
+        Tool::SearchWithPlayer(a) => format!("Searches with the player: {}", a.instruction),
         Tool::ScanResults(_) => "Reads the results".into(),
         Tool::FindFluctuating(_) => "Looks for values that change on their own".into(),
         Tool::ShowFluctuating(a) if a.show => "Shows values that change on their own".into(),
@@ -319,7 +321,7 @@ fn outcome(session: &mut Session, state: &JobState) -> Result<Value, Error> {
     Ok(out)
 }
 
-fn status(session: &mut Session) -> Result<Value, Error> {
+fn status(session: &mut Session, client: u32) -> Result<Value, Error> {
     let version = env!("CARGO_PKG_VERSION");
     let Some(status) = get!(session, Command::Status, Reply::Status(status) => status) else {
         let next = "No game is open. Ask the user to choose it in Stopar with Ctrl P.";
@@ -346,6 +348,9 @@ fn status(session: &mut Session) -> Result<Value, Error> {
         "table_entries": entries,
         "searches": (!searches.is_empty()).then_some(searches),
         "speed": (speed.state != crate::SpeedState::Off).then_some(speed.speed),
+        "changes": session.agents.change_mode(client),
+        "player_keys": player_keys(session),
+        "search_with_player_runs": session.agents.guided.is_some(),
         "question_open": session.agents.question.is_some(),
         "last_change": session.agents.last_change.clone(),
     })))
@@ -443,6 +448,34 @@ fn watch(session: &mut Session, info: &WatchInfo, registers: bool) -> Value {
 fn watches(session: &mut Session, id: u32) -> Result<WatchInfo, Error> {
     let all = get!(session, Command::Watches, Reply::Watches(all) => all);
     all.into_iter().find(|w| w.id == id).ok_or_else(|| Error::Agent("there is no search with this number".into()))
+}
+
+fn guided_summary(session: &mut Session, summary: &guided::Summary, keys: Value) -> Result<Value, Error> {
+    let round = |r: &GuidedRound| {
+        let pressed: Vec<String> = r.keys.iter().map(|key| key_name(session, *key)).collect();
+        json!({ "keys": pressed.join(" "), "compared": r.what, "results": r.results })
+    };
+    let rounds: Vec<Value> = summary.rounds.iter().map(round).collect();
+    let mut out = if session.target.is_some() { scan_state(session)? } else { json!({}) };
+    // The rounds say the same.
+    if let Some(out) = out.as_object_mut() {
+        out.remove("steps");
+    }
+    out["ended"] = format!("Because {}.", summary.end.text()).into();
+    out["rounds"] = rounds.into();
+    out["player_keys"] = keys;
+    if let Some((time, read, disk)) = summary.first {
+        let megabytes = |bytes: u64| bytes / 1_000_000;
+        out["first_scan"] = json!({
+            "seconds": (time.as_secs_f64() * 100.).round() / 100.,
+            "memory_mb": megabytes(read),
+            "disk_mb": megabytes(disk),
+        });
+    }
+    if out["results"].as_u64().is_some_and(|n| (1..=FEW).contains(&n)) {
+        out["rows"] = rows(session, 0, FEW as u32)?.into();
+    }
+    Ok(out)
 }
 
 fn table(session: &mut Session, page: &ask::Page) -> Result<Value, Error> {
@@ -618,6 +651,32 @@ fn modules(session: &mut Session, wish: &ask::Modules) -> Result<Value, Error> {
     Ok(json!({ "modules": all.len(), "rows": rows }))
 }
 
+fn no_guided(session: &Session) -> Result<(), Error> {
+    if session.agents.guided.is_none() {
+        return Ok(());
+    }
+    Err(Error::Agent("a search with the player is running. Wait for its end or cancel that call".into()))
+}
+
+fn key_name(session: &Session, key: PlayerKey) -> String {
+    match key {
+        PlayerKey::Changed => session.agents.keys.changed.clone(),
+        PlayerKey::Same => session.agents.keys.same.clone(),
+    }
+}
+
+/// The keys of the player and where they work, for the agent to tell them.
+fn player_keys(session: &Session) -> Value {
+    let keys = &session.agents.keys;
+    let work = match keys.work {
+        KeysWork::InGame => "in the game",
+        KeysWork::OnlyButtons => {
+            "not in this game: the player has to use the buttons in the window of Stopar, or tell you numbers"
+        }
+    };
+    json!({ "it_changed": keys.changed, "nothing_happened": keys.same, "work": work })
+}
+
 struct Tools<'a> {
     caller: &'a Caller,
     call: &'a Call,
@@ -634,7 +693,10 @@ impl Tools<'_> {
 
     fn run(&self, tool: Tool) -> Result<Value, Fail> {
         match tool {
-            Tool::Status(_) => self.with(status),
+            Tool::Status(_) => {
+                let client = self.caller.client();
+                self.with(move |session| status(session, client))
+            }
             Tool::FirstScan(scan) => {
                 let writable = if scan.writable_only { Rule::Only } else { Rule::Any };
                 self.job(Command::FirstScan {
@@ -649,9 +711,11 @@ impl Tools<'_> {
                 self.job(Command::NextScan { compare: next_compare(&scan)?, float_match: FloatMatch::Rounded })
             }
             Tool::UndoScan(_) => {
+                self.caller.with(|session| no_guided(session))??;
                 self.command(Command::UndoScan)?;
                 self.with(scan_state)
             }
+            Tool::SearchWithPlayer(wish) => self.search_with_player(wish),
             Tool::ScanResults(page) => self.with(move |session| {
                 let mut out = scan_state(session)?;
                 out["offset"] = page.offset.into();
@@ -814,6 +878,7 @@ impl Tools<'_> {
     fn job_for(&self, command: Command, time: Duration) -> Result<Value, Fail> {
         let client = self.caller.client();
         let start = move |session: &mut Session| -> Result<u64, Error> {
+            no_guided(session)?;
             session.execute(Origin::Agent, command)?;
             let agents = &mut session.agents;
             agents.next_job += 1;
@@ -947,6 +1012,62 @@ impl Tools<'_> {
             })
         })??;
         self.job(command)
+    }
+
+    /// The player leads the search with two keys. Stopar does the rounds; this only waits for the end.
+    fn search_with_player(&self, wish: ask::SearchWithPlayer) -> Result<Value, Fail> {
+        let instruction = plain(wish.instruction.trim(), 160);
+        if instruction.is_empty() {
+            return Err("Say in `instruction` what the player is to do.".to_owned().into());
+        }
+        let value_type = scan_type(wish.value_type);
+        if matches!(value_type, ValueType::Text { .. } | ValueType::Bytes) {
+            return Err("This works with numbers only.".to_owned().into());
+        }
+        let plan = guided::Plan {
+            instruction,
+            change: match wish.change {
+                ask::Change::Changed => guided::Relation::Changed,
+                ask::Change::Decreased => guided::Relation::Decreased,
+                ask::Change::Increased => guided::Relation::Increased,
+            },
+            value_type,
+            value: wish.value.filter(|v| !v.trim().is_empty()),
+            until: wish.until_results.clamp(1, 100).into(),
+            time: Duration::from_secs(60 * u64::from(wish.minutes.clamp(1, 15))),
+        };
+        let client = self.caller.client();
+        let (sender, answer) = channel();
+        let begin = move |session: &mut Session| -> Result<Value, Error> {
+            session.begin_guided(client, plan, sender)?;
+            Ok(player_keys(session))
+        };
+        let keys = self.caller.with(begin)??;
+        let mut told = Instant::now() - TELL;
+        loop {
+            match answer.recv_timeout(POLL) {
+                Ok(summary) => {
+                    let summary = summary?;
+                    return self.with(move |session| guided_summary(session, &summary, keys));
+                }
+                Err(RecvTimeoutError::Disconnected) => return Err(Fail::Failed(ENDED.into())),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.call.is_cancelled() {
+                self.caller.with(|session| session.end_guided(guided::End::Agent))?;
+                return Err(Fail::Failed("cancelled".into()));
+            }
+            let info = self.caller.with(|session| {
+                session.settle();
+                session.guide();
+                session.agents.guided.as_ref().map(guided::Guided::show)
+            })?;
+            if let Some(info) = info.filter(|_| told.elapsed() >= TELL) {
+                told = Instant::now();
+                let left = info.results.map_or("reading memory".into(), |n| format!("{n} addresses left"));
+                self.call.progress(None, &format!("The player leads the search, round {}: {left}", info.rounds.len()));
+            }
+        }
     }
 
     /// Asks the user and waits for the answer.
