@@ -1,4 +1,4 @@
-//! Value scans, the filter for values that change on their own, and comparison of snapshots.
+//! Value scans, the filter for values that change on their own, comparison of snapshots, and pointer scans.
 //!
 //! Memory comes from a [`Source`], so nothing here knows about processes. The target keeps
 //! running during a scan: what cannot be read is left out and counted in [`Stats`].
@@ -6,6 +6,8 @@
 mod cell;
 mod compare;
 mod engine;
+mod paths;
+mod pointers;
 mod results;
 mod snapshot;
 mod store;
@@ -13,6 +15,8 @@ mod value;
 
 pub use compare::{Compare, FloatMatch};
 pub use engine::{Control, Engine, Query, Region, Stats, merge_regions};
+pub use paths::{MAX_DEPTH, Path, PathSet};
+pub use pointers::{Base, Limited, PathLimit, PathQuery, PointerMap, PointerSize, Reach, follow};
 pub use results::{ResultSet, Row};
 pub use snapshot::{Comparison, Relation, Snapshot};
 pub use store::Disk;

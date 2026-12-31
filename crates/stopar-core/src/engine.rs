@@ -46,9 +46,18 @@ pub struct Control {
     done: AtomicU64,
     total: AtomicU64,
     found: AtomicU64,
+    /// Which part of the whole the running step is, for work that has several.
+    part: Mutex<Option<(f32, f32)>>,
 }
 
 impl Control {
+    /// What runs next moves the progress only between these two values.
+    pub fn part(&self, from: f32, to: f32) {
+        // Emptied first, so that the progress never jumps ahead.
+        self.done.store(0, Relaxed);
+        *self.part.lock().unwrap() = Some((from, to));
+    }
+
     pub fn cancel(&self) {
         *self.cancelled.lock().unwrap() = true;
         self.stop.store(true, Relaxed);
@@ -62,7 +71,21 @@ impl Control {
     /// From 0 to 1.
     pub fn progress(&self) -> f32 {
         let total = self.total.load(Relaxed);
-        if total == 0 { 0.0 } else { (self.done.load(Relaxed) as f32 / total as f32).min(1.0) }
+        let done = if total == 0 { 0.0 } else { (self.done.load(Relaxed) as f32 / total as f32).min(1.0) };
+        let (from, to) = self.part.lock().unwrap().unwrap_or((0.0, 1.0));
+        from + (to - from) * done
+    }
+
+    pub(crate) fn advance(&self, by: u64) {
+        self.done.fetch_add(by, Relaxed);
+    }
+
+    pub(crate) fn reach(&self, done: u64) {
+        self.done.fetch_max(done, Relaxed);
+    }
+
+    pub(crate) fn add_found(&self, count: u64) {
+        self.found.fetch_add(count, Relaxed);
     }
 
     /// Results found so far.
@@ -268,7 +291,7 @@ pub struct Engine {
 /// How often values are checked while watching for changes.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 
-type Output<T> = (Vec<T>, Arc<Vec<Blob>>, Stats);
+pub(crate) type Output<T> = (Vec<T>, Arc<Vec<Blob>>, Stats);
 
 impl Engine {
     pub fn new(disk: Arc<Disk>, threads: usize) -> Self {
