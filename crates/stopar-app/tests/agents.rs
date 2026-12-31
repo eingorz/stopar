@@ -3,6 +3,7 @@
 use serde_json::{Value, json};
 use std::{
     cell::UnsafeCell,
+    collections::HashSet,
     fs,
     io::Write,
     os::unix::net::UnixStream,
@@ -558,17 +559,20 @@ fn damaged_messages_end_the_connection_and_never_the_session() {
     // Many at once: one question is open, the others are refused one by one.
     let cell = Cell::new(30);
     let entry = user.number(cell.addr());
-    let ids: Vec<u32> = (0..50).map(|v| agent.start("set_value", json!({"entry": entry, "value": v}))).collect();
+    let mut waiting: HashSet<u32> =
+        (0..50).map(|v| agent.start("set_value", json!({"entry": entry, "value": v}))).collect();
     let question = user.question(0);
-    let mut refused = 0;
-    while refused < ids.len() - 1 {
-        if let FromWindow::Answer { result, .. } = receive(&mut agent.stream).unwrap() {
-            assert!(result.is_err());
-            refused += 1;
+    // Which of them has got to ask is up to the threads.
+    let mut answers = |agent: &mut Agent, left: usize| {
+        while waiting.len() > left {
+            if let FromWindow::Answer { id, result } = receive(&mut agent.stream).unwrap() {
+                assert!(waiting.remove(&id) && result.is_err());
+            }
         }
-    }
+    };
+    answers(&mut agent, 1);
     user.answer(question.id, false).unwrap();
-    assert!(agent.wait(ids[0]).unwrap().is_err());
+    answers(&mut agent, 0);
     assert_eq!(cell.get(), 30);
 }
 
