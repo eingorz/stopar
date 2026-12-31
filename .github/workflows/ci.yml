@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Format, clippy and native tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Rust and a 64-bit C compiler come with the runner image; nothing else is installed.
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      # Tests that cannot run here (32-bit, Wine, Proton) show up as ignored, each with its reason.
+      - name: cargo test
+        run: |
+          set -o pipefail
+          cargo test --locked 2>&1 | tee test.log
+      - name: List skipped tests
+        if: always()
+        run: |
+          {
+            echo "### Skipped tests"
+            echo '```'
+            grep -E '\.\.\. ignored' test.log || echo "none"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
