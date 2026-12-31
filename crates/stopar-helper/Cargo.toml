@@ -3,6 +3,7 @@ name = "stopar-helper"
 description = "Small process with a narrow protocol: opening memory and ptrace interventions"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

@@ -3,6 +3,7 @@ name = "stopar-target"
 description = "Processes, memory maps, reading and writing, ELF and PE modules, watchpoints"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 

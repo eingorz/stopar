@@ -5,6 +5,8 @@ exclude = ["spikes"]
 
 [workspace.package]
 version = "0.0.0"
+# The version CI uses; older ones are not tested.
+rust-version = "1.101"
 edition = "2024"
 license = "MIT"
 publish = false

@@ -251,7 +251,7 @@ impl Pattern {
         // In UTF-16 only a unit with a zero high byte is an ASCII letter.
         let letter = |i: usize| {
             bytes[i].is_ascii_alphabetic()
-                && (encoding == Encoding::Utf8 || (i % 2 == 0 && bytes.get(i + 1) == Some(&0)))
+                && (encoding == Encoding::Utf8 || (i.is_multiple_of(2) && bytes.get(i + 1) == Some(&0)))
         };
         let mask: Vec<u8> = (0..bytes.len()).map(|i| if ignore_case && letter(i) { 0xdf } else { 0xff }).collect();
         Self::new(bytes, mask)
