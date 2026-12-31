@@ -29,6 +29,7 @@ use stopar_app::{
 /// How often visible values are read.
 const REFRESH: Duration = Duration::from_millis(100);
 const PROCESSES: Duration = Duration::from_secs(2);
+const FOCUS_LOST: Duration = Duration::from_millis(250);
 const NOTICE: Duration = Duration::from_secs(6);
 /// Rows read around the visible ones, so that scrolling does not show empty rows.
 const AROUND: usize = 40;
@@ -120,7 +121,8 @@ pub struct Main {
     pub reveal: Option<Key>,
     /// The scan form gets the focus once the new process is shown.
     pub focus_after: bool,
-    focus_lost: bool,
+    /// What has the focus without being drawn, and since when.
+    focus_lost: Option<(Option<FocusHandle>, Instant)>,
     scale: f32,
     poke: mpsc::Sender<()>,
     save_settings: Option<Task<()>>,
@@ -269,7 +271,7 @@ impl Main {
             before_modal: None,
             reveal: None,
             focus_after: false,
-            focus_lost: false,
+            focus_lost: None,
             scale: 0.,
             poke,
             save_settings: None,
@@ -385,12 +387,18 @@ impl Main {
     /// When the focused element disappears, shortcuts would stop working.
     fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.focus.contains_focused(window, cx) {
-            self.focus_lost = false;
+            self.focus_lost = None;
             return;
         }
         // What was focused a moment ago may not be drawn yet.
-        if !std::mem::replace(&mut self.focus_lost, true) {
-            return;
+        let focused = window.focused(cx);
+        match &self.focus_lost {
+            Some((lost, since)) if *lost == focused && since.elapsed() > FOCUS_LOST => {}
+            Some((lost, _)) if *lost == focused => return,
+            _ => {
+                self.focus_lost = Some((focused, Instant::now()));
+                return;
+            }
         }
         match &self.modal {
             Some(modal) => modal.focus().clone().focus(window, cx),
@@ -799,6 +807,9 @@ impl Main {
             this.subject = None;
             this.remember(&path, info.entries.len(), cx);
             this.say(opened(&info), cx);
+            // Shown at once, so that the list is there to get the focus.
+            this.table = Some(info);
+            this.table_changed();
             this.entries.focus.focus(window, cx);
         });
     }

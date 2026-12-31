@@ -210,6 +210,10 @@ impl Main {
     }
 
     pub fn save_table(&mut self, elsewhere: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !elsewhere && self.table.as_ref().is_none_or(|t| !t.modified) {
+            self.say("There are no changes to save.", cx);
+            return;
+        }
         self.save_then(elsewhere, None, window, cx);
     }
 
