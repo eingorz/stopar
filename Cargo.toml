@@ -12,6 +12,9 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
+# The API changes quickly, so the version is exact. It selects GPUI 0.3.0.
+gpui-kit = "=1.2.0"
 libc = "0.2.192"
 libtest-mimic = "0.8.2"
 lz4_flex = { version = "1.0.1", default-features = false, features = ["std"] }
@@ -35,3 +38,9 @@ opt-level = 2
 
 [profile.dev.package.lz4_flex]
 opt-level = 2
+
+# The window is not usable when its toolkit is built without optimization, and its debug information
+# takes gigabytes.
+[profile.dev.package."*"]
+opt-level = 1
+debug = false

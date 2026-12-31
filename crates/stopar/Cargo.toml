@@ -1,0 +1,22 @@
+[package]
+name = "stopar"
+description = "Memory scanner for single-player games on Linux: the window"
+default-run = "stopar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures.workspace = true
+gpui-kit.workspace = true
+libc.workspace = true
+stopar-app.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+stopar-testprogs.workspace = true

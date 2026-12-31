@@ -1,0 +1,96 @@
+//! The window of Stopar. All logic is in `stopar-app`; this only calls its commands and shows what
+//! they return.
+
+mod actions;
+mod detail;
+mod dialogs;
+mod form;
+mod list;
+mod palette;
+mod picker;
+mod results;
+mod scan;
+mod start;
+mod table;
+mod theme;
+mod title;
+mod widgets;
+mod window;
+
+use gpui_kit::{component::TitleBar, *};
+use std::{path::PathBuf, process::ExitCode};
+use stopar_app::Settings;
+use window::Main;
+
+const HELP: &str = "Usage: stopar [TABLE.CT]\n\nOpens the window of Stopar, optionally with a cheat table.\n";
+
+fn main() -> ExitCode {
+    let mut table = None;
+    for arg in std::env::args_os().skip(1) {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                print!("{HELP}");
+                return ExitCode::SUCCESS;
+            }
+            Some("-V" | "--version") => {
+                println!("stopar {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            Some(option) if option.starts_with('-') => {
+                eprint!("unknown option {option}\n\n{HELP}");
+                return ExitCode::FAILURE;
+            }
+            _ => table = Some(PathBuf::from(arg)),
+        }
+    }
+    // SAFETY: only returns a number.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("Stopar does not run as root. Start it as your user, it asks for a password when a game needs it.");
+        return ExitCode::FAILURE;
+    }
+    let path = Settings::default_path();
+    let (settings, message) = path.as_deref().map(Settings::load).unwrap_or_default();
+    gpui_kit::application().with_assets(theme::Icons).run(move |cx| {
+        gpui_kit::init(cx);
+        theme::apply(cx);
+        actions::bind(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        let bounds = Bounds::centered(None, size(px(settings.window.width), px(settings.window.height)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(if settings.window.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            }),
+            window_min_size: Some(size(px(900.), px(560.))),
+            window_decorations: Some(WindowDecorations::Client),
+            app_id: Some("io.github.eingorz.stopar".into()),
+            ..TitleBar::window_options()
+        };
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                let mut main = Main::new(settings, path, window, cx);
+                if let Some(message) = message {
+                    main.warn(message, cx);
+                }
+                if let Some(table) = table {
+                    main.open_table(table, window, cx);
+                }
+                main
+            })
+        });
+        cx.spawn(async move |cx| {
+            if let Err(e) = opened.await {
+                eprintln!("The window cannot be opened: {e}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+    ExitCode::SUCCESS
+}

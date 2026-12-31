@@ -58,7 +58,7 @@ pub enum Group {
     After,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotInfo {
     pub id: u32,
     pub group: Group,
@@ -73,7 +73,7 @@ pub struct StepInfo {
     pub results: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanInfo {
     pub steps: Vec<StepInfo>,
     /// Results of the last step, including those that change on their own.
@@ -698,12 +698,18 @@ impl Scan {
     }
 
     /// For each address its values in all snapshots.
-    pub fn snapshot_values(&self, addresses: &[u64], kind: Kind) -> Vec<Vec<Option<String>>> {
+    pub fn snapshot_values(&self, addresses: &[(u64, Kind)]) -> Vec<Vec<Option<String>>> {
         let mut out = vec![Vec::new(); addresses.len()];
         for taken in &self.snapshots {
-            for (row, bytes) in out.iter_mut().zip(taken.snapshot.read(addresses, kind.size())) {
-                row.push(bytes.map(|b| kind.decode(&b).to_string()));
+            let mut values = vec![None; addresses.len()];
+            for kind in Kind::ALL {
+                let wanted = || addresses.iter().enumerate().filter(move |(_, (_, k))| *k == kind);
+                let only: Vec<u64> = wanted().map(|(_, (addr, _))| *addr).collect();
+                for ((at, _), bytes) in wanted().zip(taken.snapshot.read(&only, kind.size())) {
+                    values[at] = bytes.map(|b| kind.decode(&b).to_string());
+                }
             }
+            out.iter_mut().zip(values).for_each(|(row, value)| row.push(value));
         }
         out
     }

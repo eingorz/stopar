@@ -156,8 +156,7 @@ pub enum Command {
     },
     /// Values of the addresses in all snapshots, by the order of the snapshots.
     SnapshotValues {
-        addresses: Vec<u64>,
-        kind: Kind,
+        addresses: Vec<(u64, Kind)>,
     },
     /// Values around an address, as several types.
     Inspect {
@@ -278,7 +277,7 @@ pub enum Reply {
     Done,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
     pub process: Arc<Details>,
     pub bits: Bits,
@@ -551,9 +550,7 @@ impl Session {
                 self.scan.filter(&text, static_only);
                 Ok(Reply::Done)
             }
-            Command::SnapshotValues { addresses, kind } => {
-                Ok(Reply::SnapshotValues(self.scan.snapshot_values(&addresses, kind)))
-            }
+            Command::SnapshotValues { addresses } => Ok(Reply::SnapshotValues(self.scan.snapshot_values(&addresses))),
             Command::Inspect { addr, kind } => self.inspect(addr, kind).map(Reply::Inspected),
             Command::Evaluate { fields, parent } => {
                 table::check(&fields)?;
