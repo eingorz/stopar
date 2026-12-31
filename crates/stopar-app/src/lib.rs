@@ -1105,6 +1105,9 @@ impl Session {
         self.settle();
         if origin == Origin::Agent {
             agent::check(&command)?;
+            if agent::edits_table(&command) {
+                self.before_agent_edits()?;
+            }
         }
         if origin == Origin::Lua {
             match self.effect_for(origin, &command) {
@@ -1370,6 +1373,7 @@ impl Session {
             Command::AddScript { parent, description, text } => {
                 let key = self.edit(|t| t.add_script(parent, &description, &text))?;
                 self.trust(origin, key);
+                self.agents.wrote(origin, key);
                 Ok(Reply::Added(vec![key]))
             }
             Command::ReplaceScript { key, old, text } => {
@@ -1411,6 +1415,7 @@ impl Session {
                 let text = text.map_err(Error::NoTemplate)?;
                 let key = self.edit(|t| t.add_script(None, &description, &text))?;
                 self.trust(origin, key);
+                self.agents.wrote(origin, key);
                 Ok(Reply::Added(vec![key]))
             }
             Command::AllowScript { key, text, remember } => {
@@ -1925,7 +1930,10 @@ impl Session {
         let (name, source) = match (key, command) {
             (Owner::Entry(key), _) => {
                 let source = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
-                // The permission for Lua covers what it turns on.
+                // The permission for Lua covers what it turns on, but the user has not seen what an agent has added.
+                if by_lua && self.agents.is_author(key) && !self.is_allowed(&source) {
+                    return Err(Error::NotAllowed);
+                }
                 if !by_lua && seen != Some(source.as_str()) && !self.is_allowed(&source) {
                     let lua = stopar_table::contains_lua(&source);
                     return Err(if lua { Error::LuaNotAllowed } else { Error::NotAllowed });
@@ -2241,6 +2249,18 @@ impl Session {
         }
     }
 
+    /// Lua finds entries by their names, so what an agent puts into the table could lead it elsewhere. The user has
+    /// agreed to Lua of the table as it was.
+    fn before_agent_edits(&mut self) -> Result<(), Error> {
+        if self.lua.is_running() {
+            let why = "Lua of the table is running and could use what you add. Ask the user to stop Lua first";
+            return Err(Error::Agent(why.into()));
+        }
+        self.lua.consented = false;
+        self.lua.covered.clear();
+        Ok(())
+    }
+
     /// Ends Lua and all that it holds in the game. Returns whether it ran.
     fn stop_lua(&mut self) -> bool {
         if !self.lua.end() {
@@ -2270,6 +2290,7 @@ impl Session {
 
     fn forget_lua(&mut self) {
         self.lua.forget();
+        self.agents.forget_scripts();
         if let Some(target) = &self.target {
             // All names are from scripts of the table before, and would lead entries of the new one elsewhere.
             target.places.keep_symbols(|_| false);
@@ -2803,6 +2824,35 @@ mod tests {
         session.run_lua(&question.mark, &question.uses, false, Box::new(|_| {}));
         assert!(session.lua.consented);
         session.lua.pretend(session.lua.shown.clone());
+    }
+
+    #[test]
+    fn agents_gain_nothing_through_lua() {
+        let (mut session, key, question) = session_with_lua("getAddressList()[0].Active = true", "readInteger(1)");
+        agree(&mut session, &question);
+        let text = "[ENABLE]\nnop\n[DISABLE]\n".to_owned();
+        let add = || Command::AddScript { parent: None, description: "A".into(), text: text.clone() };
+        let rename = || Command::RenameEntry { key, description: "B".into() };
+        // While Lua runs, an agent cannot touch the table.
+        for command in [add(), rename(), Command::AddGroup { parent: None, description: "A".into() }] {
+            assert!(matches!(session.execute(Origin::Agent, command), Err(Error::Agent(_))));
+        }
+        assert_eq!(session.table.table.entries().len(), 1);
+        // Later it can, but then the user is asked about Lua once more.
+        session.stop_lua();
+        let Ok(Reply::Added(keys)) = session.execute(Origin::Agent, add()) else { panic!() };
+        assert!(!session.lua.consented && session.lua.covered.is_empty());
+        // Even after that, Lua cannot turn on what the user has not seen.
+        let question = session.lua_question();
+        agree(&mut session, &question);
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let mut uses = session.lua.shown.clone();
+        uses.abilities.insert(Ability::Code, vec!["x".into()]);
+        session.lua.pretend(uses);
+        let on = Command::EnableScript { key: keys[0] };
+        assert!(matches!(session.script_job(Origin::Lua, &on), Err(Error::NotAllowed)));
+        session.execute(Origin::User, Command::AllowScript { key: keys[0], text, remember: false }).unwrap();
+        assert!(session.script_job(Origin::Lua, &on).is_ok());
     }
 
     #[test]

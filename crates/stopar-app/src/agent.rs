@@ -8,11 +8,11 @@ mod tools;
 
 pub use change::AgentChange;
 
-use crate::{Command, Config, Error, scan::Scan, worker::Message};
+use crate::{Command, Config, Error, Key, Origin, scan::Scan, worker::Message};
 use change::Question;
 use server::Server;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
     sync::mpsc::Sender,
     time::{Duration, Instant},
@@ -153,6 +153,20 @@ pub(crate) fn check(command: &Command) -> Result<(), Error> {
     }
 }
 
+pub(crate) fn edits_table(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::AddEntry { .. }
+            | Command::AddAddresses { .. }
+            | Command::AddGroup { .. }
+            | Command::RenameEntry { .. }
+            | Command::AddScript { .. }
+            | Command::CreateScript { .. }
+            | Command::AddPaths { .. }
+            | Command::AddBestPath { .. }
+    )
+}
+
 /// Text from the game or from an agent as one line that shows all it contains, at most `most` characters long.
 pub(crate) fn plain(text: &str, most: usize) -> String {
     let mut out: String =
@@ -253,6 +267,8 @@ pub(crate) struct Agents {
     next_job: u64,
     /// Searches for instructions with the agents that started them.
     watches: Vec<(u32, u32)>,
+    /// Scripts in the table that agents have added.
+    scripts: HashSet<Key>,
 }
 
 impl Agents {
@@ -273,7 +289,26 @@ impl Agents {
             job: None,
             next_job: 0,
             watches: Vec::new(),
+            scripts: HashSet::new(),
         }
+    }
+
+    pub fn wrote(&mut self, origin: Origin, key: Key) {
+        if origin == Origin::Agent {
+            self.scripts.insert(key);
+        } else {
+            // The number of an entry that was undone.
+            self.scripts.remove(&key);
+        }
+    }
+
+    pub fn is_author(&self, key: Key) -> bool {
+        self.scripts.contains(&key)
+    }
+
+    /// Another table is open.
+    pub fn forget_scripts(&mut self) {
+        self.scripts.clear();
     }
 
     pub fn connect(&mut self, queue: Sender<Message>) {
@@ -410,7 +445,7 @@ impl crate::Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Fields, Key, Origin, PathBuf, Reply, Session, ValueKind, core::Kind};
+    use crate::{Fields, PathBuf, Reply, Session, ValueKind, core::Kind};
 
     #[test]
     fn agents_never_do_what_belongs_to_the_user() {
