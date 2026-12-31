@@ -240,6 +240,9 @@ fn either_side_can_end_at_any_time() {
         }
         until("its end", || mcp.child.try_wait().unwrap().is_some());
         until("the question goes away", || info(&worker).question.is_none() && info(&worker).clients.is_empty());
+        // Otherwise there is a pause after a question that nobody has answered.
+        ask(&worker, Do::AllowAgents { on: false });
+        ask(&worker, Do::AllowAgents { on: true });
     }
     let mut mcp = Mcp::with_handshake(&runtime);
     let ended = |mcp: &mut Mcp, id| {
