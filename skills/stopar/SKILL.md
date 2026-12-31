@@ -16,6 +16,8 @@ Begin with `status`. If it reports no access or no game, tell the person what it
 2. Ask them to change it in the game, for example to shoot, and to tell you the new number. `next_scan`, `exact`.
 3. Repeat until fewer than ten results are left. Three to five rounds are usual.
 
+If Stopar says that something would delete results of the person, ask them to press "New scan" themselves.
+
 One step at a time: ask, wait for the answer, scan. Never guess a number they have not told you.
 
 | Situation | What to do |
@@ -45,8 +47,9 @@ switch windows.
 
 - Refused: do not repeat it. Ask what they would like instead.
 - No answer: ask in the chat whether they are ready, then try once more.
-- Asked again: the value has changed meanwhile, which is normal. A value that changes several times a second cannot be
-  changed this way; the person can freeze it in the window themselves (`Space` in the table).
+- A value that changes all the time, such as a timer, is no problem: the person agrees to the new value, whatever is
+  there at that moment. Stopar asks again only when the address, the type, a script or bytes to replace have changed.
+- Do not cancel a question. After one that nobody has answered, Stopar waits before it asks again.
 
 Change numbers a little at first. Zero, negative and huge ones can crash a game.
 

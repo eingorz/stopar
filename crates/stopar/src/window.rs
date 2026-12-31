@@ -1119,6 +1119,7 @@ impl Render for Main {
             // Not a shortcut, because it would take Enter from focused buttons.
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 this.lua_key(&event.keystroke, window);
+                this.scroll_change(&event.keystroke.key, cx);
                 if event.keystroke.key == "enter" && this.focus.is_focused(window) {
                     this.confirm(&Confirm, window, cx);
                 }

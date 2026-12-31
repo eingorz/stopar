@@ -93,7 +93,7 @@ tools! {
         "Remembers all writable memory in the group before or after an action of the player.";
     "compare_snapshots" CompareSnapshots(CompareSnapshots) Shares
         "Finds values that are the same within both groups of snapshots and differ between them. Replaces the results.";
-    "remove_snapshot" RemoveSnapshot(SnapshotId) Shares "Deletes a snapshot. The numbers are in `status`.";
+    "remove_snapshot" RemoveSnapshot(SnapshotId) Shares "Deletes a snapshot that an agent has taken. The numbers are in `status`.";
     "wait_job" WaitJob(Seconds) Reads "Waits for the running scan and tells how far it is or how it ended.";
     "cancel_job" CancelJob(Nothing) Shares "Stops a scan started by you. Earlier results stay.";
 
@@ -122,7 +122,7 @@ tools! {
     "list_table" ListTable(Page) Reads "Entries of the address table with their values. `entry` is the number for others.";
     "add_address" AddAddress(AddAddress) Shares "Adds an address or a pointer to the address table.";
     "add_group" AddGroup(AddGroup) Shares "Adds a group to the address table.";
-    "rename_entry" RenameEntry(RenameEntry) Shares "Changes the description of an entry.";
+    "rename_entry" RenameEntry(RenameEntry) Shares "Changes the description of an entry that you have added.";
     "show_script" ShowScript(ShowScript) Reads "Text of an Auto Assembler script from the table, up to 200 lines at once.";
     "check_script" CheckScript(ScriptText) Reads
         "Looks for mistakes in an Auto Assembler script. It is not run and nothing changes.";

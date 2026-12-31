@@ -53,6 +53,16 @@ pub struct ChangeForm {
 }
 
 impl AgentPane {
+    /// Whether the user can agree to a question now, and whether the time to read it begins. `hidden` is how much of it
+    /// lies below what is in sight, once that is known. Its end has to be in sight at least once.
+    fn may_agree(&mut self, id: u32, hidden: Option<f32>, active: bool, now: Instant) -> (bool, bool) {
+        if active && hidden.is_some_and(|hidden| hidden < 2.) {
+            self.read = id;
+        }
+        let (long_enough, begins) = self.shown.at(id, !active, now);
+        (long_enough && self.read == id, begins)
+    }
+
     /// The window has become active or is not any more. A click that does so must not agree to anything.
     pub fn look_again(&mut self) {
         self.shown = FirstLook::default();
@@ -256,10 +266,7 @@ impl Main {
         let text = form.scroll.0.borrow().base_handle.clone();
         // Not known until it is drawn for the first time.
         let hidden = below(if is_script { &text } else { &form.facts });
-        if hidden.is_some_and(|hidden| hidden < 2.) {
-            self.agents.read = id;
-        }
-        let (long_enough, begins) = self.agents.shown.at(id, !window.is_window_active(), Instant::now());
+        let (can_agree, begins) = self.agents.may_agree(id, hidden, window.is_window_active(), Instant::now());
         if begins {
             cx.spawn(async move |this, cx| {
                 for _ in 0..2 {
@@ -271,11 +278,34 @@ impl Main {
             .detach();
         }
         let line = if is_script { SCRIPT_LINE } else { FACT_LINE };
-        let more = hidden.filter(|_| self.agents.read != id).map(|hidden| {
+        let scrolls = f32::from(if is_script { &text } else { &form.facts }.max_offset().y) > 2.;
+        let more = hidden.filter(|_| scrolls).map(|hidden| {
+            if self.agents.read == id {
+                // Its line stays, so that the buttons do not move under the pointer.
+                return "This is all of it.".into();
+            }
             let lines = (hidden / line).ceil().max(1.) as usize;
-            format!("{} more below, scroll to the end to allow it", count(lines, "line")).into()
+            format!("{} below, scroll to the end to allow it", count(lines, "more line")).into()
         });
-        (long_enough && self.agents.read == id, more)
+        (can_agree, more)
+    }
+
+    /// Keys that scroll the question of an agent, wherever the focus is.
+    pub fn scroll_change(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(Modal::Change(form)) = &self.modal else { return };
+        let by = match key {
+            "down" => -SCRIPT_LINE,
+            "up" => SCRIPT_LINE,
+            "pagedown" => -5. * SCRIPT_LINE,
+            "pageup" => 5. * SCRIPT_LINE,
+            _ => return,
+        };
+        let script = form.scroll.0.borrow().base_handle.clone();
+        for scroll in [&form.facts, &script] {
+            let to = (scroll.offset().y + px(by)).clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(point(scroll.offset().x, to));
+        }
+        cx.notify();
     }
 
     pub fn answer_change(&mut self, allow: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -303,7 +333,9 @@ impl Main {
                 }
                 _ => {
                     self.close_modal(window, cx);
-                    self.say("The agent does not wait for an answer any more. Nothing has changed.", cx);
+                    if self.agents.info.on {
+                        self.say("The agent does not wait for an answer any more. Nothing has changed.", cx);
+                    }
                 }
             }
             return true;
@@ -524,36 +556,21 @@ impl Main {
         let reason = text_input(&form.reason, "Reason for refusing", false, window, cx);
         column()
             .key_context("Form")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let Some(Modal::Change(form)) = &this.modal else { return };
-                let by = match event.keystroke.key.as_str() {
-                    "down" => -SCRIPT_LINE,
-                    "up" => SCRIPT_LINE,
-                    "pagedown" => -5. * SCRIPT_LINE,
-                    "pageup" => 5. * SCRIPT_LINE,
-                    _ => return,
-                };
-                let script = form.scroll.0.borrow().base_handle.clone();
-                for scroll in [&form.facts, &script] {
-                    let to = (scroll.offset().y + px(by)).clamp(-scroll.max_offset().y, px(0.));
-                    scroll.set_offset(point(scroll.offset().x, to));
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }))
             .w(px(if is_script { 820. } else { 540. }))
             .child(Self::head(head, Some(time)))
             .child(facts)
             .children(script)
-            .children(more.map(|text| {
+            .children(more.map(|text: SharedString| {
+                let read = self.agents.read == form.question.id;
+                let (name, color) = if read { ("check", TEXT_3) } else { ("chevron-down", CHANGED) };
                 row()
                     .px(px(14.))
                     .py(px(4.))
                     .gap(px(8.))
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .text_color(rgb(CHANGED))
-                    .child(icon("chevron-down").text_color(rgb(CHANGED)))
+                    .text_color(rgb(color))
+                    .child(icon(name).text_color(rgb(color)))
                     .child(text)
             }))
             .children(note.map(|note| note.pt(px(10.))))
@@ -585,7 +602,8 @@ impl Main {
 
 #[cfg(test)]
 mod tests {
-    use super::{facts, heading, hex_lines, quoted, shortened, visible};
+    use super::{AgentPane, facts, heading, hex_lines, quoted, shortened, visible};
+    use std::time::{Duration, Instant};
     use stopar_app::{AgentChange, AgentQuestion};
 
     #[test]
@@ -600,6 +618,28 @@ mod tests {
         assert_ne!(quoted("a\nb\u{301}", "String[9]"), quoted("a\\nb\u{301}", "String[9]"));
         assert_eq!(quoted("C:\\dir", "String[9]"), ["“C:\\dir”"]);
         assert_eq!(hex_lines(&[0xab; 17]).len(), 2);
+    }
+
+    #[test]
+    fn agreeing_needs_an_active_window_and_the_end_of_the_question() {
+        let mut pane = AgentPane::default();
+        let begin = Instant::now();
+        let after = |ms| begin + Duration::from_millis(ms);
+        // Not drawn yet, and then with lines out of sight.
+        assert_eq!(pane.may_agree(1, None, true, begin), (false, true));
+        assert_eq!(pane.may_agree(1, Some(300.), true, after(5000)), (false, false));
+        // Its end was in sight, and it may be scrolled back.
+        assert_eq!(pane.may_agree(1, Some(0.), true, after(5100)), (true, false));
+        assert_eq!(pane.may_agree(1, Some(300.), true, after(5200)), (true, false));
+        // The user goes to the game. The click that brings the window back comes too early.
+        assert_eq!(pane.may_agree(1, Some(0.), false, after(9000)), (false, false));
+        pane.look_again();
+        assert_eq!(pane.may_agree(1, Some(0.), true, after(20_000)), (false, true));
+        assert_eq!(pane.may_agree(1, Some(0.), true, after(20_900)), (false, false));
+        assert_eq!(pane.may_agree(1, Some(0.), true, after(21_000)), (true, false));
+        // Another question begins again with both.
+        assert_eq!(pane.may_agree(2, Some(300.), true, after(30_000)), (false, true));
+        assert_eq!(pane.may_agree(2, Some(300.), true, after(40_000)), (false, false));
     }
 
     fn question(change: AgentChange) -> AgentQuestion {
