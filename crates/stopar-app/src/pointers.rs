@@ -54,11 +54,14 @@ pub struct PathOptions {
     /// Also look for offsets down to `-max_offset`.
     pub negative: bool,
     pub modules: PathModules,
+    /// The last offset, known from an instruction that works with the value. It may be larger than `max_offset`.
+    #[serde(default)]
+    pub last: Option<i32>,
 }
 
 impl Default for PathOptions {
     fn default() -> Self {
-        Self { depth: 5, max_offset: 0x1000, negative: false, modules: PathModules::Main }
+        Self { depth: 5, max_offset: 0x1000, negative: false, modules: PathModules::Main, last: None }
     }
 }
 
@@ -70,6 +73,7 @@ impl PathOptions {
             max_offset: self.max_offset.saturating_mul(2).min(0x1_0000),
             negative: true,
             modules: PathModules::All,
+            last: self.last,
         }
     }
 
@@ -78,8 +82,8 @@ impl PathOptions {
     }
 
     /// What an automatic search tries, one after another.
-    fn automatic() -> Vec<Self> {
-        let main = |depth, max_offset| Self { depth, max_offset, ..Self::default() };
+    fn automatic(last: Option<i32>) -> Vec<Self> {
+        let main = |depth, max_offset| Self { depth, max_offset, last, ..Self::default() };
         vec![
             main(3, 0x400),
             main(4, 0x800),
@@ -544,7 +548,9 @@ impl Pointers {
         }
     }
 
-    /// Looks for paths to `addr`. Without options, Stopar tries longer and longer ones.
+    /// Looks for paths to `addr`. Without options, Stopar tries longer and longer ones, all with the last
+    /// offset if it is given.
+    #[allow(clippy::too_many_arguments)]
     pub fn find(
         &self,
         game: &Game,
@@ -553,6 +559,7 @@ impl Pointers {
         kind: ValueKind,
         name: String,
         options: Option<PathOptions>,
+        last: Option<i32>,
     ) -> Result<(), Error> {
         // Modules may have been loaded since the game was attached.
         game.places.reload();
@@ -561,9 +568,11 @@ impl Pointers {
         }
         let automatic = options.is_none();
         let attempts = match options {
-            Some(options) => vec![options],
-            None => PathOptions::automatic(),
+            Some(options) => vec![PathOptions { last: last.or(options.last), ..options }],
+            None => PathOptions::automatic(last),
         };
+        // Where the object starts that the value is in.
+        let object = attempts[0].last.map(|last| addr.wrapping_sub(i64::from(last) as u64));
         let bad = |o: &PathOptions| !(1..=MAX_DEPTH).contains(&o.depth) || o.max_offset > Reach::MAX;
         if attempts.iter().any(bad) {
             return Err(Error::BadPathOptions);
@@ -613,7 +622,9 @@ impl Pointers {
         let (dir, max_paths, memory) = (self.dir.clone(), self.max_paths, self.memory.min(free));
         scan.start_paths(game.memory, move |engine, live, control| {
             let start = std::time::Instant::now();
-            let leads_to = [&regions[..], &[Region { start: addr, end: addr.saturating_add(1) }]].concat();
+            let place = |addr: u64| Region { start: addr, end: addr.saturating_add(1) };
+            let leads_to: Vec<Region> =
+                regions.iter().copied().chain([Some(addr), object].into_iter().flatten().map(place)).collect();
             // Reading the memory takes most of the time.
             const MAPPED: f32 = 0.6;
             control.part(0., MAPPED);
@@ -628,6 +639,7 @@ impl Pointers {
                     bases: &bases,
                     depth: options.depth,
                     reach: options.reach(),
+                    last: options.last,
                     max_paths,
                     memory,
                 };

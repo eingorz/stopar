@@ -107,7 +107,7 @@ pub fn last_after_restarts(kind: Kind) -> Outcome {
     }
 
     let world = u.rig.addr("world");
-    let find = |addr, options| Command::FindPaths { addr, kind: FLOAT, name: "Health".into(), options };
+    let find = |addr, options| Command::FindPaths { addr, kind: FLOAT, name: "Health".into(), options, last: None };
     let result = u.session.execute(Origin::User, find(world, None));
     ensure!(matches!(result, Err(Error::Static { .. })), "an address in a module needs no pointer: {result:?}");
     let health = u.rig.addr("player_health");

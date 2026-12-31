@@ -117,7 +117,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         let first = Target::start()?;
         bench.run(Command::Attach { pid: first.child.id() as i32 })?;
         for (i, (_, options)) in scenarios.iter().enumerate() {
-            let find = Command::FindPaths { addr: first.object, kind, name: "Value".into(), options: options.clone() };
+            let find = Command::FindPaths {
+                addr: first.object,
+                kind,
+                name: "Value".into(),
+                options: options.clone(),
+                last: None,
+            };
             // Paths from before would count as used space.
             bench.run(Command::ForgetPaths)?;
             let (sample, summary) = bench.step(find)?;

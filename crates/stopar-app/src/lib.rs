@@ -232,6 +232,8 @@ pub enum Command {
         /// What the value is, for example the name of its entry.
         name: String,
         options: Option<PathOptions>,
+        /// The last offset, from [`Hit::offset`] of an instruction that works with the value.
+        last: Option<i32>,
     },
     /// After a restart of the game: keeps paths that lead to the new address of the value. If none does,
     /// nothing changes and [`PathsInfo::missed`] is set.
@@ -770,10 +772,10 @@ impl Session {
                 rows.iter_mut().for_each(|row| row.paths = self.pointers.leading_to(row.addr));
                 Ok(Reply::Results(rows))
             }
-            Command::FindPaths { addr, kind, name, options } => {
+            Command::FindPaths { addr, kind, name, options, last } => {
                 self.scan.idle()?;
                 let target = self.target.as_ref().ok_or(Error::NotAttached)?;
-                done(self.pointers.find(&target.game(), &mut self.scan, addr, kind, name, options))
+                done(self.pointers.find(&target.game(), &mut self.scan, addr, kind, name, options, last))
             }
             Command::ComparePaths { addr } => {
                 self.scan.idle()?;

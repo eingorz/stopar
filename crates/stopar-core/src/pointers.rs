@@ -110,6 +110,8 @@ pub struct PathQuery<'a> {
     /// Most pointers a path may follow, at most [`MAX_DEPTH`].
     pub depth: usize,
     pub reach: Reach,
+    /// The last offset, when it is known. It may be larger than `reach`.
+    pub last: Option<i32>,
     pub max_paths: u64,
     /// Most RAM for places on the way, in bytes.
     pub memory: u64,
@@ -378,7 +380,13 @@ impl Engine {
         self.begin(control, 2 * depth * PART as usize);
         let max_nodes = (query.memory / NODE) as usize;
         let mut nodes = Nodes::default();
-        let mut windows = Windows::new([query.target].into_iter(), reach);
+        let mut windows = match query.last {
+            None => Windows::new([query.target].into_iter(), reach),
+            Some(last) => {
+                let object = query.target.wrapping_sub(i64::from(last) as u64);
+                Windows::new([object].into_iter(), Reach { ahead: 0, behind: 0 })
+            }
+        };
         let mut limit = None;
         let mut complete = depth;
         for step in 1..=depth {

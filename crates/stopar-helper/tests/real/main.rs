@@ -16,6 +16,7 @@ use std::{
     process::{Command, ExitCode, Stdio},
     thread,
 };
+use stopar_target::watch;
 
 type Check = fn(Kind) -> Result<(), Failed>;
 
@@ -52,9 +53,7 @@ fn trials() -> Vec<Trial> {
     let namespace =
         || Command::new("unshare").args(["--user", "--map-current-user", "true"]).stderr(Stdio::null()).status();
     let unshare = (!namespace().is_ok_and(|s| s.success())).then(|| "user namespaces are not available".to_owned());
-    let paranoid = fs::read_to_string("/proc/sys/kernel/perf_event_paranoid").unwrap_or_default();
-    let perf = paranoid.trim().parse().is_ok_and(|level: i32| level > 2);
-    let perf = perf.then(|| format!("perf_event_paranoid={} forbids watchpoints", paranoid.trim()));
+    let perf = watch::check().err().map(|e| format!("no watchpoints: {e}"));
     let password = env::var_os("STOPAR_TEST_PKEXEC").is_none();
     let password = password.then(|| "needs a password, STOPAR_TEST_PKEXEC=1".to_owned());
 

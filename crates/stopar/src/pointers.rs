@@ -272,7 +272,7 @@ impl Main {
         self.paths.restarting = false;
         self.paths.wanted = Some(wanted);
         self.focus.focus(window, cx);
-        self.run(Command::FindPaths { addr, kind, name, options }, window, cx, |this, _, _, cx| {
+        self.run(Command::FindPaths { addr, kind, name, options, last: None }, window, cx, |this, _, _, cx| {
             this.paths_job = true;
             this.paths.form = false;
             this.reset_path_filter(cx);

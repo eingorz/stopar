@@ -129,7 +129,7 @@ fn engine(threads: usize) -> Engine {
 }
 
 fn query(bases: &[Base], target: u64, depth: usize, reach: Reach) -> PathQuery<'_> {
-    PathQuery { target, bases, depth, reach, max_paths: u64::MAX, memory: 1 << 30 }
+    PathQuery { target, bases, depth, reach, last: None, max_paths: u64::MAX, memory: 1 << 30 }
 }
 
 fn all(set: &PathSet) -> Vec<Path> {
@@ -187,6 +187,35 @@ fn finds_the_same_paths_as_the_reference() {
         deep += found.iter().filter(|p| p.offsets.len() >= 4).count();
     }
     assert!(total > 5000 && negative > 500 && deep > 1000, "too little was tested: {total}, {negative}, {deep}");
+}
+
+/// With the last offset known, exactly the paths that end with it are left, even when it is larger than the
+/// others may be.
+#[test]
+fn a_known_last_offset_leaves_only_paths_with_it() {
+    let (mut total, mut far) = (0, 0);
+    for seed in 1000..1200 {
+        let mut random = Random(seed);
+        let size = random.pick(&[PointerSize::Four, PointerSize::Eight]);
+        let case = case(&mut random, size);
+        let bases = bases(&[(GAME, 2), (LIBRARY, 1)]);
+        let (reach, wide) = (Reach { ahead: 16, behind: 0 }, Reach { ahead: 48, behind: 16 });
+        let depth = 1 + random.below(4);
+        let everything = reference(&case, &bases, depth, wide);
+        for last in everything.iter().map(|p| *p.offsets.last().unwrap()).collect::<BTreeSet<_>>() {
+            let query = PathQuery { last: Some(last), ..query(&bases, case.target, depth, reach) };
+            let found: BTreeSet<Path> = all(&find(&engine(4), &case, &query, wide)).into_iter().collect();
+            let fits = |p: &&Path| {
+                let (end, others) = p.offsets.split_last().unwrap();
+                *end == last && others.iter().all(|o| (0..=16).contains(o))
+            };
+            let expected: BTreeSet<Path> = everything.iter().filter(fits).cloned().collect();
+            assert!(found == expected, "seed {seed}, {last}: {} paths, not {}", found.len(), expected.len());
+            total += found.len();
+            far += if (0..=16).contains(&last) { 0 } else { found.len() };
+        }
+    }
+    assert!(total > 1000 && far > 300, "too little was tested: {total}, {far}");
 }
 
 const DEEP: usize = 9;
