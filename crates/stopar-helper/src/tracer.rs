@@ -368,8 +368,14 @@ impl Stopped {
                     _ => return fail(FailKind::Busy, format!("thread {tid} is inside the patched bytes")),
                 }
             }
-            if search.thread(mem, maps, &regs) != Leads::Nowhere {
-                return fail(FailKind::Busy, format!("thread {tid} may return into the patched bytes"));
+            match search.thread(mem, maps, &regs) {
+                Leads::Nowhere => {}
+                Leads::Inside => {
+                    return fail(FailKind::Busy, format!("thread {tid} will return into the patched bytes"));
+                }
+                Leads::Unknown => {
+                    return fail(FailKind::Busy, format!("the stacks of thread {tid} could not be searched"));
+                }
             }
         }
         if !journal.add(&new) {

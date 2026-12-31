@@ -87,6 +87,11 @@ pub enum Leads {
     Unknown,
 }
 
+/// Where the first whole address on a stack begins. Below it lies what is no longer in use.
+fn top(at: u64, wide: bool) -> u64 {
+    at & if wide { !7 } else { !3 }
+}
+
 impl Search {
     /// Longer than this, the game must not stand still because of it. Mostly it takes far less than a millisecond;
     /// this is enough for more than a hundred megabytes.
@@ -160,7 +165,7 @@ impl Search {
     /// Searches a stack whose end is not known: other stacks may lie behind it in the same mapping, with a page in
     /// between that cannot be read, which the map does not show.
     fn up_to_guard(&self, mem: &Memory, range: Range<u64>, wide: bool) -> Leads {
-        let first = range.start & !7;
+        let first = top(range.start, wide);
         let mut at = first;
         let mut block = [0; BLOCK as usize];
         while at < range.end {
@@ -184,7 +189,7 @@ impl Search {
     /// Searches a stack from its end, where the oldest calls are. `exact` says that all of the range is in use;
     /// otherwise its start is a guess and memory that cannot be read there is its unused part.
     fn stack(&self, mem: &Memory, range: Range<u64>, wide: bool, exact: bool) -> Leads {
-        let start = range.start & !7;
+        let start = top(range.start, wide);
         let mut end = range.end;
         let mut block = [0; BLOCK as usize];
         while end > start {
@@ -305,6 +310,22 @@ mod tests {
         assert_eq!(leads(&[code.clone(), far.clone()]), Leads::Inside, "a range above 4 GB hides the other one");
         assert_eq!(leads(&[far.clone(), 0x50_0000..0x50_1000]), Leads::Nowhere);
         assert_eq!(leads(&[far.clone(), far.start + 0x5000..far.end + 0x5000]), Leads::Nowhere);
+    }
+
+    #[test]
+    fn what_lies_below_the_top_of_a_stack_does_not_count() {
+        let mem = Memory::open(std::process::id() as i32).unwrap();
+        let search = Search::new(std::slice::from_ref(&(0x95_1009..0x95_100e)));
+        let used = stack(0x2000, 0x2000);
+        // The upper half of the first address is in use, the lower one is left from before.
+        let at = used.start + 0x1000;
+        put(at, 0x95_100a);
+        for exact in [false, true] {
+            assert_eq!(search.stack(&mem, at + 4..used.end, false, exact), Leads::Nowhere);
+            assert_eq!(search.stack(&mem, at..used.end, false, exact), Leads::Inside);
+        }
+        assert_eq!(search.up_to_guard(&mem, at + 4..used.end, false), Leads::Nowhere);
+        assert_eq!(search.up_to_guard(&mem, at..used.end, false), Leads::Inside);
     }
 
     fn stack_of(size: usize) -> Range<u64> {
