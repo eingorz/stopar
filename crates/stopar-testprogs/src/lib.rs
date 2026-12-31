@@ -1,4 +1,7 @@
-//! Test programs built in `build.rs`: the path, or the reason why the program is missing.
+//! Test programs built in `build.rs`: the path, or the reason why the program is missing. Also the
+//! directory for temporary data of tests, see [`run`].
+
+pub mod run;
 
 pub type Program = Result<&'static str, &'static str>;
 

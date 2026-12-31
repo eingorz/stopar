@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     sync::{Arc, RwLock, atomic::AtomicU32, atomic::Ordering::Relaxed},
     time::Duration,
 };
@@ -306,7 +305,7 @@ impl Reference {
 fn engine(name: &str) -> Engine {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = format!("{name}-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
-    Engine::new(Arc::new(Disk::new(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(dir), 1 << 30)), 4)
+    Engine::new(Arc::new(Disk::new(stopar_testprogs::run::dir().join(dir), 1 << 30)), 4)
 }
 
 fn first(engine: &Engine, fake: &Fake, ty: ValueType, step: Option<usize>, c: &Compare) -> (ResultSet, Stats) {

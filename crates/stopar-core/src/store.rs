@@ -190,7 +190,7 @@ mod tests {
     use super::*;
 
     fn disk(limit: u64) -> Arc<Disk> {
-        Arc::new(Disk::new(std::env::temp_dir().join(format!("stopar-store-{}-{limit}", process::id())), limit))
+        Arc::new(Disk::new(stopar_testprogs::run::dir().join(format!("store-{limit}")), limit))
     }
 
     #[test]

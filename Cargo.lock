@@ -247,6 +247,7 @@ dependencies = [
  "lz4_flex",
  "memchr",
  "memmap2",
+ "stopar-testprogs",
 ]
 
 [[package]]
