@@ -20,12 +20,12 @@ use stopar_app::{
 };
 use stopar_target::Memory;
 
-const FLOAT: ValueKind = ValueKind::Number(Number::Float);
+pub const FLOAT: ValueKind = ValueKind::Number(Number::Float);
 const INT: ValueKind = ValueKind::Number(Number::Bytes4);
 
-struct User {
-    rig: Rig,
-    session: Session,
+pub struct User {
+    pub rig: Rig,
+    pub session: Session,
 }
 
 macro_rules! ask {
@@ -38,34 +38,40 @@ macro_rules! ask {
         }
     }};
 }
+pub(crate) use ask;
 
-fn config(dir: &str) -> Config {
-    let scratch = tmp().join(dir).join("scan");
-    Config { scratch, disk_limit: 8 << 30, threads: 2, helper: HELPER.into(), ..Config::default() }
+pub fn config(dir: &str) -> Config {
+    let (scratch, paths) = (tmp().join(dir).join("scan"), tmp().join(dir).join("paths"));
+    Config { scratch, paths, disk_limit: 8 << 30, threads: 2, helper: HELPER.into(), ..Config::default() }
 }
 
 impl User {
     fn start(kind: Kind) -> Result<Self, Failed> {
-        let rig = Rig::start(kind, Via::Test, Options { args: &[], ..Default::default() });
-        let mut session = Session::new(config(&rig.id));
+        Self::start_with(kind, &[], None)
+    }
+
+    /// `config` is needed where something has to stay for the next start.
+    pub fn start_with(kind: Kind, args: &[&str], given: Option<Config>) -> Result<Self, Failed> {
+        let rig = Rig::start(kind, Via::Test, Options { args, ..Default::default() });
+        let mut session = Session::new(given.unwrap_or_else(|| config(&rig.id)));
         session.execute(Origin::User, Command::Attach { pid: rig.pid })?;
         Ok(Self { rig, session })
     }
 
-    fn run(&mut self, command: Command) -> Outcome {
+    pub fn run(&mut self, command: Command) -> Outcome {
         ask!(self, command, _ => Ok(()))
     }
 
-    fn scan(&mut self, command: Command) -> Outcome {
+    pub fn scan(&mut self, command: Command) -> Outcome {
         self.run(command)?;
         ask!(self, Command::WaitJob { time: Duration::from_secs(60) }, Reply::Job(JobState::Finished(_)) => Ok(()))
     }
 
-    fn info(&mut self) -> Result<ScanInfo, Failed> {
+    pub fn info(&mut self) -> Result<ScanInfo, Failed> {
         ask!(self, Command::ScanInfo, Reply::Scan(info) => Ok(info))
     }
 
-    fn rows(&mut self, limit: usize) -> Result<Vec<ResultRow>, Failed> {
+    pub fn rows(&mut self, limit: usize) -> Result<Vec<ResultRow>, Failed> {
         ask!(self, Command::Results { offset: 0, limit }, Reply::Results(rows) => Ok(rows))
     }
 
@@ -86,17 +92,17 @@ impl User {
         ask!(self, Command::TableInfo, Reply::Table(info) => Ok(info))
     }
 
-    fn entry(&mut self, description: &str) -> Result<Entry, Failed> {
+    pub fn entry(&mut self, description: &str) -> Result<Entry, Failed> {
         let entries = self.table()?.entries;
         Ok(entries.iter().find(|e| e.description == description).ok_or(format!("no {description}"))?.clone())
     }
 
-    fn value(&mut self, key: Key) -> Result<EntryValue, Failed> {
+    pub fn value(&mut self, key: Key) -> Result<EntryValue, Failed> {
         let values = ask!(self, Command::EntryValues { keys: vec![key] }, Reply::Values(values) => values);
         Ok(values.into_iter().next().ok_or("no value")?)
     }
 
-    fn text(&mut self, key: Key) -> Result<String, Failed> {
+    pub fn text(&mut self, key: Key) -> Result<String, Failed> {
         match self.value(key)?.live {
             Live::Value { text, .. } => Ok(text),
             other => Err(format!("{other:?}").into()),
@@ -117,7 +123,7 @@ impl User {
     }
 
     /// The program takes 13 from `health` and `health_int`.
-    fn hit(&mut self) -> Outcome {
+    pub fn hit(&mut self) -> Outcome {
         let mem = &self.rig.mem;
         let done = mem.read_u32(self.rig.addr("actions"))?;
         self.rig.act(1);

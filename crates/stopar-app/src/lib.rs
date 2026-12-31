@@ -6,6 +6,7 @@
 
 mod freeze;
 mod places;
+mod pointers;
 mod scan;
 mod selection;
 pub mod settings;
@@ -13,6 +14,7 @@ mod table;
 mod worker;
 
 pub use places::Place;
+pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, PathsInfo, Suggestion};
 pub use scan::{Config, FilterInfo, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
 pub use selection::{Rule, Selection};
 pub use settings::Settings;
@@ -24,6 +26,7 @@ pub use worker::Worker;
 
 use freeze::Freezer;
 use places::Places;
+use pointers::{Game, Pointers};
 use scan::Scan;
 use std::{
     fmt,
@@ -221,6 +224,49 @@ pub enum Command {
         key: Key,
         on: bool,
     },
+    /// Finds pointer paths to an address, which stay valid after a restart of the game. Without options,
+    /// Stopar chooses them. Replaces earlier paths for the same program.
+    FindPaths {
+        addr: u64,
+        kind: ValueKind,
+        /// What the value is, for example the name of its entry.
+        name: String,
+        options: Option<PathOptions>,
+    },
+    /// After a restart of the game: keeps paths that lead to the new address of the value. If none does,
+    /// nothing changes and [`PathsInfo::missed`] is set.
+    ComparePaths {
+        addr: u64,
+    },
+    /// Brings back the paths before the last comparison.
+    UndoComparePaths,
+    /// Deletes the paths of this program, also from the disk.
+    ForgetPaths,
+    /// State of the search for paths, `None` when there is none for this program.
+    PathsInfo,
+    /// Paths with where they lead now: first those that survived most restarts, then the shortest.
+    Paths {
+        offset: u64,
+        limit: usize,
+    },
+    /// Shows only paths with the text in the module and its offset or as one of the offsets, and with at most
+    /// `up_to` offsets; `removed` adds those that did not survive a restart.
+    FilterPaths {
+        text: String,
+        up_to: Option<usize>,
+        removed: bool,
+    },
+    /// Adds shown paths to the table.
+    AddPaths {
+        parent: Option<Key>,
+        offset: u64,
+        limit: usize,
+    },
+    /// Running processes of a program, to attach to it when it is started again.
+    FindProgram {
+        program: String,
+        file: String,
+    },
     JobStatus,
     /// Waits for the running job, at most for `time`.
     WaitJob {
@@ -270,6 +316,8 @@ pub enum Reply {
     Inspected(Inspected),
     /// Address and the value there, or `None` if it cannot be read.
     Evaluated(u64, Option<String>),
+    Paths(Option<Box<PathsInfo>>),
+    PathRows(Vec<PathRow>),
     Table(TableInfo),
     Values(Vec<EntryValue>),
     Added(Vec<Key>),
@@ -327,6 +375,18 @@ pub enum Error {
     },
     /// The table has no file yet.
     NoFile,
+    /// The address is in a module already, so it needs no pointers.
+    Static {
+        module: String,
+        offset: u64,
+    },
+    BadPathOptions,
+    /// The module paths should start in is not loaded.
+    NoModule,
+    NoPaths,
+    /// The paths were already checked in this run of the game.
+    NotRestarted,
+    OtherProgram,
     Address(AddressError),
     Table(stopar_table::Error),
     /// A bug in Stopar.
@@ -390,6 +450,15 @@ impl fmt::Display for Error {
             Error::NothingSelected => write!(f, "no memory matches the selected options"),
             Error::Unreadable { addr } => write!(f, "nothing can be read at {addr:X}"),
             Error::NoFile => write!(f, "choose a file for the table"),
+            Error::Static { module, offset } => write!(
+                f,
+                "this address is in {module} (+{offset:X}) and stays the same after a restart, it needs no pointer"
+            ),
+            Error::BadPathOptions => write!(f, "a path can have 1 to {} offsets", core::MAX_DEPTH),
+            Error::NoModule => write!(f, "the chosen module is not loaded"),
+            Error::NoPaths => write!(f, "there are no pointer paths yet"),
+            Error::NotRestarted => write!(f, "restart the game first, only then does it show which paths last"),
+            Error::OtherProgram => write!(f, "the paths belong to another program"),
             Error::Address(e) => write!(f, "{e}"),
             Error::Table(e) => write!(f, "{e}"),
             Error::Internal => write!(f, "this failed because of a bug in Stopar"),
@@ -413,6 +482,7 @@ pub struct HistoryEntry {
 pub struct Session {
     // Dropped first, which stops a running scan.
     scan: Scan,
+    pointers: Pointers,
     helper_path: PathBuf,
     target: Option<Target>,
     helper: Option<Client>,
@@ -435,6 +505,10 @@ struct Target {
 }
 
 impl Target {
+    fn game(&self) -> Game<'_> {
+        Game { memory: &self.memory, places: &self.places, details: &self.details, bits: self.bits }
+    }
+
     fn maps(&mut self) -> Arc<Vec<Mapping>> {
         if self.maps.0.elapsed() > MAPS_FOR {
             self.maps = (Instant::now(), Arc::new(maps::read(self.memory.pid()).unwrap_or_default()));
@@ -492,6 +566,7 @@ impl Session {
         Self {
             helper_path: config.helper.clone(),
             freeze_interval: config.freeze_interval,
+            pointers: Pointers::new(config.paths.clone(), config.max_paths, config.path_memory),
             scan: Scan::new(config),
             target: None,
             helper: None,
@@ -502,11 +577,20 @@ impl Session {
         }
     }
 
+    /// Takes over what finished in the background.
+    fn settle(&mut self) {
+        self.scan.settle();
+        if let Some(found) = self.scan.take_paths() {
+            self.pointers.accept(found);
+        }
+        self.pointers.settle(self.target.as_ref().map(Target::game).as_ref(), &self.scan);
+    }
+
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
         if matches!(command.effect(), Effect::Elevate | Effect::File) && origin != Origin::User {
             return Err(Error::UserOnly);
         }
-        self.scan.settle();
+        self.settle();
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -676,10 +760,51 @@ impl Session {
             Command::Results { offset, limit } => {
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
                 let maps = target.maps();
-                Ok(Reply::Results(self.scan.rows(&target.memory, &target.places, &maps, offset, limit)))
+                let mut rows = self.scan.rows(&target.memory, &target.places, &maps, offset, limit);
+                rows.iter_mut().for_each(|row| row.paths = self.pointers.leading_to(row.addr));
+                Ok(Reply::Results(rows))
             }
+            Command::FindPaths { addr, kind, name, options } => {
+                self.scan.idle()?;
+                let target = self.target.as_ref().ok_or(Error::NotAttached)?;
+                done(self.pointers.find(&target.game(), &mut self.scan, addr, kind, name, options))
+            }
+            Command::ComparePaths { addr } => {
+                self.scan.idle()?;
+                let target = self.target.as_ref().ok_or(Error::NotAttached)?;
+                done(self.pointers.compare(&target.game(), &mut self.scan, addr))
+            }
+            Command::UndoComparePaths => {
+                self.scan.idle()?;
+                done(self.pointers.undo(self.target.as_ref().map(Target::game).as_ref(), &self.scan))
+            }
+            Command::ForgetPaths => {
+                self.scan.idle()?;
+                done(self.pointers.forget())
+            }
+            Command::PathsInfo => {
+                let running = self.target.as_ref().is_some_and(|t| t.memory.is_alive());
+                Ok(Reply::Paths(self.pointers.info(running, &self.scan).map(Box::new)))
+            }
+            Command::Paths { offset, limit } => {
+                let game = self.target.as_ref().map(Target::game);
+                self.pointers.rows(game.as_ref(), offset, limit).map(Reply::PathRows)
+            }
+            Command::FilterPaths { text, up_to, removed } => {
+                self.pointers.filter(&text, up_to, removed);
+                Ok(Reply::Done)
+            }
+            Command::AddPaths { parent, offset, limit } => {
+                let fields = self.pointers.fields(offset, limit)?;
+                self.edit(|t| fields.iter().map(|f| t.add(parent, f)).collect()).map(Reply::Added)
+            }
+            Command::FindProgram { program, file } => Ok(Reply::Descriptions(pointers::find_program(&program, &file))),
             Command::JobStatus => Ok(Reply::Job(self.scan.state())),
-            Command::WaitJob { time } => Ok(Reply::Job(self.scan.wait(time))),
+            Command::WaitJob { time } => {
+                let state = self.scan.wait(time);
+                self.settle();
+                Ok(Reply::Job(state))
+            }
             Command::CancelJob => {
                 self.scan.cancel();
                 Ok(Reply::Done)
@@ -719,6 +844,9 @@ impl Session {
             maps: (Instant::now(), Arc::new(maps)),
         });
         self.helper = helper;
+        if let Some(target) = &self.target {
+            self.pointers.attached(&target.game(), &self.scan);
+        }
         Ok(Reply::Attached { bits })
     }
 

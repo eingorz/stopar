@@ -63,6 +63,9 @@ impl Worker {
             Command::DescribeProcesses => {
                 aside(Box::new(move || answer(Ok(Reply::Descriptions(crate::describe_processes())))))
             }
+            Command::FindProgram { program, file } => aside(Box::new(move || {
+                answer(Ok(Reply::Descriptions(crate::pointers::find_program(&program, &file))));
+            })),
             // Lasts until the user enters the password. The session goes on meanwhile.
             Command::AttachWithHelper { pid, privileged } if origin == Origin::User => {
                 let (queue, helper) = (self.queue.clone(), self.helper.clone());

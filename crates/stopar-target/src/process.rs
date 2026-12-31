@@ -108,6 +108,15 @@ fn classify(loader: &str, comm: &str, cmdline: &[String]) -> (String, Role) {
     (exe.to_owned(), role)
 }
 
+/// Tells a process from all others, also from later ones with the same PID and after a restart of the system.
+pub fn identity(pid: i32) -> Option<String> {
+    let stat = String::from_utf8_lossy(&fs::read(format!("/proc/{pid}/stat")).ok()?).into_owned();
+    // When it started, the 20th field after the name in parentheses.
+    let started = stat.get(stat.rfind(')')? + 1..)?.split_whitespace().nth(19)?.to_owned();
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("{pid}-{started}-{}", boot.trim()))
+}
+
 pub(crate) fn own_uid() -> u32 {
     // SAFETY: only returns a number.
     unsafe { libc::geteuid() }

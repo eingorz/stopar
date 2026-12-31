@@ -3,6 +3,7 @@
 //! What cannot run here is listed as `ignored`, with the reason in its name.
 
 mod checks;
+mod pointers;
 mod rig;
 mod root;
 mod scan;
@@ -85,6 +86,7 @@ fn trials() -> Vec<Trial> {
         each("table_find_freeze_save_and_open", &None, table::find_freeze_save_and_open);
         each("table_pointers_groups_and_errors", &None, table::pointers_groups_and_errors);
         each("table_killed_releases_frozen_values", &None, table::killed_releases_frozen_values);
+        each("pointers_last_after_restarts", &None, pointers::last_after_restarts);
         each("worker_describes_and_attaches", &None, table::worker_describes_and_attaches);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);

@@ -3,6 +3,7 @@
 use crate::{
     Error,
     places::{Place, Places},
+    pointers::Found,
     selection::{Rule, Selection},
 };
 use std::{
@@ -35,13 +36,23 @@ pub struct Config {
     pub helper: PathBuf,
     /// How often frozen values are written.
     pub freeze_interval: Duration,
+    /// Directory for pointer paths, which stay between runs of Stopar.
+    pub paths: PathBuf,
+    /// Most paths one pointer scan may find.
+    pub max_paths: u64,
+    /// Most RAM for the search for paths, in bytes.
+    pub path_memory: u64,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let absolute = |name| env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
         let cache = absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")));
+        let data = absolute("XDG_DATA_HOME").or_else(|| Some(absolute("HOME")?.join(".local/share")));
         Self {
+            paths: data.unwrap_or_else(env::temp_dir).join("stopar/pointers"),
+            max_paths: 5_000_000,
+            path_memory: 1 << 30,
             scratch: cache.unwrap_or_else(env::temp_dir).join("stopar"),
             disk_limit: 16 << 30,
             // The other half of the processor stays free for the game.
@@ -119,6 +130,8 @@ pub struct ResultRow {
     pub place: Place,
     /// Up to eight bytes in memory right now, for showing the address as other types.
     pub bytes: Vec<u8>,
+    /// How many pointer paths lead there, when the value is looked for again after a restart.
+    pub paths: Option<u64>,
 }
 
 /// Most results a filter collects. Nobody reads through more, and they are kept in RAM.
@@ -145,6 +158,8 @@ pub struct Summary {
     pub hint: Option<Hint>,
     /// Snapshots only: addresses left out because they changed within a group.
     pub unstable: u64,
+    /// It was a scan or a check of pointer paths, not one of values.
+    pub paths: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -181,6 +196,7 @@ enum Done {
     Next(Step),
     Marked(ResultSet),
     Snapshot(Group, SystemTime, Snapshot),
+    Paths(Found),
 }
 
 /// Results that match a filter, collected in the background.
@@ -227,19 +243,21 @@ pub(crate) struct Scan {
     wanted: (String, bool),
     places: Option<Arc<Places>>,
     version: u64,
+    /// Left by a job for the pointer paths.
+    paths: Option<Found>,
 }
 
 /// Memory of the running target, limited to what it can read itself.
 ///
 /// `/proc/pid/mem` also reads mappings without any access as zeros. Wine turns freed memory into
 /// such mappings, so without the limit freed values would look like valid zeros.
-struct Live<'a> {
+pub(crate) struct Live<'a> {
     memory: &'a Memory,
     readable: Vec<Region>,
 }
 
 impl<'a> Live<'a> {
-    fn new(memory: &'a Memory) -> Result<Self, Error> {
+    pub fn new(memory: &'a Memory) -> Result<Self, Error> {
         let maps = maps::read(memory.pid())?;
         if maps.is_empty() {
             return Err(stopar_target::Error::Gone.into());
@@ -272,7 +290,7 @@ fn lower_priority() {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 10) };
 }
 
-fn free_space(dir: &Path) -> Option<u64> {
+pub(crate) fn free_space(dir: &Path) -> Option<u64> {
     let existing = dir.ancestors().find(|d| d.exists())?;
     let path = CString::new(existing.as_os_str().as_bytes()).ok()?;
     // SAFETY: all zeros is a valid statvfs, and the kernel only writes into it.
@@ -319,6 +337,7 @@ impl Scan {
             wanted: Default::default(),
             places: None,
             version: 0,
+            paths: None,
         }
     }
 
@@ -330,6 +349,7 @@ impl Scan {
         self.hide_self_changing = false;
         self.last = JobState::Idle;
         self.places = places;
+        self.paths = None;
         self.wanted = Default::default();
         self.rows_changed();
     }
@@ -387,6 +407,10 @@ impl Scan {
         }
         let Some(job) = self.job.take_if(|job| job.thread.is_finished()) else { return };
         self.last = match job.thread.join() {
+            Ok(Ok((Done::Paths(found), summary))) => {
+                self.paths = Some(found);
+                JobState::Finished(Summary { paths: true, ..summary })
+            }
             Ok(Ok((done, summary))) => {
                 self.accept(done);
                 self.rows_changed();
@@ -415,6 +439,7 @@ impl Scan {
                 self.next_id += 1;
                 self.snapshots.push(Taken { info, snapshot: Arc::new(snapshot) });
             }
+            Done::Paths(found) => self.paths = Some(found),
         }
     }
 
@@ -470,6 +495,37 @@ impl Scan {
         Ok(())
     }
 
+    /// Runs work on pointer paths as the job.
+    pub fn start_paths(
+        &mut self,
+        memory: &Arc<Memory>,
+        work: impl FnOnce(&Engine, &Live, &Control) -> Result<(Found, Summary), Error> + Send + 'static,
+    ) -> Result<(), Error> {
+        self.start(memory, move |engine, live, control| {
+            let (found, summary) = work(engine, live, control)?;
+            Ok((Done::Paths(found), summary))
+        })
+    }
+
+    pub fn take_paths(&mut self) -> Option<Found> {
+        self.paths.take()
+    }
+
+    pub fn engine(&self) -> Engine {
+        self.engine.clone()
+    }
+
+    /// Changes with the results; `None` without any.
+    pub fn results_version(&self) -> Option<u64> {
+        self.current().map(|_| self.version)
+    }
+
+    pub fn has_result(&self, addr: u64) -> bool {
+        let Some(set) = self.current() else { return false };
+        let here = [Region { start: addr, end: addr.saturating_add(1) }];
+        set.count_in(&here) > 0
+    }
+
     fn modules(&self) -> Vec<Region> {
         self.places.as_ref().map(|p| p.static_regions()).unwrap_or_default()
     }
@@ -510,7 +566,7 @@ impl Scan {
         self.current().cloned().ok_or(Error::NoResults)
     }
 
-    fn regions(memory: &Memory, selection: &Selection) -> Result<Vec<Region>, Error> {
+    pub fn regions(memory: &Memory, selection: &Selection) -> Result<Vec<Region>, Error> {
         let maps = maps::read(memory.pid())?;
         if maps.is_empty() {
             return Err(stopar_target::Error::Gone.into());
@@ -747,6 +803,7 @@ impl Scan {
                     self_changing: row.self_changing,
                     place: places.place(row.addr, maps),
                     bytes,
+                    paths: None,
                 }
             })
             .collect()

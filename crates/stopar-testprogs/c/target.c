@@ -1,7 +1,9 @@
 /* Stopar's test target. After starting it writes one line with addresses of known values to
  * --report=FILE and runs until somebody ends it, at most --life seconds.
  *   --hot      also a thread that calls apply_damage without a pause
- *   --fill=MB  also a block of memory with a mix of values, for measurements */
+ *   --fill=MB  also a block of memory with a mix of values, for measurements
+ *   --world    also a player whose health is behind pointers, at other addresses in each run
+ *   --graph=N  also N thousand objects with pointers to each other, for measurements */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -126,6 +128,98 @@ static char *g_doomed;
 
 static void put_int(char *at, int value) { memcpy(at, &value, sizeof(value)); }
 
+/* A small game world. The health of the player has two paths that always lead to it:
+ *   g_world -> +38 level -> +2B0 player -> +1A0
+ *   g_engine -> +20 world -> +38 level -> +2B0 player -> +1A0
+ * and others that depend on the run: a random slot of g_recent and of the list of entities. Pointers back
+ * to the level and the world make cycles. */
+struct player { char pad0[8]; struct level *level; char pad1[0x190]; float health; int health_int; };
+struct world { char pad0[8]; struct engine *engine; struct player **entities; char pad1[0x38 - 8 - 2 * sizeof(void *)]; struct level *level; };
+struct level { char pad0[8]; struct world *world; char pad1[0x2b0 - 8 - sizeof(void *)]; struct player *player; };
+struct engine { char pad[0x20]; struct world *world; };
+static struct world *volatile g_world;
+static struct engine *volatile g_engine;
+static struct player *volatile g_recent[8];
+static float *volatile g_shown_health;
+static u64 g_random;
+static void *volatile g_lost;
+
+static unsigned pick(unsigned end) {
+    g_random ^= g_random << 13;
+    g_random ^= g_random >> 7;
+    g_random ^= g_random << 17;
+    return (unsigned)(g_random >> 20) % end;
+}
+
+/* Memory at an address that is different in each run, even where the system does not see to it. */
+static void *scattered(size_t size) {
+    unsigned i, count = pick(60);
+    for (i = 0; i < count; i++) {
+        /* Remembered, or the compiler would leave the allocation out. */
+        g_lost = malloc(16 + pick(3000));
+    }
+    if (!pages(((size_t)1 + pick(40)) << 16)) exit(1);
+    return calloc(1, size);
+}
+
+static void make_world(void) {
+    struct player *player, *others[31];
+    struct level *level;
+    struct world *world;
+    int i;
+    g_random = now_us() * 2654435761u ^ (u64)(size_t)&i ^ (u64)(size_t)malloc(1) ^ 88172645463325252ULL;
+    for (i = 0; i < 10; i++) pick(2);
+    world = scattered(sizeof(*world));
+    level = scattered(sizeof(*level));
+    player = scattered(sizeof(*player));
+    world->entities = scattered(32 * sizeof(void *));
+    for (i = 0; i < 31; i++) others[i] = scattered(sizeof(*player));
+    g_engine = scattered(sizeof(struct engine));
+    g_engine->world = world;
+    world->engine = g_engine;
+    world->level = level;
+    level->world = world;
+    level->player = player;
+    player->level = level;
+    player->health = 100.0f;
+    player->health_int = 100;
+    for (i = 0; i < 32; i++) world->entities[i] = others[i % 31];
+    world->entities[pick(32)] = player;
+    for (i = 0; i < 31; i++) others[i]->level = level;
+    for (i = 0; i < 8; i++) g_recent[i] = others[i];
+    g_recent[pick(8)] = player;
+    /* What the screen shows is another copy, and changing it does nothing. */
+    g_shown_health = scattered(64);
+    *g_shown_health = 100.0f;
+    g_world = world;
+}
+
+/* Objects of 96 bytes: three pointers to others, the rest are small numbers. Every module of a real game
+ * has many static pointers; here there are 64. */
+struct object { struct object *to[3]; int data[18]; };
+static struct object *volatile g_roots[64];
+static struct object *g_objects;
+
+static void make_graph(size_t count) {
+    u64 state = 42;
+    size_t i, k;
+    g_objects = (struct object *)pages(count * sizeof(struct object));
+    if (!g_objects) exit(1);
+    for (i = 0; i < count + 64; i++) {
+        for (k = 0; k < 3; k++) {
+            size_t to;
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            /* Most lead to objects nearby, as if they were made together. */
+            to = k == 0 ? (size_t)(state >> 8) % count : (i + (size_t)(state >> 8) % 4096) % count;
+            if (i < count) g_objects[i].to[k] = &g_objects[to];
+            else g_roots[i - count] = &g_objects[to];
+        }
+        if (i < count) for (k = 0; k < 18; k++) g_objects[i].data[k] = (int)(state >> k & 0xff);
+    }
+}
+
 static void act(void) {
     int action = g_action;
     if (!action) return;
@@ -133,6 +227,12 @@ static void act(void) {
     if (action == TAKE_DAMAGE) {
         g_health -= 13.0f;
         g_health_int -= 13;
+        if (g_world) {
+            struct player *player = g_world->level->player;
+            player->health -= 13.0f;
+            player->health_int -= 13;
+            *g_shown_health = player->health;
+        }
     } else if (action == FREE_MEMORY && g_doomed) {
         free_pages(g_doomed, PAGE);
         g_doomed = NULL;
@@ -195,13 +295,15 @@ THREAD(sleep_thread) {
 static unsigned long long addr(const volatile void *p) { return (unsigned long long)(size_t)p; }
 
 int main(int argc, char **argv) {
-    int i, hot = 0, fill_mb = 0;
+    int i, hot = 0, fill_mb = 0, world = 0, graph = 0;
     u64 life = 120, start;
     FILE *report = stdout;
     g_argv = argv;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);
+        if (!strcmp(argv[i], "--world")) world = 1;
+        if (!strncmp(argv[i], "--graph=", 8)) graph = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--fill=", 7)) fill_mb = atoi(argv[i] + 7);
         if (!strncmp(argv[i], "--report=", 9) && !(report = fopen(argv[i] + 9, "w"))) return 1;
     }
@@ -220,6 +322,8 @@ int main(int argc, char **argv) {
         if (!block) return 1;
         fill(block, (size_t)fill_mb << 20);
     }
+    if (world) make_world();
+    if (graph) make_graph((size_t)graph * 1000);
     start = now_us();
     SPAWN(sleep_thread);
     if (hot) SPAWN(hot_thread);
@@ -230,10 +334,13 @@ int main(int argc, char **argv) {
            addr(&g_elapsed_us), addr(&g_scratch), addr(&g_chain), addr(&g_hot_ticks), addr(&g_early_sleeps),
            addr(&g_sleeps), addr(hook_site));
     fprintf(report, "byte=%llx short=%llx long=%llx double=%llx health=%llx health_int=%llx name=%llx wide_name=%llx "
-           "bytes=%llx action=%llx actions=%llx arena=%llx doomed=%llx .\n",
+           "bytes=%llx action=%llx actions=%llx arena=%llx doomed=%llx ",
            addr(&g_byte), addr(&g_short), addr(&g_long), addr(&g_double), addr(&g_health), addr(&g_health_int),
            addr(g_name), addr(g_wide_name), addr(g_bytes), addr(&g_action), addr(&g_actions), addr(g_arena),
            addr(g_doomed));
+    fprintf(report, "player_health=%llx shown_health=%llx world=%llx engine=%llx object=%llx .\n",
+           addr(world ? &g_world->level->player->health : NULL), addr(g_shown_health), addr(&g_world),
+           addr(&g_engine), addr(graph ? &g_objects[(size_t)graph * 700].data[4] : NULL));
     fflush(report);
 
     while (now_us() - start < life * 1000000) {

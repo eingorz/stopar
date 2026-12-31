@@ -56,6 +56,20 @@ impl Places {
         changed
     }
 
+    /// Reads the list of modules again.
+    pub fn reload(&self) {
+        let found = maps::read(self.memory.pid()).map(|maps| read(&self.memory, &maps)).unwrap_or_default();
+        if !found.is_empty() {
+            *self.known.write().unwrap() = found;
+        }
+    }
+
+    /// Modules that their name leads to, sorted by address.
+    pub fn modules(&self) -> Vec<Module> {
+        let all: Vec<Module> = self.known.read().unwrap().iter().map(|k| k.module.clone()).collect();
+        all.into_iter().filter(|m| self.name(&m.name) == Some(m.base)).collect()
+    }
+
     /// Memory of all modules.
     pub fn static_regions(&self) -> Vec<Region> {
         let known = self.known.read().unwrap();
