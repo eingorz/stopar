@@ -1,21 +1,21 @@
-# Návrh UI
+# UI design
 
-`screens/*.html` jsou statické mockupy, `png/` jejich snímky v 1440×900 a 1100×700. `./shots.sh` vše přegeneruje včetně banneru (Python, Firefox, ImageMagick; ikony Lucide bere z cargo cache po sestavení spiku). Data jsou smyšlená. UI je anglicky.
+`screens/*.html` are static mockups, `png/` holds their pictures at 1440×900 and 1100×700. `./shots.sh` regenerates everything including the banner (Python, Firefox, ImageMagick; it takes the Lucide icons from the cargo cache after the spike is built). The data is made up. The UI is in English.
 
-| Obrazovka | Co ukazuje |
+| Screen | What it shows |
 |---|---|
-| 01-main | sken, výsledky s filtrem a více typy hodnoty vedle sebe, tabulka adres, detail |
-| 02-memory | disassembler, zápisy, registry, Auto Assembler, hex |
-| 03-pointer-scan | průvodce: sken, restart hry, vyřazení neplatných, řazení podle stability |
-| 04-process-picker | výběr procesu a stav přístupu |
-| 05-empty | start bez procesu, dvě cesty: otevřít tabulku nebo najít hodnotu |
-| 08-lua-consent | dotaz před spuštěním Lua z tabulky, výchozí je bez Lua |
-| 06-command-palette, 07-snapshots | navíc: příkazy a porovnání skupin snapshotů |
+| 01-main | scan, results with a filter and several value types side by side, address table, detail |
+| 02-memory | disassembler, writes, registers, Auto Assembler, hex |
+| 03-pointer-scan | guide: scan, game restart, removal of invalid paths, sorting by stability |
+| 04-process-picker | process picker and the state of access |
+| 05-empty | start without a process, two ways: open a table or find a value |
+| 08-lua-consent | prompt before running Lua from a table, the default is without Lua |
+| 06-command-palette, 07-snapshots | extra: commands and comparison of snapshot groups |
 
-Vše je v jednom okně s panely, které si pamatuje rozložení. Barvy mají pevný význam: modrá je focus, výběr, hlavní akce a freeze; jantarová změna nebo varování; červená chyba a breakpoint; zelená statická adresa a stav v pořádku. Vybraný řádek v panelu bez focusu je šedý. Pod 1240 px se skryje detail adresy a hledání se zmenší na ikonu.
+Everything is in one window with panels that remember their layout. Colors have a fixed meaning: blue is focus, selection, the main action and freezing; amber a change or a warning; red an error and a breakpoint; green a static address and a state that is all right. A selected row in a panel without focus is grey. Below 1240 px the address detail is hidden and search shrinks to an icon.
 
-Prvky odpovídají GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. Vlastní kreslení potřebuje disassembler se šipkami skoků a hex view. Písma Inter a JetBrains Mono (OFL) jsou v `assets/fonts`.
+The elements match GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. The disassembler with jump arrows and the hex view need custom drawing. The Inter and JetBrains Mono fonts (OFL) are in `assets/fonts`.
 
-`logo/` obsahuje znak Stoparu a logotyp ve světlé, tmavé a jednobarevné variantě. `logo/build.py` je přegeneruje i s ikonou aplikace `assets/icon.svg` (potřebuje fontTools).
+`logo/` contains the Stopar mark and the logotype in light, dark and single-color variants. `logo/build.py` regenerates them together with the app icon `assets/icon.svg` (needs fontTools).
 
-`banner/banner.html` je zdroj pro `docs/banner.png` a `docs/social-preview.png`. Ukázka UI v něm je živý výřez mockupu 01-main, takže se mění s ním.
+`banner/banner.html` is the source of `docs/banner.png` and `docs/social-preview.png`. The UI preview in it is a live part of the 01-main mockup, so it changes with it.

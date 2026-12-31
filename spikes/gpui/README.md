@@ -1,13 +1,13 @@
 # GPUI spike
 
-Tabulka se 100 000 řádky, textový filtr a zkratky (`Ctrl+F`, `Esc`, `F`, `Ctrl+Q`) na `gpui-kit` 1.2.0 a `gpui` 0.3.0.
+A table with 100,000 rows, a text filter and shortcuts (`Ctrl+F`, `Esc`, `F`, `Ctrl+Q`) on `gpui-kit` 1.2.0 and `gpui` 0.3.0.
 
 ```sh
-cargo run --release              # okno
-cargo run --release -- --bench   # posun o 83 řádků každý snímek, výsledek po 4 s
-cargo build --features driver && ./screenshot.sh out.png   # snímek okna (X11, ImageMagick, xdotool)
+cargo run --release              # window
+cargo run --release -- --bench   # moves by 83 rows each frame, result after 4 s
+cargo build --features driver && ./screenshot.sh out.png   # picture of the window (X11, ImageMagick, xdotool)
 ```
 
-![Okno spiku](screenshot.png)
+![Window of the spike](screenshot.png)
 
-Snímek je z běžícího okna přes XWayland. Běh na nativním Waylandu potvrzuje log, snímek z něj není: GNOME nedovolí aplikaci tiše snímat okna a GPUI 0.3.0 nemá na Linuxu `render_to_image`.
+The picture is of the running window through XWayland. The log confirms that it runs on native Wayland, but there is no picture of that: GNOME does not let an app silently capture windows, and GPUI 0.3.0 has no `render_to_image` on Linux.

@@ -1,205 +1,205 @@
-# Stopar: specifikace v1
+# Stopar: v1 specification
 
-Nativní linuxový memory scanner a debugger pro singleplayer hry, nativní i přes Wine/Proton. Rust, licence MIT. Vzhled je v [design/](design/README.md).
+A native Linux memory scanner and debugger for single-player games, both native and through Wine/Proton. Rust, MIT licence. The look is in [design/](design/README.md).
 
-**Rozsah v1:** skenování, tabulky `.CT`, freeze, pointer scan, disassembler, „find what writes/accesses", Auto Assembler, speedhack, malá podmnožina Lua pro skripty v tabulkách včetně základních oken. Navíc porovnání skupin snapshotů, vyřazení samovolně kolísajících adres a automatické dohledání base address a pointeru.
-**Později:** MCP server pro AI agenty (hned po v1), Mono funkce, pokročilá Lua okna a zbytek Lua API, plný debugger, Structure Dissect, Mono/IL2CPP, trainery, ceserver, tabulky pro git diff.
-**Nikdy:** DBVM, windowsový kernel driver, obcházení, vypínání anti-cheatu ani skrývání se před ním.
+**Scope of v1:** scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a small subset of Lua for scripts in tables including basic windows. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
+**Later:** an MCP server for AI agents (right after v1), Mono functions, advanced Lua windows and the rest of the Lua API, a full debugger, Structure Dissect, Mono/IL2CPP, trainers, ceserver, tables for git diff.
+**Never:** DBVM, a Windows kernel driver, bypassing or disabling anti-cheat, or hiding from it.
 
-**Anti-cheat:** rozhoduje uživatel. U procesu se známým anti-cheatem Stopar před připojením jednou varuje, že hrozí ban účtu nebo pád hry a že je určený pro singleplayer. Uživatel může pokračovat a volbu si pro danou hru zapamatovat. Když přístup odmítne systém nebo anti-cheat, Stopar ukáže srozumitelnou chybu a skončí.
+**Anti-cheat:** the user decides. For a process with a known anti-cheat, Stopar warns once before attaching that the account may be banned or the game may crash, and that Stopar is meant for single-player. The user can continue and have the choice remembered for that game. If the system or the anti-cheat denies access, Stopar shows a clear error and stops.
 
-**Priority z průzkumu stížností:** nástroj se musí spustit, najít hodnotu pod Protonem a nikdy nezmrazit hru. Nativní Cheat Engine pro Linux už existuje (uzavřený trial), Stopar se proto liší otevřeným kódem, podporou `.CT` a Protonem v základu.
+**Priorities from a survey of complaints:** the tool must start, find a value under Proton and never freeze the game. A native Cheat Engine for Linux already exists (a closed trial), so Stopar differs by open source code, support for `.CT` and Proton as a basic feature.
 
-**Hotovo, když:**
-1. `cargo test` projde postup od skenu po injection a speedhack na testovacím programu, nativně i přes Wine.
-2. Tabulka `.CT` z Cheat Enginu se otevře, funguje a uloží beze ztráty dat.
-3. Stejný postup jde naklikat v UI na Forgive Me Father 2 přes Proton, doložený screenshoty.
+**Done when:**
+1. `cargo test` passes the whole path from a scan to injection and speedhack on a test program, natively and through Wine.
+2. A `.CT` table from Cheat Engine opens, works and saves without losing data.
+3. The same path can be clicked through in the UI on Forgive Me Father 2 through Proton, documented by screenshots.
 
 ## UI: GPUI
 
-Doporučuji `gpui-kit` 1.2.0 (longbridge, dříve gpui-component), který připíná `gpui` 0.3.0. Oba mají licenci Apache-2.0, slučitelnou s MIT; ve stromu závislostí není GPL.
+I recommend `gpui-kit` 1.2.0 (longbridge, formerly gpui-component), which pins `gpui` 0.3.0. Both are under Apache-2.0, which is compatible with MIT; there is no GPL in the dependency tree.
 
-[Spike](spikes/gpui/README.md) na tomto stroji běží nativně na Waylandu a RTX 5070 Ti: 100 000 řádků, filtr, zkratky, asi 205 MB RAM. Medián byl 5,55 ms na snímek ve třech bězích (180 Hz) a 16,69 ms v posledním (60 Hz); příčinu rozdílu jsem neověřil, nejspíš jiný monitor. Omezení: API se rychle mění (tři vydání gpui-kit za prosinec), proto verze připínáme přesně. Okno bez focusu má výchozí limit 30 fps. Záloha je `egui` (MIT/Apache-2.0), snazší, ale s horší typografií.
+The [spike](spikes/gpui/README.md) on this machine runs natively on Wayland and an RTX 5070 Ti: 100,000 rows, a filter, shortcuts, about 205 MB of RAM. The median was 5.55 ms per frame in three runs (180 Hz) and 16.69 ms in the last one (60 Hz); I did not verify the cause of the difference, most likely another monitor. Limitations: the API changes quickly (three releases of gpui-kit in December), so versions are pinned exactly. A window without focus is limited to 30 fps by default. The fallback is `egui` (MIT/Apache-2.0), which is easier but has worse typography.
 
-## Architektura
+## Architecture
 
-| Crate | Obsah |
+| Crate | Contents |
 |---|---|
-| `stopar-core` | sken, snapshoty, pointer scan, typy hodnot; bez UI a bez syscallů |
-| `stopar-app` | společné příkazy a stav relace, bez závislosti na UI |
-| `stopar-target` | procesy, mapy paměti, čtení a zápis, breakpointy, moduly PE a ELF |
-| `stopar-asm` | disassembler (`iced-x86`, MIT), parser a překlad Auto Assembleru |
-| `stopar-table` | `.CT`, bezztrátové úpravy |
-| `stopar-inject` | alokace v cíli, hooky, speedhack payloady |
-| `stopar-lua` | samostatný proces pro skripty z tabulek, bez přístupu k systému |
-| `stopar-helper` | malý privilegovaný proces s úzkým protokolem |
-| `stopar` | UI v GPUI |
+| `stopar-core` | scan, snapshots, pointer scan, value types; no UI and no syscalls |
+| `stopar-app` | shared commands and session state, independent of the UI |
+| `stopar-target` | processes, memory maps, reading and writing, breakpoints, PE and ELF modules |
+| `stopar-asm` | disassembler (`iced-x86`, MIT), parser and translation of Auto Assembler |
+| `stopar-table` | `.CT`, lossless edits |
+| `stopar-inject` | allocation in the target, hooks, speedhack payloads |
+| `stopar-lua` | a separate process for scripts from tables, without access to the system |
+| `stopar-helper` | a small privileged process with a narrow protocol |
+| `stopar` | UI in GPUI |
 
-**Jedna sada příkazů:** připojení, sken, výsledky, tabulka, disassembler i skripty jsou příkazy v `stopar-app`. Volá je okno, Lua a později MCP, takže logika je napsaná jednou. Každý příkaz nese původce (uživatel, Lua, později agent) a říká, jestli jen čte, zapisuje, nebo vkládá kód. Zápisy se ukládají do historie s původními bajty, aby šly vrátit.
+**One set of commands:** attaching, scanning, results, the table, the disassembler and scripts are commands in `stopar-app`. The window, Lua and later MCP call them, so the logic is written once. Each command carries its origin (user, Lua, later an agent) and says whether it only reads, writes, or injects code. Writes are stored in a history with the original bytes, so that they can be undone.
 
-Sken běží paralelně po blocích na pozadí, výsledky leží v `mmap` souborech a UI čte jen viditelné řádky. Soubory jsou komprimované (LZ4) a nemají jméno, takže je kernel uvolní i po pádu. Leží v `~/.cache/stopar`, výchozí limit je 16 GiB a 1 GiB na disku zůstává vždy volný. Když místo dochází, zahodí se nejstarší kroky a undo na ně už nejde. Keystone (GPL-2.0) nepoužijeme; Auto Assembler skládá instrukce přes `iced-x86`, textový parser je vlastní.
+A scan runs in parallel over blocks in the background, results lie in `mmap` files and the UI reads only the visible rows. The files are compressed (LZ4) and have no name, so the kernel frees them even after a crash. They lie in `~/.cache/stopar`, the default limit is 16 GiB, and 1 GiB on the disk always stays free. When space runs out, the oldest steps are dropped and undo can no longer return to them. We will not use Keystone (GPL-2.0); Auto Assembler builds instructions through `iced-x86`, the text parser is our own.
 
-## Proton jako základ
+## Proton as a basis
 
-- **Skutečný proces hry:** projdeme strom procesů launcheru (Steam, Heroic, Lutris) a vybereme ten, který má v paměti herní `.exe`. Pomocné procesy Wine a launcheru skryjeme; při nejasnosti nabídneme výběr.
-- **Vlastní seznam modulů:** skládá se z `/proc/pid/maps`, PE hlaviček v paměti a seznamu loaderu v PEB, 32bit i 64bit. Nespoléhá na Windows API, které u 32bit her pod Wine vracelo prázdný seznam. Díky tomu funguje `game.exe+offset`.
-- **Prázdný sken** nikdy neskončí jen nulou: UI řekne, kolik paměti se přečetlo, co selhalo, a navrhne jiný typ hodnoty.
+- **The real game process:** we walk the process tree of the launcher (Steam, Heroic, Lutris) and pick the process that has the game's `.exe` in memory. Helper processes of Wine and the launcher are hidden; when in doubt, we offer a choice.
+- **Our own list of modules:** it is put together from `/proc/pid/maps`, PE headers in memory and the loader list in the PEB, 32-bit and 64-bit. It does not rely on the Windows API, which returned an empty list for 32-bit games under Wine. This is what makes `game.exe+offset` work.
+- **An empty scan** never ends with just a zero: the UI says how much memory was read and what failed, and suggests another value type.
 
-## Práva ke čtení paměti
+## Rights to read memory
 
-S `ptrace_scope=1` smí proces otevřít cizí paměť k zápisu jen svým potomkům, nebo s `CAP_SYS_PTRACE` v user namespace cíle.
+With `ptrace_scope=1`, a process may open the memory of others for writing only for its descendants, or with `CAP_SYS_PTRACE` in the user namespace of the target.
 
-| Možnost | Hodnocení |
+| Option | Assessment |
 |---|---|
-| Přímý přístup | Projde u procesu v user namespace, který založil stejný uživatel. **Ověřeno u Protonu ve Steam Runtime**, 64 i 32bit, i pro ptrace. Běžný cizí proces a obyčejné Wine kernel odmítne. |
-| **Polkit helper** | **Doporučeno.** Heslo jednou za relaci, práva drží jen malý proces, systém se nemění. |
-| `cap_sys_ptrace` na binárce | Bez hesla, ale kdokoli pod stejným uživatelem může program zneužít ke čtení cizích procesů. |
-| Spuštění hry přes `stopar run` | Bez roota, hra je potomek helperu. **Ověřeno** nativně i ve Wine. Nejde připojit k běžící hře a po konci helperu přístup zaniká. Když se hra spustí ve vlastním user namespace, zaniknout nemusí; přístup zvenku je ověřený, některé distribuce ale tyto namespace omezují. |
-| `ptrace_scope=0` | Oslabí celý systém. Stopar to nikdy neudělá ani nenabídne. |
+| Direct access | Works for a process in a user namespace created by the same user. **Verified for Proton in the Steam Runtime**, 64-bit and 32-bit, for ptrace as well. The kernel denies access to an ordinary unrelated process and to plain Wine. |
+| **Polkit helper** | **Recommended.** Password once per session, only a small process holds the rights, the system does not change. |
+| `cap_sys_ptrace` on the binary | No password, but anyone under the same user can misuse the program to read other processes. |
+| Starting the game through `stopar run` | No root, the game is a descendant of the helper. **Verified** natively and in Wine. It cannot attach to a running game, and access ends with the helper. If the game starts in its own user namespace, access need not end; access from outside is verified, but some distributions restrict these namespaces. |
+| `ptrace_scope=0` | Weakens the whole system. Stopar will never do or offer this. |
 
-Postup: nejdřív zkusit přímý přístup, při odmítnutí nabídnout helper. Helper ověří, že cíl patří volajícímu uživateli a není chráněný (setuid, capabilities, zákaz dumpu), otevře `/proc/pid/mem` a předá file descriptor přes unix socket. Ptrace operace dělá vždy on; kde stačí přímý přístup, běží bez roota a bez hesla. Protokol má čtyři požadavky: otevřít, alokovat, přepsat nejvýš 32 bajtů, vrátit. UI nikdy neběží jako root.
+Procedure: try direct access first and offer the helper if it is denied. The helper checks that the target belongs to the calling user and is not protected (setuid, capabilities, dumps disabled), opens `/proc/pid/mem` and passes the file descriptor through a unix socket. It always performs the ptrace operations; where direct access is enough, it runs without root and without a password. The protocol has four requests: open, allocate, replace at most 32 bytes, revert. The UI never runs as root.
 
-Cesta s heslem přes `pkexec` **není připravená k použití**: kontrola helperu našla chyby, které ještě nejsou opravené. Testy na jednom stroji prošly, nativně 64bit a ve Wine 32bit: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1` (dva dotazy na heslo).
+The path with a password through `pkexec` is **not ready for use**: a review of the helper found problems that are not fixed yet. The tests passed on one machine, natively 64-bit and in Wine 32-bit: `STOPAR_TEST_PKEXEC=1 cargo test -p stopar-helper --test real -- privileged --test-threads=1` (two password prompts).
 
-## Breakpointy a injection
+## Breakpoints and injection
 
-- **Find what writes/accesses:** hardware watchpoint přes `perf_event_open`, který hru nezastavuje. Kernel u něj vyžaduje jen právo ke čtení, Yama ho tedy neomezuje: **ověřeno**, funguje i na proces, jehož paměť otevřít nesmíme. Ukazuje adresu za instrukcí, předchozí se dohledá disassemblerem. Nejvýš 4 najednou, po 8 bajtech. Zápisy, které za program provede kernel, nevidí. Měřeno s `perf_event_paranoid=2`; přísnější hodnota bude nejspíš potřebovat helper. Záloha přes debug registry a ptrace zatím není napsaná.
-- **Wine:** `wineserver` používá ptrace také a proces může mít jen jeden tracer. Proto se připojujeme krátce a hned odpojujeme.
-- **Bezpečné odpojení:** tracer je helper, ne UI. Před každým zásahem si zapíše původní bajty a stav registrů. Při chybě, timeoutu nebo pádu UI vrátí bajty, vymaže debug registry, odpojí se a hru pustí dál. `perf` watchpointy zruší kernel sám. Pro pád samotného helperu drží záznam i hlídací proces. `PTRACE_O_EXITKILL` nepoužíváme. **Ověřeno** `kill -9` UI, helperu v šesti místech zásahu i procesu s watchpointem: program běží dál a kód je beze změny.
-- **Osiřelé vlákno:** po smrti traceru kernel vlákna hned pustí, takže registry nejde vrátit včas. Syscall v cíli proto běží z kódu `syscall; jmp $`: vlákno v něm počká, než ho hlídací proces vrátí. Kód leží v nevyužitém konci stránky.
-- **Pád helperu i hlídacího procesu najednou:** hotový hook zůstane zapsaný a program běží dál (ověřeno). Kdyby oba spadly uprostřed syscallu, jedno vlákno zůstane stát; to neověřujeme ani neřešíme.
-- **32bit:** nové Wine (WoW64) spouští 32bit hru v 64bit procesu. Bitovost bereme z PE hlavičky a selektoru `CS`, ne z ELF. **Ověřeno** ve Wine i v Protonu.
-- **Injection:** zastavit vlákna, spustit `mmap` v cíli, zapsat kód, přepsat instrukce a vlákna pustit. Kód alokujeme do ±2 GB od hooku, u 32bit pod 4 GB. U 64bit programu bylo volno hned před modulem, ve Wine i v Protonu. Když není, zbývá absolutní skok (14 bajtů, přesune víc instrukcí; ověřeno). Když nevyjde nic, skript se nezapne a řekne proč. Pokud vlákno stojí uvnitř přepisovaných bajtů, posuneme ho.
-- **32bit pod Wine 11.23: `mmap` pod 4 GB nejde.** Wine si celé 4 GB rezervuje a cizí mapování uvnitř by časem přepsalo. Používáme proto zbytek 64kB bloku za trvale načteným modulem, kde Wine nealokuje. Je to jen pár stránek na celý program. Pro větší skripty musí krok 6 alokovat přes samotné Wine (`NtAllocateVirtualMemory` ve vlákně cíle). Zkoušený Proton volné místo má.
-- **Syscall user dispatch** mají Wine i Proton zapnutý. Na dobu injection ho vypínáme přes `PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG` a pak vracíme. Je to pojistka: v testu prošla injection ve Wine i bez toho.
+- **Find what writes/accesses:** a hardware watchpoint through `perf_event_open`, which does not stop the game. The kernel requires only the right to read for it, so Yama does not restrict it: **verified**, it works even on a process whose memory we may not open. It shows the address behind the instruction; the disassembler finds the previous one. At most 4 at a time, 8 bytes each. It does not see writes that the kernel makes for the program. Measured with `perf_event_paranoid=2`; a stricter value will probably need the helper. The fallback through debug registers and ptrace is not written yet.
+- **Wine:** `wineserver` uses ptrace as well, and a process can have only one tracer. So we attach briefly and detach right away.
+- **Safe detaching:** the tracer is the helper, not the UI. Before each intervention it records the original bytes and the state of registers. After an error, a timeout or a crash of the UI it restores the bytes, clears the debug registers, detaches and lets the game run on. The kernel removes `perf` watchpoints itself. For a crash of the helper itself, a watchdog process also holds the record. We do not use `PTRACE_O_EXITKILL`. **Verified** with `kill -9` of the UI, of the helper at six points of an intervention, and of a process with a watchpoint: the program runs on and the code is unchanged.
+- **Orphaned thread:** after the death of the tracer the kernel releases the threads at once, so registers cannot be restored in time. A syscall in the target therefore runs from the code `syscall; jmp $`: the thread waits in it until the watchdog restores it. The code lies in the unused end of a page.
+- **Crash of the helper and the watchdog at once:** a finished hook stays written and the program runs on (verified). If both crashed in the middle of a syscall, one thread would stay stuck; we neither verify nor handle this.
+- **32-bit:** new Wine (WoW64) runs a 32-bit game in a 64-bit process. We take the bitness from the PE header and the `CS` selector, not from ELF. **Verified** in Wine and in Proton.
+- **Injection:** stop the threads, run `mmap` in the target, write the code, replace the instructions and let the threads go. We allocate code within ±2 GB of the hook, for 32-bit below 4 GB. For a 64-bit program there was free space right before the module, in Wine and in Proton. If there is none, an absolute jump remains (14 bytes, moves more instructions; verified). If nothing works, the script does not turn on and says why. If a thread stands inside the replaced bytes, we move it.
+- **32-bit under Wine 11.23: `mmap` below 4 GB is not possible.** Wine reserves the whole 4 GB and would eventually overwrite a foreign mapping inside. So we use the rest of the 64 kB block behind a permanently loaded module, where Wine does not allocate. That is only a few pages for the whole program. For larger scripts, step 6 must allocate through Wine itself (`NtAllocateVirtualMemory` in a thread of the target). The Proton we tried has free space.
+- **Syscall user dispatch** is enabled in both Wine and Proton. We turn it off during injection through `PTRACE_SET_SYSCALL_USER_DISPATCH_CONFIG` and then restore it. It is a safeguard: in a test, injection in Wine worked without it as well.
 
 ## Speedhack
 
-Hook zdrojů času vrací `základ + (skutečný − základ) × rychlost`. Při změně rychlosti se základ přepočítá, takže čas neskočí ani necouvne.
-- **Wine:** `QueryPerformanceCounter`, `GetTickCount`, `GetTickCount64`, `timeGetTime` v PE modulech.
-- **Nativně:** `clock_gettime`, `gettimeofday` a spánkové funkce v libc i vDSO.
-- Hry čtoucí přímo `rdtsc` nebo řízené serverem ovlivnit nepůjdou.
+A hook of the time sources returns `base + (real - base) × speed`. When the speed changes, the base is recomputed, so time neither jumps nor goes back.
+- **Wine:** `QueryPerformanceCounter`, `GetTickCount`, `GetTickCount64`, `timeGetTime` in PE modules.
+- **Native:** `clock_gettime`, `gettimeofday` and sleep functions in libc and the vDSO.
+- Games that read `rdtsc` directly or are controlled by a server cannot be affected.
 
-## Formát `.CT`
+## The `.CT` format
 
-XML s kořenem `CheatTable`: vnořené `CheatEntry`, `AssemblerScript`, `LuaScript`, `Structures`, `UserdefinedSymbols`, `CheatCodes`, `Comments`. Offsety jsou hex; poslední uvedený se aplikuje první, což odpovídá veřejné tabulce AssaultHook.
+XML with the root `CheatTable`: nested `CheatEntry`, `AssemblerScript`, `LuaScript`, `Structures`, `UserdefinedSymbols`, `CheatCodes`, `Comments`. Offsets are hex; the last one listed is applied first, which matches the public AssaultHook table.
 
-Původní soubor držíme jako bajty a k položkám si pamatujeme rozsahy. Uložení přepíše jen změněné hodnoty, takže neznámé elementy, pořadí, odsazení i konce řádků zůstanou. Test: otevřít a uložit bez úprav dá bajtově stejný soubor. **Nepodporované části:** po načtení se ukáže souhrn, například „10 z 11 položek funguje, 1 volá `createMenuItem`". Každá dotčená položka má vlastní důvod a nejde zapnout. Nic se nepřeskočí potichu a uložením se nic neztratí.
+We keep the original file as bytes and remember the ranges that belong to entries. Saving replaces only changed values, so unknown elements, order, indentation and line ends stay. Test: opening and saving without edits gives a file identical byte for byte. **Unsupported parts:** a summary appears after loading, for example "10 of 11 entries work, 1 calls `createMenuItem`". Each affected entry has its own reason and cannot be turned on. Nothing is skipped silently and nothing is lost by saving.
 
-## Lua ve v1
+## Lua in v1
 
-Spouští se tabulkový `LuaScript` a bloky `{$lua}` ve skriptech. Seznam vychází z funkcí, které volá 100 veřejných tabulek s Lua:
+The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is based on functions called by 100 public tables with Lua:
 
-| Oblast | Funkce |
+| Area | Functions |
 |---|---|
-| Paměť | `read*` a `write*` pro `Integer`, `SmallInteger`, `Qword`, `Float`, `Double`, `Bytes`, `String`, `Pointer` |
-| Adresy | `getAddress`, `getAddressSafe`, `AOBScan`, `AOBScanUnique`, `registerSymbol`, `unregisterSymbol`, `errorOnLookupFailure` |
-| Proces | `openProcess` (i `OpenProcess`), `getProcessIDFromProcessName`, `getOpenedProcessID`, `getProcesslist`, `getAutoAttachList`, `targetIs64Bit` |
-| Tabulka | `getAddressList`, hledání záznamu podle popisu a ID; `Active`, `Value`, `Address`, `CurrentAddress`, `Type`, `OnActivate`, `OnDeactivate` |
-| Akce | `autoAssemble`, `speedhack_setSpeed`, `createTimer`, `createHotkey`, `sleep`, `showMessage`, `messageDialog`, `print`, `getCEVersion` |
-| Starší názvy | `addresslist_*`, `memoryrecord_*`, `timer_*`, `strings_*`, `stringlist_*`, `object_destroy` pro stejné operace |
+| Memory | `read*` and `write*` for `Integer`, `SmallInteger`, `Qword`, `Float`, `Double`, `Bytes`, `String`, `Pointer` |
+| Addresses | `getAddress`, `getAddressSafe`, `AOBScan`, `AOBScanUnique`, `registerSymbol`, `unregisterSymbol`, `errorOnLookupFailure` |
+| Process | `openProcess` (also `OpenProcess`), `getProcessIDFromProcessName`, `getOpenedProcessID`, `getProcesslist`, `getAutoAttachList`, `targetIs64Bit` |
+| Table | `getAddressList`, finding a record by description and ID; `Active`, `Value`, `Address`, `CurrentAddress`, `Type`, `OnActivate`, `OnDeactivate` |
+| Actions | `autoAssemble`, `speedhack_setSpeed`, `createTimer`, `createHotkey`, `sleep`, `showMessage`, `messageDialog`, `print`, `getCEVersion` |
+| Older names | `addresslist_*`, `memoryrecord_*`, `timer_*`, `strings_*`, `stringlist_*`, `object_destroy` for the same operations |
 
-**Nepodporované volání** skončí chybou s názvem funkce, řádkem a dotčenou položkou, například „`createMenuItem` (řádek 12): Stopar neumí menu z Lua". Zastaví se jen daný skript. Známá jména ohlásíme už po načtení tabulky.
+**An unsupported call** ends with an error that names the function, the line and the affected entry, for example "`createMenuItem` (line 12): Stopar has no menus from Lua". Only that script stops. Known names are reported right after the table is loaded.
 
-### Základní okna
+### Basic windows
 
-Ze 100 tabulek má 48 okno uložené v elementu `<Forms>` a jen 7 ho tvoří kódem. V1 proto umí obojí. Obsah `<Forms>` je binární formulář Lazarus (`TPF0`) v raw deflate, zapsaný jako hex nebo Ascii85; všech 50 oken ze vzorku se podařilo přečíst.
+Of 100 tables, 48 have a window stored in the `<Forms>` element and only 7 create it by code. So v1 can do both. The content of `<Forms>` is a binary Lazarus form (`TPF0`) in raw deflate, written as hex or Ascii85; all 50 windows from the sample could be read.
 
-| Co | Podpora ve v1 (v závorce počet tabulek s prvkem v `<Forms>`) |
+| What | Support in v1 (in brackets the number of tables with the control in `<Forms>`) |
 |---|---|
-| Prvky | Form (42), Button (26), Label (22), ComboBox (12), Panel (9), Edit (8), Image (7), Splitter jako pevná mezera (5), TrackBar (3), ToggleBox (3), ProgressBar (3), CheckBox (3), ListBox (3), GroupBox (2), Memo (1), Timer (1) |
-| Vlastnosti | `Caption`, `Text`, `Left`, `Top`, `Width`, `Height`, `ClientWidth`, `ClientHeight`, `Align`, `Anchors`, `Visible`, `Enabled`, `TabOrder`, `Items`, `ItemIndex`, `Checked`, `Min`, `Max`, `Position`, `ReadOnly`, `MaxLength`, `Picture`, `Stretch` |
-| Události | `OnClick` (tlačítko 25), `OnClose`, `OnChange`, `OnDblClick`, `OnSelect`, `OnTimer` |
-| Funkce | `create*` pro uvedené prvky, `show`, `hide`, `close`, `closeCE` (ukončí jen skript), `getProperty`, `setProperty`, `component_findComponentByName`, starší `form_*`, `control_*`, `listbox_*`, `combobox_*` |
+| Controls | Form (42), Button (26), Label (22), ComboBox (12), Panel (9), Edit (8), Image (7), Splitter as a fixed gap (5), TrackBar (3), ToggleBox (3), ProgressBar (3), CheckBox (3), ListBox (3), GroupBox (2), Memo (1), Timer (1) |
+| Properties | `Caption`, `Text`, `Left`, `Top`, `Width`, `Height`, `ClientWidth`, `ClientHeight`, `Align`, `Anchors`, `Visible`, `Enabled`, `TabOrder`, `Items`, `ItemIndex`, `Checked`, `Min`, `Max`, `Position`, `ReadOnly`, `MaxLength`, `Picture`, `Stretch` |
+| Events | `OnClick` (button 25), `OnClose`, `OnChange`, `OnDblClick`, `OnSelect`, `OnTimer` |
+| Functions | `create*` for the listed controls, `show`, `hide`, `close`, `closeCE` (ends only the script), `getProperty`, `setProperty`, `component_findComponentByName`, the older `form_*`, `control_*`, `listbox_*`, `combobox_*` |
 
-Barvy, písma a styl okrajů se ignorují, okno má vzhled Stoparu. Nepodporovaný prvek nebo událost skončí chybou se jménem a místem. Mimo v1 zůstává menu, kreslení přes `Canvas`, `TreeView`, `ListView` a formuláře trainerů (`TTrainerForm`, 7 tabulek).
+Colors, fonts and border styles are ignored, the window looks like Stopar. An unsupported control or event ends with an error with its name and place. Menus, drawing through `Canvas`, `TreeView`, `ListView` and trainer forms (`TTrainerForm`, 7 tables) stay outside v1.
 
-- **Kreslení:** `stopar-lua` posílá jen popis okna a dostává události. Kreslí ho Stopar přes GPUI. Popis má limit počtu prvků, velikosti a obrázků.
-- **Zavření:** horní lištu kreslí Stopar a skript ji nezmění. Zavřít a „Stop script" fungují i při zaseknutém skriptu; `OnClose` zavření nezabrání.
-- **Proti napodobení:** okno má vždy pruh „Script window" s názvem tabulky, nikdy není modální, nepřekryje dotaz na souhlas ani jiný dialog Stoparu a nedostane jeho focus. Dotaz na souhlas se kreslí v hlavním okně, kam skript kreslit nemůže. Totéž platí pro `showMessage` a `messageDialog`.
+- **Drawing:** `stopar-lua` only sends a description of the window and receives events. Stopar draws it through GPUI. The description has a limit on the number of controls, on size and on images.
+- **Closing:** Stopar draws the title bar and the script cannot change it. Closing and "Stop script" work even when the script is stuck; `OnClose` does not prevent closing.
+- **Against imitation:** the window always has a "Script window" strip with the name of the table, is never modal, does not cover the consent prompt or any other Stopar dialog, and does not get their focus. The consent prompt is drawn in the main window, where a script cannot draw. The same applies to `showMessage` and `messageDialog`.
 
-### Odhad pokrytí
+### Estimated coverage
 
-Ze 100 tabulek by Lua proběhla celá odhadem u **56**, bez oken u 31. Počítalo se staticky: skript nesmí volat žádnou globální funkci mimo seznam a jeho `<Forms>` nesmí mít prvek nebo událost mimo seznam. Nic se nespouštělo, u metod objektů se kontroloval jen výčet známých nepodporovaných a Auto Assembler se nehodnotil, takže jde spíš o horní odhad. Vzorek je zkreslený: 11 repozitářů a 71 tabulek z jediného z nich.
+Of 100 tables, Lua would run completely in an estimated **56**, without windows in 31. It was counted statically: the script must not call any global function outside the list, and its `<Forms>` must not have a control or event outside the list. Nothing was run, for object methods only a list of known unsupported ones was checked, and Auto Assembler was not assessed, so this is rather an upper estimate. The sample is skewed: 11 repositories, and 71 tables from a single one of them.
 
-**Knihovna:** `mlua` 0.12 (MIT) s přibalenou Lua 5.3 (MIT). Cheat Engine má v repozitáři Lua 5.3.0 a knihovny `lua53-64.dll`; verzi v nejnovějším uzavřeném vydání jsem neověřil. Luau má vlastní sandbox, ale nemá 64bit integer čísla a bitové operátory z 5.3, které skripty s adresami potřebují. `piccolo` nemá vydání od června 2024.
+**Library:** `mlua` 0.12 (MIT) with bundled Lua 5.3 (MIT). Cheat Engine has Lua 5.3.0 and the libraries `lua53-64.dll` in its repository; I did not verify the version in the latest closed release. Luau has its own sandbox but lacks the 64-bit integers and bitwise operators of 5.3, which scripts working with addresses need. `piccolo` has had no release since June 2024.
 
-**Bezpečnost:** Lua z tabulky je cizí kód.
-- Nic se nespustí bez souhlasu. Dotaz ukáže kód a co skript používá. Souhlas platí pro přesný obsah souboru, po změně se ptáme znovu. Výchozí volba je otevřít tabulku bez Lua.
-- Skript běží v samostatném procesu bez souborů, sítě a spouštění programů (`seccomp`, Landlock). K dispozici je `string`, `table`, `math`, `utf8`, `coroutine` a z `os` jen `clock`, `time`, `date`. Chybí `io`, `debug`, `package`, `dofile` a načítání bytecode.
-- Skript jde kdykoli zastavit. Nejdřív přes hook v Lua, a když nereaguje, ukončením procesu. Paměť je omezená. Zastavení zruší i timery a hotkeys.
-- **Co sandbox neomezí:** zápis do paměti hry a Auto Assembler. Skript tak může hru shodit nebo do ní vložit kód, který běží s právy uživatele, včetně přístupu k souborům a síti. Dotaz to říká přímo; tabulky je potřeba otevírat jen od lidí, kterým uživatel věří.
+**Security:** Lua from a table is foreign code.
+- Nothing runs without consent. The prompt shows the code and what the script uses. Consent applies to the exact content of the file; after a change we ask again. The default choice is to open the table without Lua.
+- The script runs in a separate process without files, network and starting of programs (`seccomp`, Landlock). Available are `string`, `table`, `math`, `utf8`, `coroutine`, and from `os` only `clock`, `time`, `date`. `io`, `debug`, `package`, `dofile` and loading of bytecode are missing.
+- The script can be stopped at any time. First through a hook in Lua, and if it does not respond, by ending the process. Memory is limited. Stopping also cancels timers and hotkeys.
+- **What the sandbox does not limit:** writing to the game's memory and Auto Assembler. So a script can crash the game or inject code into it that runs with the user's rights, including access to files and the network. The prompt says this directly; tables should be opened only from people the user trusts.
 
-## Po v1: MCP server
+## After v1: MCP server
 
-V1 pro něj připraví jen společné příkazy. Neobsahuje MCP server ani jeho závislosti.
+V1 only prepares the shared commands for it. It contains neither the MCP server nor its dependencies.
 
-- Běží jen lokálně a vidí jen proces, který uživatel vybral v okně.
-- Standardně jen čte. Každý zápis a injection potvrzuje uživatel v okně.
-- Akce agenta jsou v historii a zápisy jdou vrátit. U injection se vrátí původní bajty, ne to, co vložený kód mezitím ve hře udělal.
+- It runs only locally and sees only the process the user picked in the window.
+- By default it only reads. The user confirms each write and injection in the window.
+- The agent's actions are in the history and writes can be undone. For injection, the original bytes are restored, not what the injected code did in the game meanwhile.
 
-## Testovací programy
+## Test programs
 
-Malý program se známými hodnotami: HP jako int a float, pointer chain, kolísající hodnota, funkce s damage a měření času. Varianty: Linux 64bit a 32bit, Windows 64bit a 32bit. Obě PE varianty sestaví `winegcc` bez dalších balíčků, se sekcemi zarovnanými na 512 B jako u her a bez konzole. Wine testy mají vlastní dočasný `WINEPREFIX`. Proton testy pouštějí kopii nainstalovaného Protonu ve Steam Runtime s dočasným prefixem, bez klienta Steam. Co na daném počítači nejde spustit, je ve výpisu `ignored` s důvodem. Tabulky `.CT` potřebujeme také uložené přímo z Cheat Enginu.
+A small program with known values: HP as an int and a float, a pointer chain, a fluctuating value, a function with damage and time measurement. Variants: Linux 64-bit and 32-bit, Windows 64-bit and 32-bit. `winegcc` builds both PE variants without other packages, with sections aligned to 512 B as in games and without a console. Wine tests have their own temporary `WINEPREFIX`. Proton tests run a copy of the installed Proton in the Steam Runtime with a temporary prefix, without the Steam client. What cannot run on a given machine is listed as `ignored` with the reason. We also need `.CT` tables saved directly from Cheat Engine.
 
-## Výsledky kroku 1
+## Results of step 1
 
-Změřeno na kernelu 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 a Proton Experimental 11.0-100 se Steam Linux Runtime 4. Každá buňka platí pro 64 i 32bit; spustí je `cargo test`.
+Measured on kernel 7.4, AMD Zen 5, `ptrace_scope=1`, Wine 11.23 and Proton Experimental 11.0-100 with Steam Linux Runtime 4. Each cell applies to 64-bit and 32-bit unless it says otherwise; `cargo test` runs them.
 
-| Ověření | Nativně | Wine | Proton |
+| Check | Native | Wine | Proton |
 |---|---|---|---|
-| Přístup k vlastnímu potomkovi | ano | ano | ano |
-| Přístup z cizího procesu téhož uživatele | **ne** | **ne** | **ano** |
-| Totéž, když program běží ve vlastním user namespace | ano | ano | je tak vždy |
-| Čtení, zápis, moduly ELF a PE, bitovost | ano | ano | ano |
-| Nalezení hry za launcherem | – | ano | ano |
-| `perf` watchpoint, i z procesu bez přístupu k paměti | ano | ano | ano |
-| Alokace, hook, vrácení bajtů, program běží dál | ano | ano, u 32bit jen pár stránek | ano |
-| `kill -9` helperu, UI a watchpointu | běží dál | běží dál | běží dál |
-| Helper s heslem přes `pkexec` (není připravený k použití) | ano, jen 64bit | ano, jen 32bit | není potřeba |
+| Access to one's own descendant | yes | yes | yes |
+| Access from an unrelated process of the same user | **no** | **no** | **yes** |
+| The same when the program runs in its own user namespace | yes | yes | always the case |
+| Reading, writing, ELF and PE modules, bitness | yes | yes | yes |
+| Finding the game behind a launcher | – | yes | yes |
+| `perf` watchpoint, also from a process without access to the memory | yes | yes | yes |
+| Allocation, hook, restoring bytes, the program runs on | yes | yes, only a few pages for 32-bit | yes |
+| `kill -9` of the helper, the UI and the watchpoint | runs on | runs on | runs on |
+| Helper with a password through `pkexec` (not ready for use) | yes, 64-bit only | yes, 32-bit only | not needed |
 
-**Neověřeno:** skutečná hra, Proton spuštěný klientem Steam, jiné verze Protonu a runtime, Steam ve Flatpaku, CPU Intel, jiné distribuce a souběh s aplikací, kterou právě ladí `wineserver`.
+**Not verified:** a real game, Proton started by the Steam client, other versions of Proton and the runtime, Steam in Flatpak, Intel CPUs, other distributions, and running alongside an application that `wineserver` is just debugging.
 
-## Výsledky kroku 2
+## Results of step 2
 
-Příkazy skenu jsou v `stopar-app`, okno zatím není. `cargo test` porovnává sken s pomalou referenční implementací na náhodných datech a ověřuje ho na testovacích programech nativně, ve Wine i v Protonu, 64 i 32bit. Naměřené časy jsou v [README](README.md#scan-speed).
+The scan commands are in `stopar-app`, there is no window yet. `cargo test` compares the scan with a slow reference implementation on random data and checks it on test programs natively, in Wine and in Proton, 64-bit and 32-bit. Measured times are in the [README](README.md#scan-speed).
 
-- **Hra běží dál:** sken nepoužívá ptrace, jen čte `/proc/pid/mem` na polovině vláken CPU s nižší prioritou. Data tedy nejsou z jednoho okamžiku.
-- **Zmizelá paměť:** `/proc/pid/mem` čte i mapování bez práv, a to jako nuly. Wine na ně mění uvolněnou paměť, proto se čte jen to, co je podle `/proc/pid/maps` na začátku skenu čitelné. Souhrn říká, kolik bajtů se přečetlo, kolik ne a kolik výsledků kvůli tomu odpadlo.
-- **Oblasti:** výchozí je zapisovatelná paměť. Mapování zařízení z `/dev` se nečtou nikdy, čtení registrů grafické karty může mít vedlejší účinky.
-- **Zarovnání:** podle typu, nejvýš 4; jde změnit na mocninu dvou do 4096.
-- **Celá čísla:** bajt se bere jako bez znaménka, delší typy se znaménkem. Přesná hodnota přijme obojí a zadané číslo mimo rozsah znaménko přepne.
-- **Floaty:** `87` najde 86,5 až 87,5, další možnosti jsou useknutí a přesná shoda. Subnormální floaty se u první a druhé možnosti přeskočí, jsou to skoro vždy malá celá čísla.
-- **All:** číselné typy, do kterých se hodnota vejde. Text a pole bajtů mají vlastní typ, nejvýš 4096 bajtů.
-- **Filtr kolísání:** výsledky se po zvolenou dobu kontrolují každých 100 ms. Označené se skryjí, další sken je počítá dál, takže jdou znovu zobrazit. Změnu, která se mezi dvěma kontrolami vrátí, filtr nevidí.
-- **Skupiny snapshotů:** jen číselné typy; vztah jiná, vyšší nebo nižší hodnota po akci.
-- **Prázdný sken:** výsledek nese návrh, co zkusit dál (všechny typy, bez zarovnání, i nezapisovatelnou paměť).
+- **The game runs on:** the scan does not use ptrace, it only reads `/proc/pid/mem` on half of the CPU threads with a lower priority. So the data does not come from a single moment.
+- **Memory that disappeared:** `/proc/pid/mem` also reads mappings without any rights, as zeros. Wine turns freed memory into them, so only what `/proc/pid/maps` lists as readable at the start of the scan is read. The summary says how many bytes were read, how many were not, and how many results were dropped because of that.
+- **Regions:** writable memory by default. Device mappings from `/dev` are never read, because reading registers of a graphics card may have side effects.
+- **Alignment:** by type, at most 4; it can be changed to a power of two up to 4096.
+- **Integers:** a byte is taken as unsigned, longer types as signed. An exact value accepts both, and a typed number out of range switches the sign.
+- **Floats:** `87` finds 86.5 to 87.5; the other options are truncation and an exact match. The first and the second option skip subnormal floats, which are nearly always small integers.
+- **All:** the numeric types that can hold the value. Text and arrays of bytes have types of their own, at most 4096 bytes.
+- **Filter for fluctuating values:** results are checked every 100 ms for a chosen time. Marked ones are hidden; the next scan still includes them, so they can be shown again. The filter does not see a change that returns between two checks.
+- **Snapshot groups:** numeric types only; the relation is a different, higher or lower value after the action.
+- **An empty scan:** the result carries a suggestion of what to try next (all types, no alignment, memory that is not writable as well).
 
-**Neověřeno:** skutečná hra, paměť větší než zhruba 1 GB, jiný CPU a pomalý disk. CI na GitHubu má jen 64bit nativní testy a zatím neproběhlo.
+**Not verified:** a real game, memory larger than about 1 GB, another CPU and a slow disk. CI on GitHub has only 64-bit native tests and has not run yet.
 
-## Pořadí kroků
+## Order of steps
 
-1. **Hotovo:** testovací programy, základ `stopar-app`, `stopar-target`, přímý přístup a helper. Zbývá opravit nálezy z kontroly helperu.
-2. **Hotovo:** sken, filtr kolísání, skupiny snapshotů.
-3. UI: výběr procesu, sken, výsledky, tabulka, freeze; `.CT`.
-4. Pointer scan, hledání base address, porovnání po restartu.
+1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. Fixing the findings of the helper review remains.
+2. **Done:** scan, filter for fluctuating values, snapshot groups.
+3. UI: process picker, scan, results, table, freezing; `.CT`.
+4. Pointer scan, search for the base address, comparison after a restart.
 5. Disassembler, hex view, find what writes/accesses.
-6. Auto Assembler, injection, speedhack. Nejdřív alokace přes Wine pro 32bit programy.
-7. Lua: proces se sandboxem, souhlas, funkce ze seznamu; testy úniku a zastavení nekonečné smyčky.
-8. Základní Lua okna: čtení `<Forms>`, prvky a události, testy zavření a napodobení dialogu.
-9. Průchod na Forgive Me Father 2, screenshoty, README.
+6. Auto Assembler, injection, speedhack. First, allocation through Wine for 32-bit programs.
+7. Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
+8. Basic Lua windows: reading `<Forms>`, controls and events, tests of closing and of imitating a dialog.
+9. A run through on Forgive Me Father 2, screenshots, README.
 
-## Hlavní rizika
+## Main risks
 
-| Riziko | Co s ním |
+| Risk | What to do about it |
 |---|---|
-| Práva u Protonu nefungují podle očekávání | ověřeno, přímý přístup projde; u obyčejného Wine je potřeba helper nebo `stopar run` |
-| Injection rozbije Wine proces | ověřeno na testovacích programech 64 i 32bit; na skutečné hře v kroku 9 |
-| 32bit program pod Wine nemá místo pro větší kód | alokace přes Wine v kroku 6, jinak jasná chyba |
-| Dialekt Auto Assembleru je široký | v1 podporuje vypsanou podmnožinu, jinak jasná chyba |
-| Lua nepokryje všechny tabulky | jasná chyba, měření na větším a pestřejším vzorku před krokem 7 |
-| Okna vypadají jinak než v Cheat Enginu | rozměry a rozložení dodržet, styl ne; porovnat na oknech ze vzorku |
-| Skript napodobí dialog Stoparu | vlastní lišta, označení a zákaz modálních oken |
-| Cizí skript přes hru obejde sandbox | varování v dotazu, výchozí volba bez Lua |
-| GPUI změní API | přesné verze, UI oddělené od jádra |
-| Snapshoty zaberou moc místa | jen zapisovatelná paměť, komprese, limit |
+| Rights with Proton do not work as expected | verified, direct access works; plain Wine needs the helper or `stopar run` |
+| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit; on a real game in step 9 |
+| A 32-bit program under Wine has no room for larger code | allocation through Wine in step 6, otherwise a clear error |
+| The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
+| Lua does not cover all tables | a clear error, measurement on a larger and more varied sample before step 7 |
+| Windows look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
+| A script imitates a Stopar dialog | our own title bar, marking and no modal windows |
+| A foreign script gets around the sandbox through the game | a warning in the prompt, the default choice is without Lua |
+| GPUI changes its API | exact versions, UI separated from the core |
+| Snapshots take too much space | only writable memory, compression, a limit |
