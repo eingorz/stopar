@@ -317,8 +317,8 @@ Rules for version 1:
   with a 64-bit native and a 32-bit Wine program. An
   [installed helper](packaging/README.md) with its policy has not been tested.
 - **The helper was reviewed, its newest changes were not.** The changes for Auto Assembler
-  were checked by an independent reading, and what it found is fixed. Nobody has checked
-  these fixes and the changes for the speedhack again.
+  were checked by an independent reading, and what it found is fixed. These fixes and
+  the speedhack were checked the same way. Nobody has checked the fixes that followed.
 - **Table scripts are untrusted.** Stopar shows a script from a table before it is
   turned on for the first time, and again after any change of it. Code that a script
   adds to the game can do anything your account can, so turn on only scripts from
