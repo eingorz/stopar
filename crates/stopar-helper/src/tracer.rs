@@ -434,9 +434,9 @@ impl Stopped {
         }
     }
 
-    /// Threads in 32-bit Windows code.
-    pub fn in_wine32(&self, mem: &Memory) -> Option<(i32, libc::user_regs_struct)> {
-        self.tids.iter().find_map(|tid| Some((*tid, get_regs(*tid).ok().filter(|r| stacks::in_wine32(mem, r))?)))
+    /// Registers of all threads.
+    pub fn registers(&self) -> Vec<(i32, libc::user_regs_struct)> {
+        self.tids.iter().filter_map(|tid| Some((*tid, get_regs(*tid).ok()?))).collect()
     }
 
     /// Lets a thread continue elsewhere.

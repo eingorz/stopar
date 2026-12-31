@@ -4,7 +4,7 @@
 //! through the TEB: it points to itself and to the PEB, so it can be found without ptrace.
 
 use crate::{Mapping, Memory, Result};
-use std::{collections::HashMap, fs::File, os::unix::fs::FileExt};
+use std::{collections::HashMap, fs::File, ops::Range, os::unix::fs::FileExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bits {
@@ -117,14 +117,26 @@ impl CodeSpace {
     /// a foreign mapping inside the reservation. It allocates only in 64 kB units, though, so it does not
     /// use the rest of the last block of a module while that is loaded. So only modules that are never unloaded count.
     pub fn wine_slack(&self, maps: &[Mapping], size: u64) -> Option<u64> {
-        const GRANULARITY: u64 = 0x1_0000;
-        self.module_ends.iter().find_map(|&end| {
-            let block_end = end.checked_next_multiple_of(GRANULARITY).filter(|e| *e <= 1 << 32)?;
+        self.rests_of_blocks().find_map(|rest| {
             maps.iter().filter(|m| !m.read && !m.write && !m.exec && !m.is_file()).find_map(|m| {
-                let start = m.start.max(end);
-                (start.checked_add(size)? <= m.end.min(block_end)).then_some(start)
+                let start = m.start.max(rest.start);
+                (start.checked_add(size)? <= m.end.min(rest.end)).then_some(start)
             })
         })
+    }
+
+    /// Memory that somebody has already allocated in the space from [`wine_slack`](Self::wine_slack).
+    pub fn used_slack<'a>(&'a self, maps: &'a [Mapping]) -> impl Iterator<Item = Range<u64>> + 'a {
+        self.rests_of_blocks().flat_map(|rest| {
+            let own = maps.iter().filter(|m| m.read && m.write && m.exec && !m.is_file());
+            own.map(move |m| m.start.max(rest.start)..m.end.min(rest.end)).filter(|r| r.start < r.end)
+        })
+    }
+
+    fn rests_of_blocks(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        const GRANULARITY: u64 = 0x1_0000;
+        let block_end = |end: u64| end.checked_next_multiple_of(GRANULARITY).filter(|e| *e <= 1 << 32);
+        self.module_ends.iter().filter_map(move |&end| Some(end..block_end(end)?))
     }
 }
 
@@ -446,5 +458,9 @@ mod tests {
         assert_eq!(space(0x400000).wine_slack(&maps, 0x1000), None);
         assert_eq!(space(u64::MAX - 0xfff).wine_slack(&maps, 0x1000), None);
         assert_eq!(space(0x40a000).wine_slack(&maps, u64::MAX), None);
+        let used = parse("400000-40a000 r-xp 0 0:0 7 /g.exe\n40a000-40b000 rwxp 0 0:0 0\n40b000-900000 ---p 0 0:0 0\n");
+        assert_eq!(space(0x40a000).wine_slack(&used, 0x1000), Some(0x40b000));
+        assert!(space(0x40a000).used_slack(&used).eq([0x40a000..0x40b000]));
+        assert_eq!(space(0x40a000).used_slack(&maps).count(), 0);
     }
 }

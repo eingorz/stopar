@@ -87,8 +87,8 @@ pub struct Linked {
 
 /// A part of a script with its patterns found.
 #[derive(Debug, Clone)]
-pub struct Resolved<'a> {
-    section: &'a Section,
+pub struct Resolved {
+    section: Section,
     known: Known,
     pub allocs: Vec<Alloc>,
 }
@@ -131,14 +131,39 @@ fn matches(pattern: &Pattern, bytes: &[u8]) -> bool {
     pattern.len() == bytes.len() && pattern.iter().zip(bytes).all(|((byte, mask), b)| b & mask == *byte)
 }
 
+/// What a script does, for showing it before it is turned on. Names are as in the script.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Uses {
+    /// Memory for its own code and values.
+    pub allocated: Vec<String>,
+    pub patterns: Vec<String>,
+    pub registered: Vec<String>,
+}
+
 impl Script {
+    pub fn uses(&self) -> Uses {
+        let mut out = Uses::default();
+        for (_, command) in self.enable.commands.iter().chain(&self.disable.commands) {
+            let (list, name) = match command {
+                Command::Alloc { name, .. } => (&mut out.allocated, name),
+                Command::Scan { name, .. } => (&mut out.patterns, name),
+                Command::Register(name) => (&mut out.registered, name),
+                _ => continue,
+            };
+            if !list.contains(name) {
+                list.push(name.clone());
+            }
+        }
+        out
+    }
+
     /// Whether there is anything to do for turning the script off.
     pub fn has_disable(&self) -> bool {
         !self.disable.code.is_empty() || !self.disable.commands.is_empty()
     }
 
     /// Prepares `[ENABLE]`, or `[DISABLE]` with the names that enabling has left behind.
-    pub fn resolve(&self, enable: bool, known: &Known, game: &dyn Game) -> Result<Resolved<'_>, Vec<Problem>> {
+    pub fn resolve(&self, enable: bool, known: &Known, game: &dyn Game) -> Result<Resolved, Vec<Problem>> {
         let section = if enable { &self.enable } else { &self.disable };
         let (mut known, mut problems, mut allocs) = (known.clone(), Vec::new(), Vec::new());
         for (line, command) in &section.commands {
@@ -191,7 +216,11 @@ impl Script {
             }
             allocs.push(Alloc { name: name.clone(), size: *size, near, global: *global });
         }
-        if problems.is_empty() { Ok(Resolved { section, known, allocs }) } else { Err(finish(problems)) }
+        if problems.is_empty() {
+            Ok(Resolved { section: section.clone(), known, allocs })
+        } else {
+            Err(finish(problems))
+        }
     }
 }
 
@@ -223,7 +252,7 @@ struct Placed<'a> {
     statement: &'a Statement,
 }
 
-impl Resolved<'_> {
+impl Resolved {
     /// Without `near`, memory should be close to the first code that the script changes.
     pub fn hint(&self, game: &dyn Game) -> Option<u64> {
         let scope = Scope::new(&self.known, game);
@@ -318,7 +347,13 @@ impl Resolved<'_> {
                 _ => {}
             }
         }
+        let own: Vec<Range<u64>> = self
+            .allocs
+            .iter()
+            .filter_map(|a| known.get(&a.name).map(|start| *start..start.saturating_add(a.size)))
+            .collect();
         let is_call = |p: &Placed| match p.statement {
+            _ if !own.iter().any(|o| o.contains(&p.addr)) => false,
             Statement::Instruction { mnemonic, .. } => *mnemonic == Mnemonic::Call,
             // Bytes may be anything, so look at what could be a call in them.
             _ => p.bytes.iter().any(|b| matches!(b, 0xe8 | 0xff | 0x9a)),

@@ -7,6 +7,7 @@ mod pointers;
 mod rig;
 mod root;
 mod scan;
+mod script;
 mod table;
 mod watch;
 
@@ -96,12 +97,21 @@ fn trials() -> Vec<Trial> {
         each("watch_narrows_the_pointer_scan", &perf, watch::narrows_the_pointer_scan);
         each("memory_shows_code_and_bytes", &None, watch::shows_memory);
         each("memory_changes_code", if proton { &None } else { &unshare }, watch::changes_code);
+        let foreign = if proton { &None } else { &unshare };
+        each("many_helpers_one_after_another", foreign, checks::many_helpers);
+        each("script_from_an_instruction", foreign, script::from_an_instruction);
+        each("script_all_or_nothing", foreign, script::all_or_nothing);
+        each("script_from_a_table_after_a_restart", foreign, script::from_a_table);
+        each("script_killed_at_any_moment", foreign, script::killed_at_any_moment);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);
         }
         if kind.bits == 64 {
             each("hook_with_absolute_jump", &None, checks::hook_far);
+        }
+        if (kind.platform, kind.bits) == (Platform::Wine, 32) {
+            each("allocation_in_a_sleeping_program", &None, checks::sleeping_program);
         }
         if !proton {
             each("access_in_user_namespace", &unshare, checks::access_in_user_namespace);
@@ -127,6 +137,11 @@ fn trials() -> Vec<Trial> {
                 reason,
                 Box::new(move || checks::kill_during(kind, stage)),
             );
+        }
+        for stage in checks::WINE_STAGES.into_iter().filter(|_| wine32) {
+            let reason = kind.missing().or(faults.clone());
+            let run = Box::new(move || checks::kill_during_sleep(kind, stage));
+            add(format!("{}::kill_in_sleep_during::{stage}", kind.name()), reason, run);
         }
         if (kind.platform, kind.bits) == (Platform::Native, 64) || (kind.platform, kind.bits) == (Platform::Wine, 32) {
             let reason = kind.missing().or(password.clone());

@@ -4,14 +4,17 @@
 //! Scans run in the background: the command returns at once and [`Command::JobStatus`] or
 //! [`Command::WaitJob`] tells how far it is. The game is never stopped.
 
+mod allowed;
 mod freeze;
 mod memory;
 mod places;
 mod pointers;
 mod scan;
+mod script;
 mod selection;
 pub mod settings;
 mod table;
+mod template;
 mod watch;
 mod worker;
 
@@ -21,7 +24,7 @@ pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, Path
 pub use scan::{Config, FilterInfo, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
 pub use selection::{Rule, Selection};
 pub use settings::Settings;
-pub use stopar_asm::Flow;
+pub use stopar_asm::{Bits as CodeBits, Flow, Problem as ScriptProblem, Uses as ScriptUses};
 pub use stopar_core as core;
 pub use stopar_table::{self as cheat_table, Entry, EntryKind, Fields, Key, Style, ValueKind};
 pub use stopar_target::watch::Access as Watching;
@@ -30,11 +33,13 @@ pub use table::{EntryValue, Live, TableInfo, unsupported};
 pub use watch::{LastOffset, WatchInfo, WatchRow, WatchState};
 pub use worker::Worker;
 
+use allowed::Allowed;
 use freeze::Freezer;
 use memory::{Mapped, Notes, Seen};
 use places::Places;
 use pointers::{Game, Pointers};
 use scan::Scan;
+use script::{Failed, Job, Prepared, Scripts, View, when_free};
 use std::{
     collections::HashMap,
     fmt,
@@ -42,6 +47,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use stopar_asm::{Problem, Script};
 use stopar_core::{Compare, FloatMatch, InputError, Kind, Relation, ValueType};
 use stopar_helper::{Client, protocol::FailKind};
 use stopar_table::AddressError;
@@ -58,8 +64,6 @@ const MAPS_FOR: Duration = Duration::from_millis(250);
 const LABELS_FOR: Duration = Duration::from_secs(1);
 /// Most entries of the table whose addresses are looked up as names.
 const MAX_NAMES: usize = 2000;
-/// How long to wait for threads of the game to leave code that is to be changed.
-const LEAVE_CODE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
@@ -71,6 +75,8 @@ pub enum Origin {
 pub enum Effect {
     Read,
     Write,
+    /// Adds code to the game, which can do anything the user can. Only the user may ask for it.
+    Inject,
     /// Starts the helper, which can change the code of the game. Only the user may ask for it.
     Elevate,
     /// Opens or writes a file. Only the user may ask for it.
@@ -279,6 +285,50 @@ pub enum Command {
         key: Key,
         on: bool,
     },
+    /// Text of a script with what it does and what is wrong with it.
+    Script {
+        key: Key,
+    },
+    /// The same for a text that is just being written. It is not run, and no game is needed.
+    CheckScript {
+        text: String,
+    },
+    AddScript {
+        parent: Option<Key>,
+        description: String,
+        text: String,
+    },
+    /// Changes the text of a script. If the script is on, it stays as it was turned on.
+    SetScript {
+        key: Key,
+        text: String,
+    },
+    /// Adds a script that replaces the instruction at the address by a jump to new code and back.
+    CreateScript {
+        addr: u64,
+        description: String,
+    },
+    /// Allows a script from somebody else to run, if its text is still this one. `remember` keeps that also for
+    /// the next run of Stopar.
+    AllowScript {
+        key: Key,
+        text: String,
+        remember: bool,
+    },
+    /// Turns a script on: all of its changes at once, or none. Returns [`Error::NotAllowed`] for a script from
+    /// somebody else that the user has not seen yet.
+    EnableScript {
+        key: Key,
+    },
+    /// Runs `[DISABLE]` and checks that the original bytes are back.
+    DisableScript {
+        key: Key,
+    },
+    /// Bytes of instructions at an address, without writing them.
+    Assemble {
+        addr: u64,
+        text: String,
+    },
     /// Finds pointer paths to an address, which stay valid after a restart of the game. Without options,
     /// Stopar chooses them. Replaces earlier paths for the same program.
     FindPaths {
@@ -353,6 +403,9 @@ impl Command {
             | Command::UndoLast
             | Command::SetEntryValue { .. }
             | Command::Freeze { .. } => Effect::Write,
+            Command::EnableScript { .. } | Command::DisableScript { .. } | Command::AllowScript { .. } => {
+                Effect::Inject
+            }
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
             _ => Effect::Read,
@@ -388,6 +441,11 @@ pub enum Reply {
     Table(TableInfo),
     Values(Vec<EntryValue>),
     Added(Vec<Key>),
+    Script(Box<ScriptInfo>),
+    /// What is wrong in a script.
+    Problems(Vec<Problem>),
+    /// What the user should know about turning a script off.
+    Disabled(Vec<String>),
     Undone(Undone),
     Done,
 }
@@ -403,6 +461,18 @@ pub struct Status {
 pub enum Undone {
     Write { addr: u64 },
     Edit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptInfo {
+    pub text: String,
+    pub uses: ScriptUses,
+    pub problems: Vec<Problem>,
+    /// The user wrote it or has allowed it.
+    pub allowed: bool,
+    pub on: bool,
+    /// It has been changed since it was turned on.
+    pub changed: bool,
 }
 
 /// One address in detail.
@@ -462,6 +532,17 @@ pub enum Error {
     },
     /// More code than can be changed at once.
     TooMuchCode,
+    /// A script from somebody else that the user has not allowed.
+    NotAllowed,
+    /// What is wrong in a script. Nothing in the game has changed.
+    Script(Vec<Problem>),
+    /// Another script or a change by hand has replaced the same code.
+    ScriptOverlaps,
+    /// Threads of the game stay in the code that is to be replaced.
+    CodeInUse,
+    /// The text of the script is another one than what the user has seen.
+    ScriptChanged,
+    NoTemplate(String),
     /// A value in code cannot be kept by writing it again and again.
     FrozenCode,
     /// The program that changes code is missing.
@@ -491,6 +572,18 @@ impl From<stopar_target::Error> for Error {
 impl From<stopar_helper::Error> for Error {
     fn from(e: stopar_helper::Error) -> Self {
         if e.is(FailKind::Permission) { Error::NeedsHelper } else { Error::Helper(e) }
+    }
+}
+
+impl From<Failed> for Error {
+    fn from(e: Failed) -> Self {
+        match e {
+            Failed::Problems(problems) => Error::Script(problems),
+            Failed::Taken => Error::ScriptOverlaps,
+            Failed::Busy => Error::CodeInUse,
+            Failed::Helper(e) => e.into(),
+            Failed::Target(e) => e.into(),
+        }
     }
 }
 
@@ -554,6 +647,21 @@ impl fmt::Display for Error {
                 write!(f, "code at {addr:X} is already changed, take that back with Ctrl Z first")
             }
             Error::TooMuchCode => write!(f, "at most {MAX_CODE} bytes of code can be changed at once"),
+            Error::NotAllowed => write!(f, "this script comes from the table and has not been allowed yet"),
+            Error::Script(problems) => match problems.first() {
+                Some(Problem { line, text }) => write!(f, "line {line}: {text}"),
+                None => write!(f, "the script cannot be used"),
+            },
+            Error::ScriptOverlaps => write!(
+                f,
+                "the script changes code that another script or a change by hand has already replaced, take that back \
+                 first"
+            ),
+            Error::CodeInUse => {
+                write!(f, "the game is just running the code that is to be changed, try it again in a moment")
+            }
+            Error::ScriptChanged => write!(f, "the script has changed meanwhile, look at it again"),
+            Error::NoTemplate(why) => write!(f, "{why}"),
             Error::FrozenCode => {
                 write!(f, "this address is in the code of the game, so it can be changed but not frozen")
             }
@@ -609,6 +717,9 @@ pub struct Session {
     freeze_interval: Duration,
     seen: Seen,
     labels: Option<(Instant, u64, HashMap<u64, String>)>,
+    scripts: Scripts,
+    allowed: Allowed,
+    threads: usize,
 }
 
 struct Target {
@@ -653,7 +764,7 @@ impl Target {
     }
 }
 
-fn read(memory: &Memory, maps: &[Mapping], addr: u64, len: usize) -> Option<Vec<u8>> {
+pub(crate) fn read(memory: &Memory, maps: &[Mapping], addr: u64, len: usize) -> Option<Vec<u8>> {
     // The kernel reads memory without any rights as zeros, but it holds no value.
     let mut at = addr;
     let end = addr.checked_add(len as u64)?;
@@ -697,6 +808,9 @@ impl Session {
         Self {
             helper_path: config.helper.clone(),
             freeze_interval: config.freeze_interval,
+            scripts: Scripts::default(),
+            allowed: Allowed::load(config.allowed_scripts.clone()),
+            threads: config.threads,
             pointers: Pointers::new(config.paths.clone(), config.max_paths, config.path_memory),
             scan: Scan::new(config),
             target: None,
@@ -721,7 +835,7 @@ impl Session {
     }
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
-        if matches!(command.effect(), Effect::Elevate | Effect::File) && origin != Origin::User {
+        if matches!(command.effect(), Effect::Elevate | Effect::File | Effect::Inject) && origin != Origin::User {
             return Err(Error::UserOnly);
         }
         self.settle();
@@ -794,6 +908,8 @@ impl Session {
             Command::UndoAnyway => self.undo(true).map(Reply::Undone),
             Command::UndoLast => {
                 if self.table.last_edit() > self.written.last().copied() {
+                    let left = self.table.keys_after_undo();
+                    self.disable_all(|key| !left.contains(&key))?;
                     self.table.undo();
                     self.release_missing();
                     return Ok(Reply::Undone(Undone::Edit));
@@ -817,11 +933,15 @@ impl Session {
                 Ok(Reply::Evaluated(addr, bytes.map(|b| fields.kind.show(&b, Style::default()))))
             }
             Command::NewTable => {
+                self.disable_all(|_| true)?;
                 self.release_all();
                 self.table.reset();
                 Ok(Reply::Done)
             }
             Command::OpenTable { path } => {
+                // First, so that a file that cannot be read leaves everything as it was.
+                stopar_table::Table::parse(stopar_table::read(&path)?.0)?;
+                self.disable_all(|_| true)?;
                 self.table.open(&path)?;
                 self.release_all();
                 Ok(Reply::Table(self.table.info()))
@@ -873,6 +993,8 @@ impl Session {
                 Ok(Reply::Done)
             }
             Command::RemoveEntry { key } => {
+                let inside = self.with_children(key);
+                self.disable_all(|key| inside.contains(&key))?;
                 self.edit(|t| t.remove(key))?;
                 self.release_missing();
                 Ok(Reply::Done)
@@ -937,6 +1059,61 @@ impl Session {
                 let mut rows = self.scan.rows(&target.memory, &target.places, &maps, offset, limit);
                 rows.iter_mut().for_each(|row| row.paths = self.pointers.leading_to(row.addr));
                 Ok(Reply::Results(rows))
+            }
+            Command::Script { key } => {
+                let text = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
+                let on = self.scripts.enabled.iter().find(|e| e.key == key);
+                let info = ScriptInfo {
+                    problems: self.script_problems(&text),
+                    uses: Script::parse(&text).map(|s| s.uses()).unwrap_or_default(),
+                    allowed: self.allowed.has(&text),
+                    on: on.is_some(),
+                    changed: on.is_some_and(|e| e.source != text),
+                    text,
+                };
+                Ok(Reply::Script(Box::new(info)))
+            }
+            Command::CheckScript { text } => Ok(Reply::Problems(self.script_problems(&text))),
+            Command::AddScript { parent, description, text } => {
+                let key = self.edit(|t| t.add_script(parent, &description, &text))?;
+                self.trust(origin, key);
+                Ok(Reply::Added(vec![key]))
+            }
+            Command::SetScript { key, text } => {
+                let old = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
+                // A script from somebody else stays one, whatever the user changes in it.
+                let own = old.trim().is_empty() || self.allowed.has(&old);
+                self.edit(|t| t.set_script(key, &text))?;
+                self.scripts.failed.remove(&key);
+                if own {
+                    self.trust(origin, key);
+                }
+                Ok(Reply::Done)
+            }
+            Command::CreateScript { addr, description } => {
+                let notes = Notes { patched: self.patched(), ..Notes::default() };
+                let around = self.mapped()?.view().code(addr, 60, 120, &notes);
+                let (before, lines) = around.lines.split_at(around.at);
+                let text = template::template(&self.view()?, &template::Around { lines, before });
+                let text = text.map_err(Error::NoTemplate)?;
+                let key = self.edit(|t| t.add_script(None, &description, &text))?;
+                self.trust(origin, key);
+                Ok(Reply::Added(vec![key]))
+            }
+            Command::AllowScript { key, text, remember } => {
+                if self.table.table.script(key).as_deref() != Some(&text) {
+                    return Err(Error::ScriptChanged);
+                }
+                self.allowed.add(&text, remember);
+                Ok(Reply::Done)
+            }
+            Command::EnableScript { .. } | Command::DisableScript { .. } => match self.script_job(&command)? {
+                Some(job) => self.finish_script(job.prepare()),
+                None => Ok(Reply::Done),
+            },
+            Command::Assemble { addr, text } => {
+                let view = self.view()?;
+                Ok(Reply::Bytes(stopar_asm::assemble(&text, addr, &view).map_err(Error::Script)?))
             }
             Command::FindPaths { addr, kind, name, options, last } => {
                 self.scan.idle()?;
@@ -1021,7 +1198,13 @@ impl Session {
         (self.seen, self.labels) = (Seen::default(), None);
         self.table.forget_values();
         let memory = Arc::new(memory);
-        let places = Arc::new(Places::new(memory.clone(), bits, &maps));
+        let program = match details.runtime {
+            Runtime::Native => details.program.rsplit('/').next().unwrap_or_default(),
+            _ => &details.file,
+        };
+        let places = Arc::new(Places::new(memory.clone(), bits, &maps, program));
+        // The helper of the program before puts its code back when it ends.
+        self.scripts = Scripts::default();
         self.scan.reset(Some(places.clone()));
         self.target = Some(Target {
             freezer: Freezer::new(memory.clone(), places.clone(), self.freeze_interval),
@@ -1104,6 +1287,16 @@ impl Session {
         if before == bytes {
             return Ok(Reply::Done);
         }
+        self.start_helper()?;
+        let client = self.helper.as_mut().ok_or(Error::Internal)?;
+        let result = when_free(|| client.patch(addr, &before, &bytes, &[]));
+        let patch = Some(result.map_err(|e| self.helper_failed(e))?);
+        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch });
+        Ok(Reply::Done)
+    }
+
+    /// The helper for changes of code. For a game that can be opened without it, it is started only now.
+    fn start_helper(&mut self) -> Result<(), Error> {
         let pid = self.memory()?.pid();
         if self.helper.is_none() {
             if !self.helper_path.is_file() {
@@ -1111,19 +1304,128 @@ impl Session {
             }
             self.helper = Some(open_with_helper(&self.helper_path, pid, false)?.1);
         }
-        let client = self.helper.as_mut().ok_or(Error::Internal)?;
-        let deadline = Instant::now() + LEAVE_CODE;
-        let result = loop {
-            match client.patch(addr, &before, &bytes, &[]) {
-                Err(e) if e.is(FailKind::Busy) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                result => break result,
-            }
+        Ok(())
+    }
+
+    /// The game as scripts see it.
+    fn view(&self) -> Result<View, Error> {
+        let target = self.target()?;
+        Ok(View {
+            memory: target.memory.clone(),
+            places: target.places.clone(),
+            maps: Arc::new(maps::read(target.memory.pid())?),
+            bits: target.bits,
+            threads: self.threads,
+            hidden: self.scripts.memory(),
+        })
+    }
+
+    /// What is wrong in the script itself, whatever the game.
+    fn script_problems(&self, text: &str) -> Vec<Problem> {
+        let bits = self.target.as_ref().map(|t| memory::asm_bits(t.bits));
+        let check = |script: Script| match bits {
+            Some(bits) => script.check(bits),
+            None => script.check(CodeBits::B64).or_else(|wide| script.check(CodeBits::B32).map_err(|_| wide)),
         };
-        let patch = Some(result.map_err(|e| self.helper_failed(e))?);
-        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch });
+        Script::parse(text).and_then(check).err().unwrap_or_default()
+    }
+
+    /// Scripts the user writes need no permission.
+    fn trust(&mut self, origin: Origin, key: Key) {
+        if origin == Origin::User
+            && let Some(text) = self.table.table.script(key)
+        {
+            self.allowed.add(&text, false);
+        }
+    }
+
+    /// What turning a script on or off needs, for [`Job::prepare`] on any thread. `None` if it is done already.
+    pub(crate) fn script_job(&mut self, command: &Command) -> Result<Option<Job>, Error> {
+        self.settle();
+        let (key, enable) = match command {
+            Command::EnableScript { key } => (*key, true),
+            Command::DisableScript { key } => (*key, false),
+            _ => return Err(Error::Internal),
+        };
+        if self.scripts.is_on(key) == enable {
+            return Ok(None);
+        }
+        let view = self.view()?;
+        if let Some(on) = self.scripts.enabled.iter().find(|e| e.key == key) {
+            // What was turned on is what has to be turned off, even if the text has changed since.
+            let (name, source, known) = (on.name.clone(), on.source.clone(), on.known.clone());
+            // Patterns in this part may be in the memory of the script.
+            return Ok(Some(Job { key, name, source, enable, known, view: View { hidden: Vec::new(), ..view } }));
+        }
+        let source = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
+        if !self.allowed.has(&source) {
+            return Err(Error::NotAllowed);
+        }
+        let name = self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default();
+        Ok(Some(Job { key, name, source, enable, known: Default::default(), view }))
+    }
+
+    /// The second half of turning a script on or off.
+    pub(crate) fn finish_script(&mut self, prepared: Prepared) -> Result<Reply, Error> {
+        let (key, enable) = (prepared.job.key, prepared.job.enable);
+        // The game, the table or the script may be another one since the script was prepared.
+        let same_game = self.target.as_ref().is_some_and(|t| Arc::ptr_eq(&t.memory, &prepared.job.view.memory));
+        let same_text = !enable || self.table.table.script(key).as_ref() == Some(&prepared.job.source);
+        if !same_game || !same_text || self.scripts.is_on(key) == enable {
+            return Err(Error::ScriptChanged);
+        }
+        let (source, pid) = (prepared.job.source.clone(), prepared.job.view.memory.pid());
+        let result = if enable { self.enable(prepared) } else { self.disable(prepared) };
+        // Memory of the script has just appeared or disappeared.
+        if let (Some(target), Ok(maps)) = (&mut self.target, maps::read(pid)) {
+            target.maps = (Instant::now(), Arc::new(maps));
+        }
+        match &result {
+            Ok(_) => {
+                self.scripts.failed.remove(&key);
+                if enable {
+                    self.allowed.add(&source, true);
+                }
+            }
+            Err(e) => drop(self.scripts.failed.insert(key, e.to_string())),
+        }
+        result
+    }
+
+    fn enable(&mut self, prepared: Prepared) -> Result<Reply, Error> {
+        if let Err(problems) = &prepared.resolved {
+            return Err(Error::Script(problems.clone()));
+        }
+        self.start_helper()?;
+        let client = self.helper.as_mut().ok_or(Error::Internal)?;
+        let result = self.scripts.enable(prepared, client);
+        result.map_err(|e| self.script_failed(e))?;
         Ok(Reply::Done)
+    }
+
+    fn disable(&mut self, prepared: Prepared) -> Result<Reply, Error> {
+        let result = self.scripts.disable(prepared, self.helper.as_mut());
+        result.map(Reply::Disabled).map_err(|e| self.script_failed(e))
+    }
+
+    fn script_failed(&mut self, e: Failed) -> Error {
+        match e {
+            Failed::Helper(e) => self.helper_failed(e),
+            e => e.into(),
+        }
+    }
+
+    /// Turns off scripts, for example because their entries are to disappear.
+    fn disable_all(&mut self, which: impl Fn(Key) -> bool) -> Result<(), Error> {
+        let keys: Vec<Key> = self.scripts.enabled.iter().map(|e| e.key).filter(|key| which(*key)).collect();
+        for key in keys {
+            if !self.target()?.memory.is_alive() {
+                self.scripts.enabled.retain(|e| e.key != key);
+            } else if let Some(job) = self.script_job(&Command::DisableScript { key })? {
+                self.finish_script(job.prepare())?;
+            }
+        }
+        Ok(())
     }
 
     /// After its crash everything the helper changed is as before, so there is nothing to undo.
@@ -1133,13 +1435,21 @@ impl Session {
             let mut keep = self.history.iter().map(|h| h.patch.is_none());
             self.written.retain(|_| keep.next().unwrap_or(true));
             self.history.retain(|h| h.patch.is_none());
+            for script in std::mem::take(&mut self.scripts.enabled) {
+                self.scripts.failed.insert(script.key, "turned off, because the helper has ended".into());
+                if let Some(target) = &self.target {
+                    target.places.keep_symbols(|s| s.owner != Some(script.key));
+                }
+            }
         }
         e.into()
     }
 
     fn patched(&self) -> Vec<std::ops::Range<u64>> {
         let changed = self.history.iter().filter(|h| h.patch.is_some());
-        changed.map(|h| h.addr..h.addr.saturating_add(h.after.len() as u64)).collect()
+        let by_hand = changed.map(|h| h.addr..h.addr.saturating_add(h.after.len() as u64));
+        let scripts = self.scripts.enabled.iter().flat_map(|e| &e.replaced);
+        by_hand.chain(scripts.map(|r| r.addr..r.addr.saturating_add(r.original.len() as u64))).collect()
     }
 
     fn mapped(&mut self) -> Result<Opened, Error> {
@@ -1224,16 +1534,20 @@ impl Session {
         }
     }
 
-    fn release_with_children(&mut self, key: Key) {
-        let Some(target) = &self.target else { return };
+    fn with_children(&self, key: Key) -> Vec<Key> {
         let entries = self.table.table.entries();
         let mut inside = vec![false; entries.len()];
         for (i, entry) in entries.iter().enumerate() {
             inside[i] = entry.key == key || entry.parent.is_some_and(|p| inside[p]);
-            if inside[i] {
-                target.freezer.release(entry.key);
-            }
         }
+        entries.iter().zip(inside).filter(|(_, inside)| *inside).map(|(e, _)| e.key).collect()
+    }
+
+    fn release_with_children(&mut self, key: Key) {
+        let Some(target) = &self.target else { return };
+        self.with_children(key).into_iter().for_each(|key| {
+            target.freezer.release(key);
+        });
     }
 
     fn entry_address(&self, key: Key) -> Result<u64, Error> {
@@ -1254,7 +1568,16 @@ impl Session {
         };
         let maps = target.maps();
         let frozen = target.freezer.keys();
-        self.table.values(keys, &target.places, |addr, len| read(&target.memory, &maps, addr, len), &frozen)
+        let mut values =
+            self.table.values(keys, &target.places, |addr, len| read(&target.memory, &maps, addr, len), &frozen);
+        for value in &mut values {
+            if self.scripts.is_on(value.key) && target.memory.is_alive() {
+                (value.live, value.frozen) = (Live::Enabled, true);
+            } else if let Some(why) = self.scripts.failed.get(&value.key) {
+                value.live = Live::Problem(table::capitalized(why));
+            }
+        }
+        values
     }
 
     fn inspect(&mut self, addr: u64, kind: ValueKind) -> Result<Inspected, Error> {
@@ -1308,6 +1631,25 @@ mod tests {
         ] {
             assert!(matches!(session.execute(Origin::Lua, command), Err(Error::UserOnly)));
         }
+    }
+
+    #[test]
+    fn scripts_must_not_allow_scripts() {
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        let text = "[ENABLE]\n[DISABLE]\n".to_owned();
+        let add = Command::AddScript { parent: None, description: "x".into(), text: text.clone() };
+        let Ok(Reply::Added(keys)) = session.execute(Origin::Lua, add) else { panic!("not added") };
+        let key = keys[0];
+        for command in [
+            Command::AllowScript { key, text, remember: false },
+            Command::EnableScript { key },
+            Command::DisableScript { key },
+        ] {
+            assert_eq!(command.effect(), Effect::Inject);
+            assert!(matches!(session.execute(Origin::Lua, command), Err(Error::UserOnly)));
+        }
+        let Ok(Reply::Script(info)) = session.execute(Origin::User, Command::Script { key }) else { panic!() };
+        assert!(!info.allowed);
     }
 
     #[test]

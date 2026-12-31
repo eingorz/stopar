@@ -1,6 +1,6 @@
 //! Runs a session on a thread of its own, so that the window never waits for it.
 
-use crate::{Command, Config, Error, Origin, Reply, Session};
+use crate::{Command, Config, Effect, Error, Origin, Reply, Session, script::Prepared};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -16,6 +16,11 @@ enum Message {
     Run(Origin, Command, Answer),
     /// The helper has started, or the user has closed the password prompt.
     Attach(Opened, Answer),
+    /// A script is to be prepared on another thread.
+    Script(Origin, Command, Answer),
+    Prepared(Box<Prepared>, Answer),
+    /// The session itself can send messages too, so its queue never closes on its own.
+    End,
 }
 
 /// Dropping it ends the session, which releases frozen values.
@@ -28,6 +33,7 @@ impl Worker {
     pub fn start(config: Config) -> Self {
         let helper = config.helper.clone();
         let (queue, messages) = channel();
+        let back = queue.clone();
         thread::Builder::new()
             .name("session".into())
             .spawn(move || {
@@ -45,6 +51,33 @@ impl Worker {
                             let mut opened = Some(opened);
                             answer(guarded(&mut || session.attach_opened(opened.take().ok_or(Error::Internal)??)));
                         }
+                        Message::Script(origin, command, answer) => {
+                            let mut job = None;
+                            let result = guarded(&mut || {
+                                if command.effect() == Effect::Inject && origin != Origin::User {
+                                    return Err(Error::UserOnly);
+                                }
+                                job = session.script_job(&command)?;
+                                Ok(Reply::Done)
+                            });
+                            let Some(job) = job else {
+                                answer(result);
+                                continue;
+                            };
+                            let back = back.clone();
+                            aside(Box::new(move || {
+                                let prepared = catch_unwind(AssertUnwindSafe(|| job.prepare()));
+                                match prepared {
+                                    Ok(prepared) => drop(back.send(Message::Prepared(Box::new(prepared), answer))),
+                                    Err(_) => answer(Err(Error::Internal)),
+                                }
+                            }));
+                        }
+                        Message::End => break,
+                        Message::Prepared(prepared, answer) => {
+                            let mut prepared = Some(prepared);
+                            answer(guarded(&mut || session.finish_script(*prepared.take().ok_or(Error::Internal)?)));
+                        }
                     }
                 }
             })
@@ -56,9 +89,6 @@ impl Worker {
     /// another, except those that take long and do not need the session.
     pub fn send(&self, origin: Origin, command: Command, answer: impl FnOnce(Result<Reply, Error>) + Send + 'static) {
         let answer: Answer = Box::new(answer);
-        let aside = |run: Box<dyn FnOnce() + Send>| {
-            let _ = thread::Builder::new().name("aside".into()).spawn(run);
-        };
         match command {
             Command::DescribeProcesses => {
                 aside(Box::new(move || answer(Ok(Reply::Descriptions(crate::describe_processes())))))
@@ -66,6 +96,10 @@ impl Worker {
             Command::FindProgram { program, file } => aside(Box::new(move || {
                 answer(Ok(Reply::Descriptions(crate::pointers::find_program(&program, &file))));
             })),
+            // Looking for patterns takes long.
+            command @ (Command::EnableScript { .. } | Command::DisableScript { .. }) => {
+                drop(self.queue.send(Message::Script(origin, command, answer)));
+            }
             // Lasts until the user enters the password. The session goes on meanwhile.
             Command::AttachWithHelper { pid, privileged } if origin == Origin::User => {
                 let (queue, helper) = (self.queue.clone(), self.helper.clone());
@@ -76,4 +110,14 @@ impl Worker {
             command => drop(self.queue.send(Message::Run(origin, command, answer))),
         }
     }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.queue.send(Message::End);
+    }
+}
+
+fn aside(run: Box<dyn FnOnce() + Send>) {
+    let _ = thread::Builder::new().name("aside".into()).spawn(run);
 }

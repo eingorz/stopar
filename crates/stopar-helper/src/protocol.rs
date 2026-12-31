@@ -10,7 +10,7 @@ use std::{
 };
 
 /// Most bytes replaced in one place.
-pub const MAX_CHANGE: usize = 256;
+pub const MAX_CHANGE: usize = 1024;
 /// Most places and bytes in one patch.
 pub const MAX_CHANGES: usize = 512;
 pub const MAX_PATCH: usize = 8 << 10;
@@ -146,7 +146,12 @@ pub fn receive<T: DeserializeOwned>(
         msg.msg_iovlen = 1;
         msg.msg_control = control.0.as_mut_ptr().cast();
         msg.msg_controllen = control.0.len();
-        let got = libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        let mut got = libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        if got < 0 && io::Error::last_os_error().kind() == io::ErrorKind::ConnectionReset {
+            // The other end closed with a message of ours unread. The kernel says so once, ahead of messages that
+            // came before that, such as the one about a crash.
+            got = libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+        }
         if got < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -211,6 +216,16 @@ mod tests {
         send(&ours, &Request::Patch { changes: vec![change; MAX_CHANGES] }, &[]).unwrap();
         let (request, _) = receive::<Request>(&theirs, None, 0).unwrap();
         assert!(matches!(request, Request::Patch { changes } if changes.len() == MAX_CHANGES));
+    }
+
+    #[test]
+    fn the_last_message_arrives_even_if_ours_was_not_read() {
+        let (ours, theirs) = socketpair().unwrap();
+        send(&ours, &1, &[]).unwrap();
+        send(&theirs, &2, &[]).unwrap();
+        drop(theirs);
+        assert_eq!(receive::<i32>(&ours, None, 0).unwrap().0, 2);
+        assert_eq!(receive::<i32>(&ours, None, 0).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

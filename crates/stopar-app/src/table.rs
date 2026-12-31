@@ -40,16 +40,17 @@ pub struct TableInfo {
 /// Why Stopar cannot use the entry yet.
 pub fn unsupported(kind: &EntryKind) -> Option<String> {
     match kind {
-        EntryKind::Group | EntryKind::Value(_) => None,
-        EntryKind::Script { lua: false } => Some("Auto Assembler is not supported yet".into()),
-        EntryKind::Script { lua: true } => Some("Auto Assembler and Lua are not supported yet".into()),
+        EntryKind::Group | EntryKind::Value(_) | EntryKind::Script { lua: false } => None,
+        EntryKind::Script { lua: true } => Some("Lua is not supported yet".into()),
         EntryKind::Unknown(name) => Some(format!("Type {name} is not supported")),
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Live {
-    /// Groups and entries that are not supported have no value, nor does anything without a process.
+    /// A script that is on.
+    Enabled,
+    /// Groups, scripts that are off and entries that are not supported have no value, nor does anything without a process.
     Nothing,
     Value {
         text: String,
@@ -161,6 +162,11 @@ impl OpenTable {
         self.undo.last().map(|(time, _)| *time)
     }
 
+    /// Entries that would be in the table after [`undo`](Self::undo).
+    pub fn keys_after_undo(&self) -> Vec<Key> {
+        self.undo.last().map(|(_, table)| table.entries().iter().map(|e| e.key).collect()).unwrap_or_default()
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some((_, table)) = self.undo.pop() else { return false };
         self.table = table;
@@ -244,7 +250,7 @@ impl OpenTable {
     }
 }
 
-fn capitalized(text: &str) -> String {
+pub(crate) fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

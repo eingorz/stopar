@@ -63,7 +63,9 @@ impl Space {
         let Some(function) = space.wine_allocate else {
             return fail(FailKind::NoSpace, "no free memory within jump range");
         };
-        let gate = match self.gate {
+        // There are only a few such pages, so one from an earlier helper is used again.
+        let mut old = space.used_slack(&maps).flat_map(|r| (r.start..r.end).step_by(PAGE as usize));
+        let gate = match self.gate.or_else(|| old.find(|page| wine::is_gate(mem, *page))) {
             Some(gate) => gate,
             None => {
                 let Some(place) = space.wine_slack(&maps, PAGE) else {
@@ -73,11 +75,9 @@ impl Space {
             }
         };
         drop(stopped);
-        // After a failure a thread may still be in there, so the page is never used again.
-        self.gate = None;
+        self.gate = Some(gate);
         let block = size.max(WINE_BLOCK);
         let start = wine::allocate(target, gate, function, block)?;
-        self.gate = Some(gate);
         self.pool.push(start..start + block);
         self.take_from_pool(size).map_or_else(|| fail(FailKind::NoSpace, "no free memory below 4 GB"), Ok)
     }

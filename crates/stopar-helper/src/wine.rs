@@ -6,10 +6,13 @@
 //! back to where the thread was. The helper only sends the thread to the gate and does not have to be there when
 //! it returns, so a crash of the helper at any moment leaves the program running.
 //!
-//! Only a thread in 32-bit code is sent there, never one inside Wine, where it could hold a lock. The gate itself
-//! lies behind a module that is never unloaded, see `CodeSpace::wine_slack`.
+//! Only a thread in 32-bit code is sent there, never one inside Wine, where it could hold a lock. If all of them
+//! wait in Wine, as in a game that is in the background, the address where each will go on in 32-bit code is
+//! replaced by the gate, and the first one to wake up does the work. The gate itself lies behind a module that is
+//! never unloaded, see `CodeSpace::wine_slack`.
 
 use crate::{
+    stacks,
     target::Target,
     tracer::{Result, fail, fault},
 };
@@ -20,34 +23,59 @@ use std::{
 use stopar_helper::protocol::FailKind;
 use stopar_target::Memory;
 
-/// How long to wait for a thread in 32-bit code. A running game has one nearly always.
-const FIND_TIMEOUT: Duration = Duration::from_secs(3);
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// The program runs between two attempts.
+/// How long to wait for a thread in 32-bit code. One of a running game wakes up many times a second.
+const TIMEOUT: Duration = Duration::from_secs(3);
+/// While an earlier thread is still in the gate, the program runs between two attempts.
 const PAUSE: Duration = Duration::from_millis(4);
 
 const DONE: u64 = 0x200;
 const STATUS: u64 = 0x204;
 const BASE: u64 = 0x208;
 const SIZE: u64 = 0x20c;
+/// Set by the first thread, the others only pass through.
+const TAKEN: u64 = 0x210;
+/// Says that the page is a gate, so that another helper can use it later.
+const MARK: (u64, [u8; 16]) = (0x300, *b"stopar gate v1\0\0");
 /// State of the floating-point and vector registers, aligned to 64 bytes.
 const STATE: u64 = 0x400;
-const STATE_SIZE: usize = 0xc00;
+const STATE_SIZE: usize = 0xa80;
 /// x87, SSE, AVX and AVX-512; the last component ends at 2688 bytes.
 const COMPONENTS: u32 = 0xe7;
+/// For each thread a push of the address where it goes on, and a jump to the start.
+const ENTRIES: u64 = 0xe80;
+const ENTRY: u64 = 10;
+const MAX_ENTRIES: usize = 38;
+
+/// Whether an earlier helper made this page. Everything in it is written again before use.
+pub fn is_gate(mem: &Memory, page: u64) -> bool {
+    mem.read_array(page + MARK.0).is_ok_and(|mark: [u8; 16]| mark == MARK.1)
+}
 
 /// Lets Wine allocate `size` bytes for code. `gate` is a page of ours below 4 GB and `function` the 32-bit
 /// `NtAllocateVirtualMemory`.
 pub fn allocate(target: &Target, gate: u64, function: u64, size: u64) -> Result<u64> {
     let mem = &target.mem;
-    send_a_thread(target, gate, function, size)?;
+    let waiting = send_threads(target, gate, function, size)?;
     fault("wine-called");
-    let deadline = Instant::now() + CALL_TIMEOUT;
-    while mem.read_u32(gate + DONE)? == 0 {
-        if Instant::now() > deadline {
-            return fail(FailKind::Other, "the game did not finish an allocation in time");
-        }
+    let deadline = Instant::now() + TIMEOUT;
+    while mem.read_u32(gate + DONE)? == 0 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_micros(200));
+    }
+    if !waiting.is_empty() {
+        // Those that have not woken up yet. Should this not happen, they would only pass through the gate.
+        let stopped = target.stop()?;
+        for (at, entry, back) in waiting {
+            if mem.read_u32(at).is_ok_and(|eip| eip == entry) {
+                mem.write(at, &back.to_le_bytes())?;
+            }
+        }
+        drop(stopped);
+    }
+    if mem.read_u32(gate + DONE)? == 0 {
+        return fail(
+            FailKind::NoSpace,
+            "the game does not run its own code now, so Wine cannot be asked for memory; let the game run",
+        );
     }
     match mem.read_u32(gate + STATUS)? {
         0 => Ok(mem.read_u32(gate + BASE)?.into()),
@@ -55,34 +83,55 @@ pub fn allocate(target: &Target, gate: u64, function: u64, size: u64) -> Result<
     }
 }
 
-fn send_a_thread(target: &Target, gate: u64, function: u64, size: u64) -> Result<()> {
+/// An address where a thread goes on that was replaced: where it is stored, the new one and the old one.
+type Waiting = (u64, u32, u32);
+
+fn send_threads(target: &Target, gate: u64, function: u64, size: u64) -> Result<Vec<Waiting>> {
     let mem = &target.mem;
     let page = gate..gate + 0x1000;
-    let deadline = Instant::now() + FIND_TIMEOUT;
+    let deadline = Instant::now() + TIMEOUT;
     loop {
         let stopped = target.stop()?;
-        // The thread sent there before may still be on its way back.
-        let busy = stopped.uses(mem, &[], std::slice::from_ref(&page));
-        if !busy && let Some((tid, regs)) = stopped.in_wine32(mem) {
-            write_gate(mem, gate, function, size, regs.rip)?;
+        // A thread sent there before may still be on its way back.
+        if stopped.uses(mem, &[], std::slice::from_ref(&page)) {
+            drop(stopped);
+            if Instant::now() > deadline {
+                return fail(FailKind::NoSpace, "an earlier request for memory has not finished yet");
+            }
+            std::thread::sleep(PAUSE);
+            continue;
+        }
+        let threads = stopped.registers();
+        let running = threads.iter().find(|(_, regs)| stacks::in_wine32(mem, regs));
+        if let Some((tid, regs)) = running {
+            write_gate(mem, gate, function, size, &[regs.rip as u32])?;
             fault("wine-before-call");
-            return stopped.send_to(tid, &regs, gate);
+            stopped.send_to(*tid, regs, gate + ENTRIES)?;
+            return Ok(Vec::new());
         }
-        drop(stopped);
-        if Instant::now() > deadline {
-            return fail(
-                FailKind::NoSpace,
-                "no thread of the game runs its own code now, so Wine cannot be asked for memory",
-            );
+        let mut waiting: Vec<_> = threads.iter().filter_map(|(_, r)| stacks::waits_in_wine32(mem, r)).collect();
+        waiting.truncate(MAX_ENTRIES);
+        let back: Vec<u32> = waiting.iter().map(|w| w.eip).collect();
+        write_gate(mem, gate, function, size, &back)?;
+        fault("wine-before-call");
+        let mut out = Vec::new();
+        for (i, saved) in waiting.iter().enumerate() {
+            let entry = (gate + ENTRIES + i as u64 * ENTRY) as u32;
+            mem.write(saved.eip_at, &entry.to_le_bytes())?;
+            out.push((saved.eip_at, entry, saved.eip));
         }
-        std::thread::sleep(PAUSE);
+        return Ok(out);
     }
 }
 
-fn write_gate(mem: &Memory, gate: u64, function: u64, size: u64, back: u64) -> Result<()> {
+fn write_gate(mem: &Memory, gate: u64, function: u64, size: u64, back: &[u32]) -> Result<()> {
     let wide = is_x86_feature_detected!("xsave");
     let word = |value: u64| (value as u32).to_le_bytes();
     let mut code = vec![0x9c, 0x60, 0xfc]; // pushfd; pushad; cld
+    code.extend([0xb8, 1, 0, 0, 0, 0x87, 0x05]); // mov eax, 1; xchg [TAKEN], eax
+    code.extend(word(gate + TAKEN));
+    code.extend([0x85, 0xc0, 0x75, 0]); // test eax, eax; jnz to the end
+    let skip = code.len();
     // mov eax, COMPONENTS; xor edx, edx; xsave [STATE], or without it: fxsave [STATE]
     let state = |code: &mut Vec<u8>, wide_op: u8, old_op: u8| {
         if wide {
@@ -109,16 +158,20 @@ fn write_gate(mem: &Memory, gate: u64, function: u64, size: u64, back: u64) -> R
     code.push(0xa3); // mov [STATUS], eax
     code.extend(word(gate + STATUS));
     state(&mut code, 0x2d, 0x0d);
-    code.extend([0x61, 0x9d]); // popad; popfd
     code.extend([0xc7, 0x05]); // mov dword [DONE], 1
     code.extend(word(gate + DONE));
     code.extend(1u32.to_le_bytes());
-    code.push(0xe9); // jmp back
-    let next = gate + code.len() as u64 + 4;
-    code.extend(word(back.wrapping_sub(next)));
+    code[skip - 1] = (code.len() - skip) as u8;
+    code.extend([0x61, 0x9d, 0xc3]); // popad; popfd; ret
     debug_assert!(code.len() < DONE as usize);
+    for (i, back) in back.iter().enumerate() {
+        let at = gate + ENTRIES + i as u64 * ENTRY;
+        let entry = [&[0x68][..], &back.to_le_bytes(), &[0xe9], &word(gate.wrapping_sub(at + ENTRY))].concat();
+        mem.write(at, &entry)?;
+    }
 
-    mem.write(gate + DONE, &[&[0; 8][..], &word(0), &word(size)].concat())?;
+    mem.write(gate + DONE, &[&[0; 8][..], &word(0), &word(size), &word(0)].concat())?;
     mem.write(gate + STATE, &[0; STATE_SIZE])?;
+    mem.write(gate + MARK.0, &MARK.1)?;
     Ok(mem.write(gate, &code)?)
 }

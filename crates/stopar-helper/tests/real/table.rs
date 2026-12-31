@@ -42,7 +42,9 @@ pub(crate) use ask;
 
 pub fn config(dir: &str) -> Config {
     let (scratch, paths) = (tmp().join(dir).join("scan"), tmp().join(dir).join("paths"));
-    Config { scratch, paths, disk_limit: 8 << 30, threads: 2, helper: HELPER.into(), ..Config::default() }
+    let allowed_scripts = Some(tmp().join(dir).join("scripts"));
+    let common = Config { disk_limit: 8 << 30, threads: 2, helper: HELPER.into(), ..Config::default() };
+    Config { scratch, paths, allowed_scripts, ..common }
 }
 
 impl User {

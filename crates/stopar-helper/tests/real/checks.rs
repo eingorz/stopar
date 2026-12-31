@@ -2,7 +2,7 @@
 
 use crate::{
     rig::{self, HELPER, Kind, Options, Platform, Prefix, Rig, Via, tmp},
-    root, scan, table, watch,
+    root, scan, script, table, watch,
 };
 use libtest_mimic::Failed;
 use std::{
@@ -93,6 +93,43 @@ pub fn code_unchanged(rig: &Rig, before: &[(u64, String, Vec<u8>)]) -> Outcome {
         }
     }
     Ok(())
+}
+
+/// Each helper needs a bit of memory of its own in some programs, and there has to be enough for many of them.
+pub fn many_helpers(kind: Kind) -> Outcome {
+    let via = if kind.platform == Platform::Proton { Via::Test } else { Via::Namespace };
+    let mut rig = Rig::start(kind, via, Options::default());
+    let site = rig.addr("hook_site");
+    for round in 0..24 {
+        let mut client = rig.take_client("");
+        let mem = client.open(rig.pid)?;
+        if round % 2 == 0 {
+            let hook = install(&mut client, &mem, site, kind.bits, false)?;
+            hook_works(&rig, &hook)?;
+        } else {
+            let addr = client.alloc(Some(site), 0x1000)?;
+            client.free(addr)?;
+        }
+    }
+    ensure!(site_is_original(&rig), "the hook is still there");
+    hp_falls(&rig)?;
+    runs(&rig)
+}
+
+/// Here all threads wait in Wine nearly all the time, as in a game in the background.
+pub fn sleeping_program(kind: Kind) -> Outcome {
+    let mut rig = Rig::start(kind, kind.via(), Options { args: &[], ..Default::default() });
+    let mut client = rig.take_client("");
+    let mem = client.open(rig.pid)?;
+    let started = Instant::now();
+    for i in 0..10u8 {
+        let addr = client.alloc(Some(rig.addr("hook_site")), 0x10_0000)?;
+        mem.write(addr, &[i; 0x1000])?;
+        ensure!(mem.read_vec(addr, 0x1000)? == [i; 0x1000], "it is no memory");
+    }
+    println!("{}: 1 MB ten times in {:?}", kind.name(), started.elapsed());
+    hp_falls(&rig)?;
+    runs(&rig)
 }
 
 pub struct Hook {
@@ -371,7 +408,16 @@ pub fn allocations(kind: Kind) -> Outcome {
 }
 
 pub fn kill_during(kind: Kind, stage: &str) -> Outcome {
-    let mut rig = Rig::start(kind, kind.via(), Options { fault: stage, ..Default::default() });
+    kill_during_with(kind, stage, &["--hot"])
+}
+
+/// The same when all threads wait in Wine.
+pub fn kill_during_sleep(kind: Kind, stage: &str) -> Outcome {
+    kill_during_with(kind, stage, &[])
+}
+
+fn kill_during_with(kind: Kind, stage: &str, args: &[&str]) -> Outcome {
+    let mut rig = Rig::start(kind, kind.via(), Options { args, fault: stage, ..Default::default() });
     let before = code(&rig)?;
     let mut client = rig.take_client(stage);
     let opened = client.open(rig.pid);
@@ -602,6 +648,7 @@ pub fn role(args: &[String]) {
             }
         }
         "watch-all" => watch::role(&args[1..]),
+        "script" => script::toggle_forever(&args[1..]),
         "scan" => scan::scan_forever(),
         "freeze" => table::freeze_role(&args[1..]),
         "root" => root::role(&args[1..]),

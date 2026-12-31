@@ -33,18 +33,38 @@ fn stack64(mem: &Memory, teb: u64) -> Option<Range<u64>> {
     valid.then_some(read(0x10)?..read(8)?).filter(|s| s.start < s.end)
 }
 
-/// The stack pointer of 32-bit code that called into the 64-bit part of Wine, as Wine keeps it.
-fn saved_esp(mem: &Memory, teb64: u64, stack: &Range<u64>) -> Option<u64> {
+/// Where 32-bit code goes on after its call into the 64-bit part of Wine, as Wine keeps it.
+#[derive(Debug, Clone, Copy)]
+pub struct Saved {
+    pub eip: u32,
+    /// Where `eip` is stored.
+    pub eip_at: u64,
+    esp: u64,
+}
+
+fn saved(mem: &Memory, teb64: u64, stack: &Range<u64>) -> Option<Saved> {
+    // Fixed in Windows: the second slot leads to the state of the processor, a small header and `I386_CONTEXT`.
     const TLS_CPU_AREA: u64 = 0x1488;
-    const ESP: u64 = 0xc4;
+    const EIP: u64 = 0xb8;
     const SEG_CS: u64 = 0xbc;
+    const ESP: u64 = 0xc4;
     let area = mem.read_u64(teb64.checked_add(TLS_CPU_AREA)?).ok()?;
     [4, 8, 16].iter().find_map(|header| {
         let context = area.checked_add(*header)?;
-        let esp = u64::from(mem.read_u32(context.checked_add(ESP)?).ok()?);
-        let cs = u64::from(mem.read_u32(context.checked_add(SEG_CS)?).ok()? & 0xffff);
-        (cs == CODE32 && stack.contains(&esp)).then_some(esp)
+        let word = |offset| mem.read_u32(context.checked_add(offset)?).ok();
+        let esp = u64::from(word(ESP)?);
+        let valid = u64::from(word(SEG_CS)? & 0xffff) == CODE32 && stack.contains(&esp);
+        valid.then_some(Saved { eip: word(EIP)?, eip_at: context + EIP, esp })
     })
+}
+
+/// The same for a thread that waits in a system call and will return to 32-bit code from there.
+pub fn waits_in_wine32(mem: &Memory, regs: &libc::user_regs_struct) -> Option<Saved> {
+    if regs.cs == CODE32 || (regs.orig_rax as i64) < 0 {
+        return None;
+    }
+    let stack = stack32(mem, regs.gs_base.checked_add(0x2000)?)?;
+    saved(mem, regs.gs_base, &stack)
 }
 
 /// Whether some address on the stacks of the thread lies in one of the ranges.
@@ -77,8 +97,9 @@ pub fn leads_into(mem: &Memory, maps: &[Mapping], regs: &libc::user_regs_struct,
     }
     let teb32 = teb64.checked_add(0x2000).filter(|_| !wide);
     if let Some(stack) = teb32.and_then(|teb| stack32(mem, teb)).filter(|s| !s.contains(&regs.rsp)) {
-        let live = saved_esp(mem, teb64, &stack).unwrap_or(stack.start);
-        return any(&read(mem, live..stack.end), false, hit);
+        let saved = saved(mem, teb64, &stack);
+        let live = saved.map_or(stack.start, |s| s.esp);
+        return saved.is_some_and(|s| hit(s.eip.into())) || any(&read(mem, live..stack.end), false, hit);
     }
     false
 }

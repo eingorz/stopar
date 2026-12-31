@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_core::Region;
-use stopar_table::Lookup;
+use stopar_table::{Key, Lookup};
 use stopar_target::{Bits, Mapping, Memory, Module, ModuleKind, maps, modules};
 
 /// A name that is missing makes the list be read again, but not more often than this.
@@ -33,12 +33,56 @@ pub(crate) struct Places {
     /// Sorted by address.
     known: RwLock<Vec<Known>>,
     read: Mutex<Instant>,
+    /// Names from scripts with the script they belong to; of two that are the same, the later one counts.
+    symbols: RwLock<Vec<Symbol>>,
+    /// The program itself, for `$process`.
+    program: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Symbol {
+    /// Of the entry in the table, `None` for memory that all scripts share.
+    pub owner: Option<Key>,
+    pub name: String,
+    pub addr: u64,
 }
 
 impl Places {
-    pub fn new(memory: Arc<Memory>, bits: Bits, maps: &[Mapping]) -> Self {
+    /// `program` is the file name of the program.
+    pub fn new(memory: Arc<Memory>, bits: Bits, maps: &[Mapping], program: &str) -> Self {
         let known = RwLock::new(read(&memory, maps));
-        Self { memory, bits, known, read: Mutex::new(Instant::now()) }
+        let symbols = RwLock::default();
+        Self { memory, bits, known, read: Mutex::new(Instant::now()), symbols, program: program.to_owned() }
+    }
+
+    pub fn add_symbol(&self, symbol: Symbol) {
+        let mut symbols = self.symbols.write().unwrap();
+        symbols.retain(|s| s.owner != symbol.owner || !s.name.eq_ignore_ascii_case(&symbol.name));
+        symbols.push(symbol);
+    }
+
+    pub fn keep_symbols(&self, keep: impl Fn(&Symbol) -> bool) {
+        self.symbols.write().unwrap().retain(keep);
+    }
+
+    fn symbol(&self, name: &str) -> Option<u64> {
+        let symbols = self.symbols.read().unwrap();
+        symbols.iter().rev().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.addr)
+    }
+
+    /// The module of the program itself.
+    pub fn program(&self) -> Option<Module> {
+        let known = self.known.read().unwrap();
+        let named = known.iter().map(|k| &k.module).filter(|m| m.name.eq_ignore_ascii_case(&self.program));
+        named.min_by_key(|m| !m.in_loader).cloned()
+    }
+
+    pub fn module_named(&self, name: &str) -> Option<Module> {
+        if name.eq_ignore_ascii_case("$process") {
+            return self.program();
+        }
+        let base = self.name(name)?;
+        self.known.read().unwrap().iter().map(|k| &k.module).find(|m| m.base == base).cloned()
     }
 
     fn refresh(&self) -> bool {
@@ -149,14 +193,21 @@ impl Lookup for Places {
             // One known to the loader takes precedence, as in `modules::find`.
             hits.min_by_key(|m| !m.in_loader).map(|m| m.base)
         };
-        look().or_else(|| if self.refresh() { look() } else { None })
+        if name.eq_ignore_ascii_case("$process") {
+            return self.program().map(|m| m.base);
+        }
+        self.symbol(name).or_else(look).or_else(|| if self.refresh() { look() } else { None })
     }
 
     fn prefix(&self, text: &str) -> Option<(usize, u64)> {
         let known = self.known.read().unwrap();
         let starts = |m: &&Module| text.get(..m.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&m.name));
         let longest = known.iter().map(|k| &k.module).filter(|m| !m.name.is_empty()).filter(starts);
-        longest.max_by_key(|m| (m.name.len(), m.in_loader)).map(|m| (m.name.len(), m.base))
+        let module = longest.max_by_key(|m| (m.name.len(), m.in_loader)).map(|m| (m.name.len(), m.base));
+        let symbols = self.symbols.read().unwrap();
+        let starts = |s: &&Symbol| text.get(..s.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&s.name));
+        let symbol = symbols.iter().filter(starts).max_by_key(|s| s.name.len()).map(|s| (s.name.len(), s.addr));
+        symbol.max(module)
     }
 
     fn pointer(&self, addr: u64) -> Option<u64> {

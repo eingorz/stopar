@@ -38,6 +38,8 @@ pub struct Config {
     pub freeze_interval: Duration,
     /// Directory for pointer paths, which stay between runs of Stopar.
     pub paths: PathBuf,
+    /// File with marks of scripts the user has allowed; without it they are forgotten at the end.
+    pub allowed_scripts: Option<PathBuf>,
     /// Most paths one pointer scan may find.
     pub max_paths: u64,
     /// Most RAM for the search for paths, in bytes. It never takes more than a quarter of what is free.
@@ -50,6 +52,7 @@ impl Default for Config {
         let cache = absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")));
         let data = absolute("XDG_DATA_HOME").or_else(|| Some(absolute("HOME")?.join(".local/share")));
         Self {
+            allowed_scripts: data.as_ref().map(|data| data.join("stopar/scripts")),
             paths: data.unwrap_or_else(env::temp_dir).join("stopar/pointers"),
             max_paths: 5_000_000,
             path_memory: 2 << 30,

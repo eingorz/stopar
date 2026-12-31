@@ -10,7 +10,7 @@ mod parse;
 
 pub use access::{Accessor, Base, Code, Moment, Registers, Sure, accessor};
 pub use back::{needed, starts_before};
-pub use link::{Alloc, Area, Chunk, Game, Known, Linked, Resolved, assemble};
+pub use link::{Alloc, Area, Chunk, Game, Known, Linked, Resolved, Uses, assemble};
 pub use parse::{MAX_SCRIPT, Pattern, Problem, Script};
 
 use iced_x86::{
@@ -249,4 +249,30 @@ pub fn raw(byte: u8, addr: u64) -> Line {
         target: None,
         memory: None,
     }
+}
+
+/// Length of the first instruction and its bytes as a pattern: those that hold an address or a distance may be
+/// anything, because they are different after an update or a restart of the game. `is_address` tells whether
+/// a number in the instruction is an address.
+pub fn lasting_bytes(code: &[u8], addr: u64, bits: Bits, is_address: impl Fn(u64) -> bool) -> Option<Pattern> {
+    let mut decoder = decoder(&code[..code.len().min(MAX_LEN)], addr, bits);
+    let instruction = decoder.decode();
+    if decoder.last_error() != DecoderError::None || instruction.is_invalid() {
+        return None;
+    }
+    let offsets = decoder.get_constant_offsets(&instruction);
+    let mut out: Pattern = code[..instruction.len()].iter().map(|b| (*b, 0xff)).collect();
+    let mut hide = |at: usize, len: usize| out[at..at + len].fill((0, 0));
+    let value = |at: usize, len: usize| code[at..at + len].iter().rev().fold(0, |v, b| v << 8 | u64::from(*b));
+    let holds_address = |at: usize, len: usize| len >= 4 && is_address(value(at, len));
+    let (at, len) = (offsets.displacement_offset(), offsets.displacement_size());
+    if offsets.has_displacement() && (fixed_memory(&instruction).is_some() || holds_address(at, len)) {
+        hide(at, len);
+    }
+    // A short jump stays inside the function, so it is more likely to last.
+    let (at, len) = (offsets.immediate_offset(), offsets.immediate_size());
+    if offsets.has_immediate() && (near_target(&instruction).is_some() && len > 1 || holds_address(at, len)) {
+        hide(at, len);
+    }
+    Some(out)
 }
