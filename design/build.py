@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Vygeneruje statické mockupy design/screens/*.html (jen stdlib)."""
+"""Generates the static mockups design/screens/*.html (standard library only)."""
 import glob, html, os, re, struct
 from pathlib import Path
 
@@ -52,15 +52,15 @@ def page(name, body, css=""):
     (HERE / "screens" / f"{name}.html").write_text(out)
 
 def table(cols, head, rows, cls=""):
-    """rows: (třídy, [buňky]); buňka i hlavička začínající '>' je zarovnaná vpravo."""
+    """rows: (classes, [cells]); a cell or header that starts with '>' is aligned to the right."""
     def cell(c): return f'<span class="r">{c[1:]}</span>' if c.startswith(">") else f"<span>{c}</span>"
     st = f'style="grid-template-columns:{cols}"'
     h = f'<div class="th {cls}" {st}>{"".join(map(cell, head))}</div>'
     return h + "".join(f'<div class="tr {c} {cls}" {st}>{"".join(map(cell, r))}</div>' for c, r in rows)
 
-# ---------------------------------------------------------------- hlavní obrazovka
+# ---------------------------------------------------------------- main screen
 
-SCAN_ROWS = [  # adresa, hodnota, předchozí, první, oblast
+SCAN_ROWS = [  # address, value, previous, first, region
     (0x1F49C1187F4, "87", "100", "100", "heap"), (0x1F49C2A0B10, "87", "100", "100", "heap"),
     (0x1F49F7730C8, "87", "100", "100", "heap"), (0x1F4A1D04E60, "87", "100", "100", "heap"),
     (HP, "87", "100", "100", "heap"), (0x1F4A86C3518, "87", "100", "100", "heap"),
@@ -344,13 +344,13 @@ page("03-pointer-scan", pointers(), '''
 @media(max-width:1240px){.chainb{gap:6px}.node{padding:6px 7px}.node .mono,.hop{font-size:11px}}
 ''')
 
-# ---------------------------------------------------------------- výběr procesu a prázdný stav
+# ---------------------------------------------------------------- process picker and empty state
 
 PROCS = [("sel cur", GAME, "Forgive Me Father 2", "Proton, 64-bit", "48213", "4.2 GB", "Ready", "ok"),
          ("", "SIGNALIS.exe", "SIGNALIS", "Proton, 64-bit", "51877", "1.1 GB", "Ready", "ok"),
          ("", "game.exe", "Mafia II", "Wine, 32-bit", "52340", "812 MB", "Needs access", "chg"),
          ("", "hl2_linux", "Half-Life MMod", "Native, 32-bit", "53102", "640 MB", "Needs access", "chg"),
-         ("dim", "example-online.exe", "Example Online", "Proton, 64-bit", "53988", "3.0 GB", "Anti-cheat, not supported", "t3")]
+         ("", "example-online.exe", "Example Online", "Proton, 64-bit", "53988", "3.0 GB", "Anti-cheat, ban risk", "chg")]
 def picker():
     rows = [(c, [f'<span class="nm"><span class="m">{t}</span> {mono(e,"t3")}</span>', f'<span class="t2">{k}</span>', ">" + mono(p, "t2"), ">" + mono(m, "t2"), f'<span class="{sc}">{s}</span>'])
             for c, e, t, k, p, m, s, sc in PROCS]
@@ -379,7 +379,7 @@ page("05-empty", empty_body(), '''
 .acb{height:44px;padding:0 8px 0 12px}
 ''')
 
-# ---------------------------------------------------------------- command palette (navíc)
+# ---------------------------------------------------------------- command palette (extra)
 
 def palette():
     items = [("Find what writes to Health", "Debugger", "F6"), ("Find what accesses Health", "Debugger", "F5"), ("Find pointer paths to Health", "Pointers", "F7"),
@@ -389,7 +389,7 @@ def palette():
 page("06-command-palette", main_body() + palette(), MAIN_CSS + '''.pal{width:600px;top:96px;padding-bottom:6px}.ph.big{height:46px;margin-bottom:6px}
 .pi{display:flex!important;align-items:center;gap:10px;height:34px!important;padding:0 12px}.pi b{font-weight:600;color:var(--accent)}''')
 
-# ---------------------------------------------------------------- skupiny snapshotů (navíc)
+# ---------------------------------------------------------------- snapshot groups (extra)
 
 def snapshots():
     def grp(name, note, snaps, on):
@@ -411,7 +411,7 @@ def snapshots():
     return title() + f'<main class="grid">{form}{res}{inspector()}{address_table()}</main>' + status([("Ctrl 1", "Snapshot before"), ("Ctrl 2", "Snapshot after"), ("Enter", "Compare")], "<span>5 snapshots, 1.9 GB on disk</span>")
 page("07-snapshots", snapshots(), MAIN_CSS + ".scanform .field>label{white-space:nowrap}@media(max-height:760px){.grid{grid-template-rows:398px minmax(0,1fr)}}")
 
-# ---------------------------------------------------------------- souhlas s Lua z tabulky
+# ---------------------------------------------------------------- consent to Lua from a table
 
 def consent():
     K = lambda x: f'<span class="acc">{x}</span>'
