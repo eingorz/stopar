@@ -521,6 +521,52 @@ fn rows_can_be_read_from_anywhere() {
 }
 
 #[test]
+fn filters_and_counts_match_the_rows() {
+    let mut random = Random(11);
+    let fake = Fake(RwLock::new(memory(&mut random)));
+    let engine = engine("filter");
+    let (set, _) = first(&engine, &fake, ValueType::All, None, &Exact(s("87")));
+    let all = set.rows(false, 0, usize::MAX);
+    let everything = [Region { start: 0, end: u64::MAX }];
+    let control = Control::default();
+    for _ in 0..50 {
+        let from = 10 * CELL - 2 * PAGE + random.next() % (3 * CELL);
+        let middle = from + random.next() % CELL;
+        let ranges = merge_regions(vec![
+            Region { start: from, end: middle },
+            Region { start: middle + 100, end: middle + 100 + random.next() % CELL },
+            Region { start: 20 * CELL, end: 21 * CELL },
+        ]);
+        let inside: Vec<_> =
+            all.iter().filter(|r| ranges.iter().any(|g| (g.start..g.end).contains(&r.addr))).cloned().collect();
+        assert_eq!(set.count_in(&ranges), inside.len() as u64);
+        let floats = |r: &Row| r.kind == Some(Kind::Float);
+        let expected: Vec<_> = inside.into_iter().filter(floats).take(40).collect();
+        assert_eq!(set.filter(&ranges, false, 40, &control, floats), Some(expected));
+    }
+    assert_eq!(set.filter(&everything, false, usize::MAX, &control, |_| true).unwrap(), all);
+    assert_eq!(set.count_in(&[]), 0);
+    control.cancel();
+    assert_eq!(set.filter(&everything, false, usize::MAX, &control, |_| true), None);
+}
+
+#[test]
+fn snapshots_can_be_read_back() {
+    let mut random = Random(12);
+    let pages = memory(&mut random);
+    let engine = engine("read-back");
+    let fake = Fake(RwLock::new(pages.clone()));
+    let (snapshot, _) = engine.snapshot(&fake, regions(), &Control::default()).unwrap();
+    let mut addresses: Vec<u64> = (0..500).map(|_| 9 * CELL + random.next() % (12 * CELL)).collect();
+    // Across the border of two cells and next to missing pages.
+    addresses.extend([11 * CELL - 3, 11 * CELL, 12 * CELL + PAGE - 4, 12 * CELL + PAGE - 3]);
+    addresses.sort();
+    let inside = |addr: u64| merge_regions(regions()).iter().any(|r| r.start <= addr && addr + 4 <= r.end);
+    let expected: Vec<_> = addresses.iter().map(|&a| pages.bytes(a, 4).filter(|_| inside(a))).collect();
+    assert_eq!(snapshot.read(&addresses, 4), expected);
+}
+
+#[test]
 fn snapshot_groups_match_the_reference() {
     let mut random = Random(4242);
     for (before, after) in [(1, 1), (3, 2), (1, 3), (2, 1)] {

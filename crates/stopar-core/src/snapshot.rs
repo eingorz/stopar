@@ -3,7 +3,7 @@
 
 use crate::{
     Error, Source,
-    cell::{self, BUFFER, Span},
+    cell::{self, BUFFER, CELL, Span},
     compare::Test,
     engine::{Control, Data, Engine, Region, Stats, keep, lanes, merge_regions},
     results::{Lane, Piece, ResultSet},
@@ -44,6 +44,27 @@ impl Snapshot {
 
     pub fn disk_size(&self) -> u64 {
         self.blobs.iter().map(Blob::size).sum()
+    }
+
+    /// Bytes at the addresses, `None` where the snapshot does not have them all. The addresses should be
+    /// sorted: each part of the snapshot is then unpacked only once.
+    pub fn read(&self, addresses: &[u64], len: usize) -> Vec<Option<Vec<u8>>> {
+        let (mut raw, mut out) = (vec![0; BUFFER], vec![0; BUFFER]);
+        let mut open = None;
+        addresses
+            .iter()
+            .map(|addr| {
+                let base = addr / CELL as u64 * CELL as u64;
+                let index = self.images.binary_search_by_key(&base, |i| i.base).ok()?;
+                if open != Some(index) {
+                    self.load(base, &mut raw, &mut out);
+                    open = Some(index);
+                }
+                let (from, to) = ((addr - base) as usize, (addr - base) as usize + len);
+                let valid = self.images[index].valid.iter();
+                valid.clone().any(|s| s.0 as usize <= from && to <= s.1 as usize).then(|| out[from..to].to_vec())
+            })
+            .collect()
     }
 
     fn load(&self, base: u64, raw: &mut [u8], out: &mut [u8]) -> &[Span] {

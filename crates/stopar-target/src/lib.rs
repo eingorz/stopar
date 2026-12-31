@@ -2,6 +2,7 @@
 //! Nothing here stops the target; `stopar-helper` does the ptrace interventions.
 
 pub mod anticheat;
+pub mod describe;
 pub mod maps;
 pub mod memory;
 pub mod modules;
@@ -9,6 +10,7 @@ pub mod procdir;
 pub mod process;
 pub mod watch;
 
+pub use describe::{Access, Details, Runtime};
 pub use maps::Mapping;
 pub use memory::Memory;
 pub use modules::{Bits, Module, ModuleKind};

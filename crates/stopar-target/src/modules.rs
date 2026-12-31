@@ -185,6 +185,25 @@ fn pe_header(mem: &Memory, base: u64) -> Option<PeHeader> {
     Some(PeHeader { size: mem.read_u32(pe.checked_add(24 + 56)?).ok()?.into(), bits })
 }
 
+/// Names of the sections of a PE module, such as `.data`, with their offsets and sizes.
+pub fn sections(mem: &Memory, module: &Module) -> Vec<(String, u64, u64)> {
+    let read = || {
+        let pe = module.base.checked_add(mem.read_u32(module.base.checked_add(0x3c)?).ok()?.into())?;
+        let count = mem.read_u16(pe.checked_add(6)?).ok()?.min(96);
+        let table = pe.checked_add(24)?.checked_add(mem.read_u16(pe.checked_add(20)?).ok()?.into())?;
+        mem.read_vec(table, usize::from(count) * 40).ok()
+    };
+    let Some(headers) = (module.kind == ModuleKind::Pe).then(read).flatten() else { return Vec::new() };
+    let word = |h: &[u8; 40], at: usize| u64::from(u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]));
+    let headers = headers.as_chunks::<40>().0.iter();
+    headers
+        .map(|h| {
+            let name = h[..8].split(|b| *b == 0).next().unwrap_or_default();
+            (String::from_utf8_lossy(name).into_owned(), word(h, 12), word(h, 8))
+        })
+        .collect()
+}
+
 /// Layout of the TEB, PEB and loader entries for one bitness.
 struct Layout {
     pointer: u64,

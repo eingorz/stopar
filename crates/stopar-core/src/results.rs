@@ -2,8 +2,8 @@
 
 use crate::{
     Error,
-    cell::{BUFFER, CELL, Cover},
-    engine::{Worker, cover},
+    cell::{self, BUFFER, CELL, Cover},
+    engine::{Control, Region, Worker, cover},
     store::{Blob, Record},
     value::{Encoding, Kind, Value, ValueType},
 };
@@ -215,17 +215,71 @@ impl ResultSet {
                 if out.len() >= limit {
                     break;
                 }
-                let marked = reader.marked(&self.lanes, position, lane);
-                out.push(Row {
-                    addr: piece.base + position as u64,
-                    kind: self.lanes[lane].kind,
-                    width: self.lanes[lane].width,
-                    value: self.value(lane, &reader.data[position..]),
-                    self_changing: marked,
-                });
+                out.push(self.row(&reader, piece.base, position, lane));
             }
         }
         out
+    }
+
+    /// Number of results in the regions, which are sorted and do not overlap.
+    pub fn count_in(&self, regions: &[Region]) -> u64 {
+        let mut count = 0;
+        self.visit(regions, false, &mut |_, _, _| {
+            count += 1;
+            true
+        });
+        count
+    }
+
+    /// Rows in the regions that `keep` accepts, at most `limit` of them. `None` if it was cancelled.
+    pub fn filter(
+        &self,
+        regions: &[Region],
+        hide_self_changing: bool,
+        limit: usize,
+        control: &Control,
+        mut keep: impl FnMut(&Row) -> bool,
+    ) -> Option<Vec<Row>> {
+        let (mut out, mut seen) = (Vec::new(), 0u32);
+        self.visit(regions, hide_self_changing, &mut |reader, base, (position, lane)| {
+            seen = seen.wrapping_add(1);
+            let row = self.row(reader, base, position, lane);
+            if keep(&row) {
+                out.push(row);
+            }
+            // Asking for each row would cost more than the rows.
+            out.len() < limit && !(seen.is_multiple_of(4096) && control.is_cancelled())
+        });
+        (!control.is_cancelled()).then_some(out)
+    }
+
+    /// Calls `each` for results in the regions until it returns `false`.
+    fn visit(&self, regions: &[Region], hide: bool, each: &mut Visitor) {
+        let mut reader = Reader::default();
+        for (index, piece) in self.pieces.iter().enumerate() {
+            let mut inside = cell::wanted(regions, piece.base, 0).into_iter().peekable();
+            if inside.peek().is_none() {
+                continue;
+            }
+            reader.open(self, index);
+            for (position, lane) in reader.positions(&self.lanes, hide) {
+                while inside.next_if(|(_, end)| *end as usize <= position).is_some() {}
+                let Some((start, _)) = inside.peek() else { break };
+                if *start as usize <= position && !each(&reader, piece.base, (position, lane)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn row(&self, reader: &Reader, base: u64, position: usize, lane: usize) -> Row {
+        Row {
+            addr: base + position as u64,
+            kind: self.lanes[lane].kind,
+            width: self.lanes[lane].width,
+            value: self.value(lane, &reader.data[position..]),
+            self_changing: reader.marked(&self.lanes, position, lane),
+        }
     }
 
     fn value(&self, lane: usize, data: &[u8]) -> Value {
@@ -277,6 +331,9 @@ impl Row {
         (bytes.len() == self.width).then(|| decode(value_type, self.kind, bytes))
     }
 }
+
+/// Gets the piece, its base, and the offset and lane of a result; returns whether to go on.
+type Visitor<'a> = dyn FnMut(&Reader, u64, (usize, usize)) -> bool + 'a;
 
 /// One unpacked piece.
 #[derive(Default)]

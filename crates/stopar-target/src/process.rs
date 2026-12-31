@@ -108,6 +108,11 @@ fn classify(loader: &str, comm: &str, cmdline: &[String]) -> (String, Role) {
     (exe.to_owned(), role)
 }
 
+pub(crate) fn own_uid() -> u32 {
+    // SAFETY: only returns a number.
+    unsafe { libc::geteuid() }
+}
+
 pub fn list() -> Vec<Process> {
     let Ok(dir) = fs::read_dir("/proc") else { return Vec::new() };
     let mut all: Vec<_> =
