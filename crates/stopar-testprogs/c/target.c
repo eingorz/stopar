@@ -4,6 +4,8 @@
  *   --fill=MB  also a block of memory with a mix of values, for measurements
  *   --world    also a player whose health is behind pointers, at other addresses in each run
  *   --crowd=N  also N threads that only sleep
+ *   --time     also threads that ask for the time in all ways, and one that waits with a limit
+ *   --silent   never asks for the time once it runs
  *   --graph=N  also N thousand objects with pointers to each other, for measurements */
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,6 +118,95 @@ THREAD(poke_thread) {
     (void)arg;
     poke(&g_poked[4]);
     __sync_fetch_and_add(&g_pokers, 1);
+    return 0;
+}
+
+/* All ways to ask for the time, in microseconds. The latest answer any thread got is kept for each; a later one that
+ * is lower means that time went back. */
+#ifdef _WIN32
+enum { WAYS = 4 };
+static DWORD (WINAPI *g_time_get_time)(void);
+static u64 ask(int way) {
+    switch (way) {
+    case 0: return now_us();
+    case 1: return GetTickCount64() * 1000;
+    /* These two start again after 49 days, which no test meets. */
+    case 2: return (u64)GetTickCount() * 1000;
+    default: return (u64)g_time_get_time() * 1000;
+    }
+}
+static void wait_a_bit(void) {
+    static HANDLE never;
+    if (!never) never = CreateEventA(NULL, TRUE, FALSE, NULL);
+    WaitForSingleObject(never, 20);
+    SleepEx(20, TRUE);
+}
+#else
+#include <errno.h>
+#include <semaphore.h>
+#include <sys/time.h>
+enum { WAYS = 7 };
+static u64 ask(int way) {
+    static const int clocks[] = {CLOCK_MONOTONIC, CLOCK_MONOTONIC_RAW, CLOCK_BOOTTIME, CLOCK_REALTIME, CLOCK_MONOTONIC_COARSE};
+    struct timespec t;
+    struct timeval v;
+    if (way == 5) {
+        gettimeofday(&v, NULL);
+        return (u64)v.tv_sec * 1000000 + v.tv_usec;
+    }
+    if (way == 6) return (u64)time(NULL) * 1000000;
+    clock_gettime(clocks[way], &t);
+    return (u64)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+/* Until a time computed from what the clock says, as games do. */
+static void wait_a_bit(void) {
+    static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+    static sem_t semaphore;
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += 20000000;
+    if (until.tv_nsec >= 1000000000) until.tv_nsec -= 1000000000, until.tv_sec++;
+    pthread_mutex_lock(&mutex);
+    while (pthread_cond_timedwait(&cond, &mutex, &until) != ETIMEDOUT) {}
+    pthread_mutex_unlock(&mutex);
+    until.tv_nsec += 20000000;
+    if (until.tv_nsec >= 1000000000) until.tv_nsec -= 1000000000, until.tv_sec++;
+    while (sem_timedwait(&semaphore, &until) && errno == EINTR) {}
+}
+#endif
+static volatile u64 g_time[8] __attribute__((aligned(64)));
+static volatile u64 g_backwards;
+/* How many times the thread below has waited, and the longest wait by the clock of the program. */
+static volatile u64 g_waits;
+static volatile u64 g_longest_wait;
+
+THREAD(time_thread) {
+    unsigned round = 0;
+    (void)arg;
+    for (;;) {
+        int way = (int)(round++ % WAYS);
+        u64 before = __sync_val_compare_and_swap(&g_time[way], 0, 0), now = ask(way);
+        if (now < before) __sync_fetch_and_add(&g_backwards, 1);
+        while (now > before) {
+            u64 seen = __sync_val_compare_and_swap(&g_time[way], before, now);
+            if (seen == before) break;
+            before = seen;
+        }
+        if (round % 512 == 0) sleep_ms(1);
+    }
+    return 0;
+}
+
+THREAD(wait_thread) {
+    (void)arg;
+    for (;;) {
+        u64 start = now_us(), took;
+        wait_a_bit();
+        took = now_us() - start;
+        if (took > g_longest_wait) g_longest_wait = took;
+        g_waits++;
+    }
     return 0;
 }
 
@@ -358,7 +449,7 @@ THREAD(idle_thread) {
 static unsigned long long addr(const volatile void *p) { return (unsigned long long)(size_t)p; }
 
 int main(int argc, char **argv) {
-    int i, hot = 0, fill_mb = 0, world = 0, graph = 0, crowd = 0;
+    int i, hot = 0, times = 0, silent = 0, fill_mb = 0, world = 0, graph = 0, crowd = 0;
     u64 life = 120, start;
     FILE *report = stdout;
     g_argv = argv;
@@ -366,6 +457,8 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);
         if (!strcmp(argv[i], "--world")) world = 1;
+        if (!strcmp(argv[i], "--time")) times = 1;
+        if (!strcmp(argv[i], "--silent")) silent = 1;
         if (!strncmp(argv[i], "--crowd=", 8)) crowd = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--graph=", 8)) graph = atoi(argv[i] + 8);
         if (!strncmp(argv[i], "--fill=", 7)) fill_mb = atoi(argv[i] + 7);
@@ -389,8 +482,16 @@ int main(int argc, char **argv) {
     if (world) make_world();
     if (graph) make_graph((size_t)graph * 1000);
     start = now_us();
-    SPAWN(sleep_thread);
+    if (!silent) SPAWN(sleep_thread);
     if (hot) SPAWN(hot_thread);
+    if (times) {
+#ifdef _WIN32
+        g_time_get_time = (void *)GetProcAddress(LoadLibraryA("winmm.dll"), "timeGetTime");
+        if (!g_time_get_time) return 1;
+#endif
+        for (i = 0; i < 4; i++) SPAWN(time_thread);
+        SPAWN(wait_thread);
+    }
     for (i = 0; i < crowd; i++) SPAWN(idle_thread);
 
     fprintf(report, "STOPAR-TARGET bits=%x hp=%llx hp_float=%llx noise=%llx ticks=%llx elapsed_us=%llx scratch=%llx "
@@ -407,11 +508,17 @@ int main(int argc, char **argv) {
            "poke_copy=%llx poke_call=%llx ",
            addr(&g_hot_hp), addr(&g_hot_every), addr(&g_poked[4]), addr(&g_pokers), addr(&g_call), addr(poke_write), addr(poke_read),
            addr(poke_add), addr(poke_copy), addr(poke_call));
+    fprintf(report, "time=%llx backwards=%llx waits=%llx longest_wait=%llx ", addr(g_time), addr(&g_backwards),
+           addr(&g_waits), addr(&g_longest_wait));
     fprintf(report, "player_health=%llx shown_health=%llx world=%llx engine=%llx object=%llx .\n",
            addr(world ? &g_world->level->player->health : NULL), addr(g_shown_health), addr(&g_world),
            addr(&g_engine), addr(graph ? &g_objects[(size_t)graph * 700].data[4] : NULL));
     fflush(report);
 
+    for (i = 0; silent && i < (int)life * 20; i++) {
+        g_ticks++;
+        sleep_ms(50);
+    }
     while (now_us() - start < life * 1000000) {
         apply_damage(&g_hp, 1);
         g_hp_float -= 0.5f;

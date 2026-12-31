@@ -8,6 +8,7 @@ mod rig;
 mod root;
 mod scan;
 mod script;
+mod speed;
 mod table;
 mod watch;
 
@@ -103,6 +104,11 @@ fn trials() -> Vec<Trial> {
         each("script_all_or_nothing", foreign, script::all_or_nothing);
         each("script_from_a_table_after_a_restart", foreign, script::from_a_table);
         each("script_killed_at_any_moment", foreign, script::killed_at_any_moment);
+        each("speed_is_as_set_and_goes_away", foreign, speed::is_as_set);
+        each("speed_changes_from_many_threads", foreign, speed::changes_from_many_threads);
+        each("speed_with_scripts", foreign, speed::with_scripts);
+        each("speed_killed_at_any_moment", foreign, speed::killed_at_any_moment);
+        each("speed_of_a_silent_program", foreign, speed::of_a_silent_program);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);
             each("scan_killed_leaves_no_files", &None, scan::killed_leaves_no_files);

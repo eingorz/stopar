@@ -21,10 +21,12 @@ pub mod at {
     pub const ACTIVE: u64 = 0;
     pub const ACTIVE_LIST: u64 = 1;
     pub const WIDE: u64 = 2;
+    pub const OWNER: u64 = 4;
     pub const NOW: u64 = 8;
     pub const SLEEP: u64 = 16;
     pub const ERROR: u64 = 24;
     pub const RAW: u64 = 32;
+    pub const PAGES: u64 = 40;
     pub const USED: u64 = 64;
     pub const ORIGINAL: u64 = 128;
     pub const LISTS: u64 = 1664;

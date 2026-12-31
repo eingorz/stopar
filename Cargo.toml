@@ -28,6 +28,7 @@ stopar-app = { path = "crates/stopar-app" }
 stopar-asm = { path = "crates/stopar-asm" }
 stopar-core = { path = "crates/stopar-core" }
 stopar-helper = { path = "crates/stopar-helper" }
+stopar-inject = { path = "crates/stopar-inject" }
 stopar-table = { path = "crates/stopar-table" }
 stopar-target = { path = "crates/stopar-target" }
 stopar-testprogs = { path = "crates/stopar-testprogs" }

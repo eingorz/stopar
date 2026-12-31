@@ -21,8 +21,13 @@ use stopar_app::{
 use stopar_target::{maps, process};
 
 fn start(kind: Kind) -> Result<User, Failed> {
+    start_with(kind, Options::default())
+}
+
+/// The user attaches to a program that a helper may change.
+pub fn start_with(kind: Kind, options: Options) -> Result<User, Failed> {
     let via = if kind.platform == Platform::Proton { Via::Test } else { Via::Namespace };
-    let rig = Rig::start(kind, via, Options::default());
+    let rig = Rig::start(kind, via, options);
     let mut session = Session::new(config(&rig.id));
     session.execute(Origin::User, Command::Attach { pid: rig.pid })?;
     Ok(User { rig, session })
@@ -30,7 +35,7 @@ fn start(kind: Kind) -> Result<User, Failed> {
 
 impl User {
     /// The script that Stopar offers for the instruction, with `edit` in its text.
-    fn create(&mut self, addr: u64, name: &str, edit: impl Fn(&str) -> String) -> Result<Key, Failed> {
+    pub fn create(&mut self, addr: u64, name: &str, edit: impl Fn(&str) -> String) -> Result<Key, Failed> {
         let create = Command::CreateScript { addr, description: name.into() };
         let key = ask!(self, create, Reply::Added(keys) => keys[0]);
         let text = edit(&self.script(key)?.text);
@@ -42,12 +47,12 @@ impl User {
         ask!(self, Command::Script { key }, Reply::Script(info) => Ok(*info))
     }
 
-    fn add_script(&mut self, name: &str, text: &str) -> Result<Key, Failed> {
+    pub fn add_script(&mut self, name: &str, text: &str) -> Result<Key, Failed> {
         let add = Command::AddScript { parent: None, description: name.into(), text: text.into() };
         ask!(self, add, Reply::Added(keys) => Ok(keys[0]))
     }
 
-    fn on(&mut self, key: Key) -> Outcome {
+    pub fn on(&mut self, key: Key) -> Outcome {
         self.run(Command::EnableScript { key })?;
         let value = self.value(key)?;
         ensure!(value.live == Live::Enabled && value.frozen, "{value:?}");
@@ -55,7 +60,7 @@ impl User {
     }
 
     /// Turns it off and expects nothing unusual.
-    fn off(&mut self, key: Key) -> Outcome {
+    pub fn off(&mut self, key: Key) -> Outcome {
         let notes = self.off_with_notes(key)?;
         ensure!(notes.is_empty(), "{notes:?}");
         Ok(())
@@ -67,7 +72,7 @@ impl User {
         Ok(notes)
     }
 
-    fn refused(&mut self, command: Command) -> Result<Error, Failed> {
+    pub fn refused(&mut self, command: Command) -> Result<Error, Failed> {
         match self.session.execute(Origin::User, command.clone()) {
             Err(e) => Ok(e),
             Ok(reply) => Err(format!("{command:?} was not refused: {reply:?}").into()),
@@ -84,7 +89,7 @@ impl User {
         wait_until("ticks", || ticks().is_ok_and(|n| n > now + count))
     }
 
-    fn hp_stays(&self) -> Outcome {
+    pub fn hp_stays(&self) -> Outcome {
         self.ticks(3)?;
         let before = self.hp()?;
         self.ticks(12)?;
@@ -97,7 +102,7 @@ impl User {
     }
 }
 
-fn without_damage(text: &str) -> String {
+pub fn without_damage(text: &str) -> String {
     text.lines().filter(|l| !l.contains("sub eax")).map(|l| format!("{l}\n")).collect()
 }
 
@@ -323,7 +328,7 @@ pub fn from_a_table(kind: Kind) -> Outcome {
 }
 
 /// Orphans are left to the tests, which collect them only here.
-fn is_running(pid: i32) -> bool {
+pub fn is_running(pid: i32) -> bool {
     // SAFETY: only collects our own ended child, if it is one.
     unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();

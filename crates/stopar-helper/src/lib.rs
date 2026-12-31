@@ -1,9 +1,9 @@
 //! Protocol and client of the helper.
 //!
-//! The helper gets one end of a `SOCK_SEQPACKET` socketpair as stdin. It can do only five things:
-//! open the memory of a process of the calling user, allocate in it and free that again, replace a few bytes
-//! and restore them.
-//! It restores everything it replaced when the connection closes.
+//! The helper gets one end of a `SOCK_SEQPACKET` socketpair as stdin. It can do only six things:
+//! open the memory of a process of the calling user, allocate in it and free that again, replace a few bytes,
+//! restore them, and leave them as they are.
+//! It restores everything it replaced when the connection closes, except for what it was told to leave.
 
 pub mod protocol;
 
@@ -191,6 +191,15 @@ impl Client {
     pub fn revert(&mut self, id: u32) -> Result<()> {
         match self.call(&Request::Revert { id })?.0 {
             Response::Reverted => Ok(()),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    /// The changes stay even when the helper ends. Only for code that the program can go on with forever and that
+    /// would do harm if it disappeared at a random moment.
+    pub fn keep(&mut self, id: u32) -> Result<()> {
+        match self.call(&Request::Keep { id })?.0 {
+            Response::Kept => Ok(()),
             other => Err(unexpected(other)),
         }
     }

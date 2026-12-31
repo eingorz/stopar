@@ -57,12 +57,13 @@ struct data {
     u8 active;      /* the valid record */
     u8 active_list; /* the valid list of ranges */
     u8 wide;        /* the functions in `now` and `sleep` take 64-bit seconds */
-    u8 unused0[5];
+    u8 unused0;
+    u32 owner;      /* which Stopar sets the speed */
     u64 now;        /* clock_gettime, without a hook */
     u64 sleep;      /* clock_nanosleep, without a hook */
     u64 error;      /* __errno_location */
     i64 raw;        /* the last real value of the performance counter */
-    u64 unused1[3];
+    u64 pages[3];   /* jumps to the hooks, for a Stopar that comes later */
     u8 used[64];    /* which hooks the game has called */
     u64 original[64];
     struct last last[16];

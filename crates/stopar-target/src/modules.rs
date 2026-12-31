@@ -243,6 +243,92 @@ pub fn export(mem: &Memory, module: &Module, name: &str) -> Option<u64> {
     None
 }
 
+/// A function from the table of an ELF module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElfFunction {
+    pub name: String,
+    pub addr: u64,
+    /// The address is of code that chooses the real function when the program starts.
+    pub chooses: bool,
+}
+
+/// Functions that an ELF module at `base` offers to others and that `wanted` picks, in the versions that new
+/// programs get.
+pub fn elf_functions(mem: &Memory, base: u64, bits: Bits, wanted: impl Fn(&str) -> bool) -> Vec<ElfFunction> {
+    read_elf_functions(mem, base, bits, wanted).unwrap_or_default()
+}
+
+fn read_elf_functions(mem: &Memory, base: u64, bits: Bits, wanted: impl Fn(&str) -> bool) -> Option<Vec<ElfFunction>> {
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    let [strtab, symtab, strsz, versym] = [5u64, 6, 10, 0x6fff_fff0];
+    const MAX_SYMBOLS: u64 = 1 << 16;
+    const FUNCTION: u64 = 2;
+    const CHOOSES: u64 = 10;
+    let wide = bits == Bits::B64;
+    let size = if wide { 8 } else { 4 };
+    let word = |addr| if wide { mem.read_u64(addr).ok() } else { mem.read_u32(addr).ok().map(u64::from) };
+    let field = |offset| base.checked_add(offset);
+    let (table, entry, count) = if wide { (0x20, 0x36, 0x38) } else { (0x1c, 0x2a, 0x2c) };
+    let vaddr = if wide { 0x10 } else { 0x08 };
+    let table = field(word(field(table)?)?)?;
+    let entry = u64::from(mem.read_u16(field(entry)?).ok()?);
+    let (mut dynamic, mut low) = (None, u64::MAX);
+    for i in 0..u64::from(mem.read_u16(field(count)?).ok()?) {
+        let header = table.checked_add(i * entry)?;
+        match mem.read_u32(header).ok()? {
+            PT_LOAD => low = low.min(word(header.checked_add(vaddr)?)?),
+            PT_DYNAMIC => dynamic = Some(word(header.checked_add(vaddr)?)?),
+            _ => {}
+        }
+    }
+    // Where the module lies relative to the addresses written in it.
+    let moved = base.wrapping_sub(low & !0xfff);
+    // The loader of the C library replaces offsets in this table by addresses, that of others does not.
+    let address = |value: u64| if value < base { value.wrapping_add(moved) } else { value };
+    let mut tags = HashMap::new();
+    let mut at = dynamic?.wrapping_add(moved);
+    for _ in 0..256 {
+        let (tag, value) = (word(at)?, word(at.checked_add(size)?)?);
+        if tag == 0 {
+            break;
+        }
+        tags.insert(tag, value);
+        at = at.checked_add(2 * size)?;
+    }
+    let (symbols, names) = (address(*tags.get(&symtab)?), address(*tags.get(&strtab)?));
+    let names_size = (*tags.get(&strsz)?).min(16 << 20);
+    let strings = mem.read_vec(names, names_size as usize).ok()?;
+    // The number of symbols is not written anywhere. In practice names follow right behind them.
+    let entry = if wide { 24 } else { 16 };
+    let count = names.checked_sub(symbols)? / entry;
+    let table = mem.read_vec(symbols, (count.min(MAX_SYMBOLS) * entry) as usize).ok()?;
+    let versions = tags.get(&versym).map(|v| address(*v));
+    let versions = versions.and_then(|v| mem.read_vec(v, count.min(MAX_SYMBOLS) as usize * 2).ok());
+    let mut out = Vec::new();
+    for (i, symbol) in table.chunks_exact(entry as usize).enumerate() {
+        let number = |at: usize, len: usize| symbol[at..at + len].iter().rev().fold(0, |v, b| v << 8 | u64::from(*b));
+        let (value, info, section) = if wide {
+            (number(8, 8), number(4, 1), number(6, 2))
+        } else {
+            (number(4, 4), number(12, 1), number(14, 2))
+        };
+        let kind = info & 0xf;
+        // The highest bit marks a version that only programs built long ago ask for.
+        let old = versions.as_ref().is_some_and(|v| v[i * 2 + 1] & 0x80 != 0);
+        if old || section == 0 || value == 0 || ![FUNCTION, CHOOSES].contains(&kind) {
+            continue;
+        }
+        let name = strings.get(number(0, 4) as usize..).unwrap_or_default();
+        let name = std::str::from_utf8(name.split(|b| *b == 0).next().unwrap_or_default()).unwrap_or_default();
+        if wanted(name) {
+            let addr = value.wrapping_add(moved);
+            out.push(ElfFunction { name: name.to_owned(), addr, chooses: kind == CHOOSES });
+        }
+    }
+    Some(out)
+}
+
 /// Names of the sections of a PE module, such as `.data`, with their offsets and sizes.
 pub fn sections(mem: &Memory, module: &Module) -> Vec<(String, u64, u64)> {
     let read = || {
@@ -438,6 +524,25 @@ mod tests {
         for mem in [far_table, huge_segment] {
             assert_eq!(list(&mem, &maps)[0].size, 0x1000);
         }
+    }
+
+    #[test]
+    fn finds_functions_of_its_own_libraries() {
+        let pid = std::process::id() as i32;
+        let mem = Memory::open(pid).unwrap();
+        let maps = crate::maps::read(pid).unwrap();
+        let modules = list(&mem, &maps);
+        let library = modules.iter().find(|m| m.name.starts_with("libc.so")).unwrap();
+        let names = ["nanosleep", "pthread_cond_timedwait"];
+        let found = elf_functions(&mem, library.base, Bits::B64, |n| names.contains(&n));
+        let real = [libc::nanosleep as *const () as u64, libc::pthread_cond_timedwait as *const () as u64];
+        for (name, addr) in names.iter().zip(real) {
+            let same: Vec<_> = found.iter().filter(|f| f.name == *name).collect();
+            assert!(matches!(same[..], [f] if f.addr == addr && !f.chooses), "{name} {same:?}");
+        }
+        let vdso = maps.iter().find(|m| m.path == "[vdso]").unwrap();
+        assert_eq!(elf_functions(&mem, vdso.start, Bits::B64, |n| n == "__vdso_gettimeofday").len(), 1);
+        assert!(elf_functions(&mem, vdso.start + 0x10, Bits::B64, |_| true).is_empty());
     }
 
     #[test]

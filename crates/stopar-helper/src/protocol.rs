@@ -49,6 +49,10 @@ pub enum Request {
     Revert {
         id: u32,
     },
+    /// Leaves the changes of a patch in the program for good: they are not reverted any more.
+    Keep {
+        id: u32,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -59,6 +63,7 @@ pub enum Response {
     Freed,
     Patched { id: u32 },
     Reverted,
+    Kept,
     Failed { kind: FailKind, message: String },
     WorkerDied { restored: usize, problems: Vec<String> },
 }

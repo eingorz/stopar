@@ -100,6 +100,14 @@ impl Server {
                 tracer::revert(target(&self.target)?, &self.journal, id)?;
                 Ok((Response::Reverted, None))
             }
+            Request::Keep { id } => {
+                let changes = self.journal.of_patch(id);
+                if changes.is_empty() {
+                    return fail(FailKind::Invalid, "unknown patch");
+                }
+                changes.iter().for_each(|(i, _)| self.journal.clear(*i));
+                Ok((Response::Kept, None))
+            }
         }
     }
 

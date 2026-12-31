@@ -13,6 +13,7 @@ mod scan;
 mod script;
 mod selection;
 pub mod settings;
+mod speed;
 mod table;
 mod template;
 mod watch;
@@ -24,6 +25,7 @@ pub use pointers::{PathModules, PathOptions, PathRound, PathRow, PathStage, Path
 pub use scan::{Config, FilterInfo, Group, Hint, JobState, ResultRow, ScanInfo, SnapshotInfo, StepInfo, Summary};
 pub use selection::{Rule, Selection};
 pub use settings::Settings;
+pub use speed::{Heard, SPEEDS, SpeedInfo, SpeedState};
 pub use stopar_asm::{Bits as CodeBits, Flow, Paint, Problem as ScriptProblem, Uses as ScriptUses, paint};
 pub use stopar_core as core;
 pub use stopar_table::{self as cheat_table, Entry, EntryKind, Fields, Key, Style, ValueKind};
@@ -40,6 +42,7 @@ use places::Places;
 use pointers::{Game, Pointers};
 use scan::Scan;
 use script::{Failed, Job, Prepared, Scripts, View, when_free};
+use speed::Speed;
 use std::{
     collections::HashMap,
     fmt,
@@ -329,6 +332,15 @@ pub enum Command {
         addr: u64,
         text: String,
     },
+    /// Lets time in the game run at a speed from [`SPEEDS`]. The first one adds code to the game. 1.0 is the real
+    /// pace, but the time stays as far from the real one as it is.
+    SetSpeed {
+        speed: f64,
+    },
+    /// Lets the time of the game return to the real one, slowly and never back, and then puts the original code
+    /// back. [`Command::SpeedInfo`] tells how far it is.
+    StopSpeed,
+    SpeedInfo,
     /// Finds pointer paths to an address, which stay valid after a restart of the game. Without options,
     /// Stopar chooses them. Replaces earlier paths for the same program.
     FindPaths {
@@ -403,9 +415,11 @@ impl Command {
             | Command::UndoLast
             | Command::SetEntryValue { .. }
             | Command::Freeze { .. } => Effect::Write,
-            Command::EnableScript { .. } | Command::DisableScript { .. } | Command::AllowScript { .. } => {
-                Effect::Inject
-            }
+            Command::EnableScript { .. }
+            | Command::DisableScript { .. }
+            | Command::AllowScript { .. }
+            | Command::SetSpeed { .. }
+            | Command::StopSpeed => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
             _ => Effect::Read,
@@ -447,6 +461,7 @@ pub enum Reply {
     /// What the user should know about turning a script off.
     Disabled(Vec<String>),
     Undone(Undone),
+    Speed(SpeedInfo),
     Done,
 }
 
@@ -545,6 +560,14 @@ pub enum Error {
     /// The text of the script is another one than what the user has seen.
     ScriptChanged,
     NoTemplate(String),
+    /// A speed outside of [`SPEEDS`].
+    BadSpeed,
+    /// Why the speed of this game cannot be changed.
+    NoSpeed(String),
+    /// Somebody else has replaced this function, which the speed needs.
+    SpeedTaken(String),
+    /// A function that the speed control has replaced was to be changed.
+    SpeedInTheWay,
     /// A value in code cannot be kept by writing it again and again.
     FrozenCode,
     /// The program that changes code is missing.
@@ -582,6 +605,7 @@ impl From<Failed> for Error {
         match e {
             Failed::Problems(problems) => Error::Script(problems),
             Failed::Taken => Error::ScriptOverlaps,
+            Failed::Speed => Error::SpeedInTheWay,
             Failed::Busy => Error::CodeInUse,
             Failed::Helper(e) => e.into(),
             Failed::Target(e) => e.into(),
@@ -664,6 +688,15 @@ impl fmt::Display for Error {
             }
             Error::ScriptChanged => write!(f, "the script has changed meanwhile, look at it again"),
             Error::NoTemplate(why) => write!(f, "{why}"),
+            Error::BadSpeed => write!(f, "the speed can be from {} to {}", SPEEDS.start(), SPEEDS.end()),
+            Error::NoSpeed(why) => write!(f, "the speed of this game cannot be changed: {why}"),
+            Error::SpeedTaken(name) => write!(
+                f,
+                "a script or a change by hand has already replaced {name}, which the speed needs, take that back first"
+            ),
+            Error::SpeedInTheWay => {
+                write!(f, "the speed control uses this code of the game, turn the speed off first")
+            }
             Error::FrozenCode => {
                 write!(f, "this address is in the code of the game, so it can be changed but not frozen")
             }
@@ -709,6 +742,8 @@ pub struct Session {
     watches: Watches,
     pointers: Pointers,
     helper_path: PathBuf,
+    /// Before the target, so that the game gets the real pace while it can still be reached.
+    speed: Option<Speed>,
     target: Option<Target>,
     helper: Option<Client>,
     history: Vec<HistoryEntry>,
@@ -815,6 +850,7 @@ impl Session {
             threads: config.threads,
             pointers: Pointers::new(config.paths.clone(), config.max_paths, config.path_memory),
             scan: Scan::new(config),
+            speed: None,
             target: None,
             helper: None,
             history: Vec::new(),
@@ -834,6 +870,62 @@ impl Session {
             self.pointers.accept(found);
         }
         self.pointers.settle(self.target.as_ref().map(Target::game).as_ref(), &self.scan);
+        if self.speed.as_ref().is_some_and(Speed::has_returned)
+            && let Err(e) = self.restore_time()
+            && let Some(speed) = &mut self.speed
+        {
+            speed.restore_failed(e.to_string());
+        }
+    }
+
+    /// Puts the functions that tell the time back.
+    fn restore_time(&mut self) -> Result<(), Error> {
+        if !self.target()?.memory.is_alive() {
+            self.speed = None;
+            return Ok(());
+        }
+        self.start_helper()?;
+        let (Some(speed), Some(client)) = (&mut self.speed, &mut self.helper) else { return Err(Error::Internal) };
+        let result = speed.restore(client);
+        result.map_err(|e| self.speed_failed(e))
+    }
+
+    fn speed_failed(&mut self, e: Error) -> Error {
+        match e {
+            Error::Helper(e) => self.helper_failed(e),
+            e => e,
+        }
+    }
+
+    fn set_speed(&mut self, speed: f64) -> Result<(), Error> {
+        if !SPEEDS.contains(&speed) {
+            return Err(Error::BadSpeed);
+        }
+        let target = self.target()?;
+        let (memory, bits, runtime) = (target.memory.clone(), target.bits, target.details.runtime);
+        if !memory.is_alive() {
+            return Err(stopar_target::Error::Gone.into());
+        }
+        if speed == 1. && !self.speed.as_ref().is_some_and(Speed::is_on) {
+            return Ok(());
+        }
+        if self.speed.is_none() {
+            // The helper may have crashed in the middle of an earlier attempt.
+            self.speed = Speed::left(&memory, &maps::read(memory.pid())?, bits, runtime)?;
+        }
+        let needs_helper = self.speed.as_ref().is_none_or(Speed::needs_helper);
+        if needs_helper {
+            self.start_helper()?;
+        }
+        if self.speed.is_none() {
+            let taken = self.patched();
+            let client = self.helper.as_mut().ok_or(Error::Internal)?;
+            let result = Speed::install(&memory, bits, runtime, client, &taken);
+            self.speed = Some(result.map_err(|e| self.speed_failed(e))?);
+        }
+        let client = self.helper.as_mut().filter(|_| needs_helper);
+        let result = self.speed.as_mut().ok_or(Error::Internal)?.set(speed, client);
+        result.map_err(|e| self.speed_failed(e))
     }
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
@@ -1095,7 +1187,7 @@ impl Session {
                 Ok(Reply::Done)
             }
             Command::CreateScript { addr, description } => {
-                let notes = Notes { patched: self.patched(), ..Notes::default() };
+                let notes = Notes { patched: self.changed(), ..Notes::default() };
                 let around = self.mapped()?.view().code(addr, 60, 120, &notes);
                 let (before, lines) = around.lines.split_at(around.at);
                 let text = template::template(&self.view()?, &template::Around { lines, before });
@@ -1118,6 +1210,18 @@ impl Session {
             Command::Assemble { addr, text } => {
                 let view = self.view()?;
                 Ok(Reply::Bytes(stopar_asm::assemble(&text, addr, &view).map_err(Error::Script)?))
+            }
+            Command::SetSpeed { speed } => done(self.set_speed(speed)),
+            Command::StopSpeed => {
+                if let Some(speed) = &mut self.speed {
+                    speed.stop();
+                }
+                Ok(Reply::Done)
+            }
+            Command::SpeedInfo => {
+                let running = self.target.as_ref().is_some_and(|t| t.memory.is_alive());
+                let speed = self.speed.as_ref().filter(|_| running);
+                Ok(Reply::Speed(speed.map_or_else(SpeedInfo::off, Speed::info)))
             }
             Command::FindPaths { addr, kind, name, options, last } => {
                 self.scan.idle()?;
@@ -1201,6 +1305,8 @@ impl Session {
         self.written.clear();
         (self.seen, self.labels) = (Seen::default(), None);
         self.table.forget_values();
+        // The game before goes on at its real pace.
+        self.speed = None;
         let memory = Arc::new(memory);
         let program = match details.runtime {
             Runtime::Native => details.program.rsplit('/').next().unwrap_or_default(),
@@ -1219,6 +1325,11 @@ impl Session {
             maps: (Instant::now(), Arc::new(maps)),
         });
         self.helper = helper;
+        if let Some(t) = &mut self.target {
+            let (memory, bits, runtime) = (t.memory.clone(), t.bits, t.details.runtime);
+            // Something that cannot be used is reported when a speed is to be set.
+            self.speed = Speed::left(&memory, &t.maps(), bits, runtime).unwrap_or_default();
+        }
         if let Some(target) = &self.target {
             self.pointers.attached(&target.game(), &self.scan);
         }
@@ -1284,6 +1395,9 @@ impl Session {
             return Err(Error::TooMuchCode);
         }
         let range = addr..addr.saturating_add(bytes.len() as u64);
+        if self.speed_ranges().iter().any(|p| p.start < range.end && range.start < p.end) {
+            return Err(Error::SpeedInTheWay);
+        }
         if self.patched().iter().any(|p| p.start < range.end && range.start < p.end) {
             return Err(Error::AlreadyPatched { addr });
         }
@@ -1321,6 +1435,7 @@ impl Session {
             bits: target.bits,
             threads: self.threads,
             hidden: self.scripts.memory(),
+            speed: self.speed_ranges(),
         })
     }
 
@@ -1456,6 +1571,16 @@ impl Session {
         by_hand.chain(scripts.map(|r| r.addr..r.addr.saturating_add(r.original.len() as u64))).collect()
     }
 
+    /// All code of the game that is not the original one.
+    fn changed(&self) -> Vec<std::ops::Range<u64>> {
+        self.patched().into_iter().chain(self.speed_ranges()).collect()
+    }
+
+    /// Code that the speed control has replaced.
+    fn speed_ranges(&self) -> Vec<std::ops::Range<u64>> {
+        self.speed.iter().flat_map(Speed::ranges).collect()
+    }
+
     fn mapped(&mut self) -> Result<Opened, Error> {
         let target = self.target.as_mut().ok_or(Error::NotAttached)?;
         let maps = target.maps();
@@ -1487,7 +1612,7 @@ impl Session {
     }
 
     fn notes(&mut self) -> Notes {
-        Notes { labels: self.labels(), hits: self.watches.notes(), patched: self.patched() }
+        Notes { labels: self.labels(), hits: self.watches.notes(), patched: self.changed() }
     }
 
     fn undo(&mut self, anyway: bool) -> Result<Undone, Error> {
@@ -1654,6 +1779,19 @@ mod tests {
         }
         let Ok(Reply::Script(info)) = session.execute(Origin::User, Command::Script { key }) else { panic!() };
         assert!(!info.allowed);
+    }
+
+    #[test]
+    fn only_the_user_sets_the_speed() {
+        let mut session = Session::default();
+        for command in [Command::SetSpeed { speed: 2. }, Command::StopSpeed] {
+            assert_eq!(command.effect(), Effect::Inject);
+            assert!(matches!(session.execute(Origin::Lua, command), Err(Error::UserOnly)));
+        }
+        let refused = session.execute(Origin::User, Command::SetSpeed { speed: 2. });
+        assert!(matches!(refused, Err(Error::NotAttached)));
+        let Ok(Reply::Speed(info)) = session.execute(Origin::Lua, Command::SpeedInfo) else { panic!("no answer") };
+        assert_eq!((info.speed, info.state), (1., SpeedState::Off));
     }
 
     #[test]

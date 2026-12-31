@@ -2,7 +2,7 @@
 
 use crate::{
     rig::{self, HELPER, Kind, Options, Platform, Prefix, Rig, Via, tmp},
-    root, scan, script, table, watch,
+    root, scan, script, speed, table, watch,
 };
 use libtest_mimic::Failed;
 use std::{
@@ -647,6 +647,7 @@ pub fn role(args: &[String]) {
                 sleep(Duration::from_secs(1));
             }
         }
+        "speed" => speed::change_forever(&args[1..]),
         "watch-all" => watch::role(&args[1..]),
         "script" => script::toggle_forever(&args[1..]),
         "scan" => scan::scan_forever(),

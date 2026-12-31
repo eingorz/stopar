@@ -19,6 +19,7 @@ sha2.workspace = true
 stopar-asm.workspace = true
 stopar-core.workspace = true
 stopar-helper.workspace = true
+stopar-inject.workspace = true
 stopar-table.workspace = true
 stopar-target.workspace = true
 

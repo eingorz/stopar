@@ -6857,6 +6857,7 @@ dependencies = [
  "stopar-asm",
  "stopar-core",
  "stopar-helper",
+ "stopar-inject",
  "stopar-table",
  "stopar-target",
  "stopar-testprogs",
@@ -6890,6 +6891,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stopar-app",
+ "stopar-asm",
  "stopar-target",
  "stopar-testprogs",
 ]

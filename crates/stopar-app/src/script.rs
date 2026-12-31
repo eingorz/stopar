@@ -47,6 +47,8 @@ pub(crate) struct View {
     pub threads: usize,
     /// Memory of other scripts, which often holds copies of code of the game.
     pub hidden: Vec<Range<u64>>,
+    /// Code that the speed control has replaced.
+    pub speed: Vec<Range<u64>>,
 }
 
 impl View {
@@ -245,6 +247,8 @@ pub(crate) enum Failed {
     Problems(Vec<Problem>),
     /// Another script or a change by hand is in the way.
     Taken,
+    /// The speed control is in the way.
+    Speed,
     /// Threads of the game would not leave the code that is to be replaced.
     Busy,
     Helper(stopar_helper::Error),
@@ -476,6 +480,10 @@ impl Scripts {
 /// Splits bytes that are to be replaced into changes for the helper.
 fn replace(chunk: &Chunk, view: &View, changes: &mut Vec<Change>, replaced: &mut Vec<Replaced>) -> Result<(), Failed> {
     let problem = |text: String| Failed::Problems(vec![Problem { line: chunk.line, text }]);
+    let range = chunk.range();
+    if view.speed.iter().any(|s| s.start < range.end && range.start < s.end) {
+        return Err(Failed::Speed);
+    }
     let original = view.read(chunk.addr, chunk.bytes.len());
     let original = original.ok_or_else(|| problem(format!("nothing can be read at {:X}", chunk.addr)))?;
     let code = view.is_code(chunk.addr);
@@ -525,6 +533,7 @@ mod tests {
             bits: Bits::B64,
             threads: 4,
             hidden: Vec::new(),
+            speed: Vec::new(),
         }
     }
 
