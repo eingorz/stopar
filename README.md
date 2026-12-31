@@ -4,7 +4,7 @@
 > **Early development.** Stopar can find, change and freeze values, find the code
 > that writes them and pointer paths that last over restarts, edit `.CT` tables, run
 > their Auto Assembler and Lua scripts, and make a game faster or slower. Windows made by
-> Lua scripts do not exist yet. Almost all of it has only been tried on a small test
+> Lua scripts are not part of version 1. Almost all of it has only been tried on a small test
 > program; on a real game, only the speed control has, by one person on one computer.
 > There are no packages: you build it from source.
 
@@ -44,6 +44,10 @@ list, the scripts do not get.*
 
 *Screenshot, with the test program in Proton. The script keeps the health above 50, and
 F9 turns on the entry No damage. Stop ends all of that at once.*
+
+![A script wants to open a web page: the whole address, and Do not open as the default](docs/screens/11-menu-4-page.png)
+
+*Screenshot. A script can ask to open a web page, but only you open it.*
 
 ![The speed of the game at 0.25: the dialog under its button in the title bar, with quick choices, a field for another speed, and what the game does with it](docs/screens/09-speed.png)
 
@@ -95,7 +99,7 @@ them it runs on.
 
 ## Status and roadmap
 
-Steps 1 to 7 are done.
+Steps 1 to 8 are done.
 
 What works:
 
@@ -136,15 +140,18 @@ What works:
   stuck. "Turn off" lets time return to the real one without a jump and then puts the
   original code back. [How it works](SPEC.md#speedhack).
 - **Lua from tables:** the script of the table, `{$lua}` and `luacall` in Auto Assembler,
-  timers, keys, messages, and the usual [functions](SPEC.md#lua-in-v1) for memory,
+  timers, keys, messages, a menu of their own, and the usual [functions](SPEC.md#lua-in-v1) for memory,
   addresses and entries. Lua runs in a process of its own without files, network and
   other programs. "Stop" also ends a script that is stuck, together with its timers, keys,
   frozen values and scripts. A function that does not exist here ends the script with its
-  name and line. Windows, menus and Mono are not supported.
+  name and line. Windows and Mono are not supported.
+- **Web pages from scripts:** a script can ask to open one. Stopar shows the whole address and
+  opens it only after you agree; programs and files are refused.
 - **Keys of scripts** work in the game under X11. On Wayland they should work in games that
   run through XWayland, as Proton games usually do, but that has **not been tried**. Letters
   and digits without Ctrl or Alt work only in the window of Stopar, so that a script cannot
-  read what you type. The window says which case it is.
+  read what you type. A script learns whether a key is held down only for keys that the
+  question has shown. The window says which case it is.
 - **`.CT` files:** an edit changes only the bytes of that value. Forms and
   anything unknown stay in the file. A table without edits is saved byte for byte.
 - **Results:** live values as several types side by side, a filter, and a list that
@@ -192,8 +199,9 @@ plain Wine or native program could not, unless Stopar started it.
 The speed control has been used on one real game, Forgive Me Father 2 through Proton, by
 one person on one computer. It worked; nothing was measured. Scanning, pointers, scripts,
 Lua and the rest have not been confirmed on a real game. Of 215 scripts in 160 public tables, 171 can be read and
-translated; most of the others need Lua. Of 442 public tables with Lua from 244 repositories, 78 (18 %)
-only use what Stopar has; many of the others work in part. None of them was run. Tests that cannot run on a machine are listed as ignored,
+translated; most of the others need Lua. Of 442 public tables with Lua from 244 repositories, 133 (30 %)
+only use what Stopar has; many of the others work in part. None of them was run, and tables
+from forums are not in the sample. Tests that cannot run on a machine are listed as ignored,
 with the reason.
 
 ### Scan speed
@@ -259,10 +267,11 @@ Version 1 is planned in this order:
 5. ~~Disassembler, hex view, "find what writes" and "find what accesses"~~
 6. ~~Auto Assembler scripts, code injection, speedhack~~
 7. ~~Lua scripts from tables, in a sandbox~~
-8. Basic windows created by those scripts
+8. ~~A menu, held keys and web pages for those scripts~~
 9. A full run on a real Proton game
 
-An MCP server for AI agents is planned after version 1. It would run locally,
+Windows of Lua scripts come after version 1: they would complete only 18 more of the 442
+tables. An MCP server for AI agents is planned after version 1 too. It would run locally,
 read only by default, and ask before every write.
 
 The full plan is in [SPEC.md](SPEC.md).
@@ -319,7 +328,9 @@ Rules for version 1:
   again. If the system does not allow the sandbox (it needs Landlock and seccomp), Lua does
   not run and Stopar says why.
 - **The sandbox does not cover the game.** A script that may add code to the game can do
-  anything your account can through it. **Nobody independent has checked the sandbox yet.**
+  anything your account can through it. An independent reading found no way out of
+  the sandbox and 18 other mistakes, which are fixed. **Nobody independent has checked these
+  fixes and the newest functions yet.**
 - **Watching a value needs the processor.** It has 4 watchpoints of 8 bytes, and a value
   that is not aligned takes more of them. They do not exist in many virtual machines,
   and a system with `perf_event_paranoid` above 2 forbids them; Stopar says so and does

@@ -2,8 +2,8 @@
 
 A native Linux memory scanner and debugger for single-player games, both native and through Wine/Proton. Rust, MIT licence. The look is in [design/](design/README.md).
 
-**Scope of v1:** scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a small subset of Lua for scripts in tables including basic windows. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
-**Later:** an MCP server for AI agents (right after v1), Mono functions, advanced Lua windows and the rest of the Lua API, a full debugger, Structure Dissect, Mono/IL2CPP, trainers, ceserver, tables for git diff.
+**Scope of v1:** scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a subset of Lua for scripts in tables. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
+**Later:** an MCP server for AI agents (right after v1), [windows of Lua scripts](#after-v1-lua-windows), Mono functions and the rest of the Lua API, a full debugger, Structure Dissect, Mono/IL2CPP, trainers, ceserver, tables for git diff.
 **Never:** DBVM, a Windows kernel driver, bypassing or disabling anti-cheat, or hiding from it.
 
 **Anti-cheat:** the user decides. For a process with a known anti-cheat, Stopar warns once before attaching that the account may be banned or the game may crash, and that Stopar is meant for single-player. The user can continue and have the choice remembered for that game. If the system or the anti-cheat denies access, Stopar shows a clear error and stops.
@@ -144,9 +144,10 @@ The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is base
 | Table | `getAddressList`, finding a record by description and ID; `Active`, `Value`, `Address`, `CurrentAddress`, `Type`, `OnActivate`, `OnDeactivate` |
 | Actions | `autoAssemble`, `speedhack_setSpeed`, `createTimer`, `createHotkey`, `sleep`, `showMessage`, `messageDialog`, `print`, `getCEVersion` |
 | Smaller ones | `getNameFromAddress`, `getModuleSize`, `inModule`, `AOBScanModuleUnique`, `readByte`, `writeByte`, `autoAssembleCheck`, `registerAutoAssemblerCommand`, `speedhack_getSpeed`, `synchronize`, `processMessages`, `getTickCount`, `printf`, tables of bytes, `bAnd` and the like, `closeCE` (ends only the script) |
+| Menu, keys, pages | `getMainForm` (only its `Menu`), `createMenuItem` with `Caption`, `OnClick`, `ShortCut`, `Checked`, `Enabled`, `Visible` and items inside; `isKeyPressed`; `shellExecute` (also `ShellExecute`) for web pages |
 | Older names | `addresslist_*`, `memoryrecord_*`, `timer_*`, `strings_*`, `stringlist_*`, `object_destroy` for the same operations |
 
-**An unsupported call** ends with an error that names the function, the line and the affected entry, for example "Table script, line 12: createMenuItem: Stopar has no menus from Lua". Only that script stops. Known names are reported right after the table is loaded.
+**An unsupported call** ends with an error that names the function, the line and the affected entry, for example "Table script, line 12: createForm: Stopar does not show windows from Lua yet". Only that script stops. Known names are reported right after the table is loaded.
 
 **Differences from Cheat Engine:**
 - Timers run at most every 10 ms, one after another. A timer whose function fails stops.
@@ -154,51 +155,58 @@ The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is base
 - `getProcesslist` lists games, not all programs of the user.
 - The speed can be 0.1 to 10, so `speedhack_setSpeed(0)` is an error.
 - `autoAssemble` that replaces the same code again takes the earlier change back first.
-- Keys of entries, drop-down lists, `isKeyPressed` and threads are missing. Colors of entries are left out, and the output says so.
-- **Keys:** X11 passes on only the keys a script asked for, and the game gets them too. On Wayland that covers only windows that run through XWayland; it was not tried. GPUI has no global shortcuts. The portal `GlobalShortcuts` could do more, but it asks the user in a system dialog and lets them choose other keys, so it is not used yet. Letters, digits, space, Enter, Tab and Backspace without Ctrl, Alt or Super work only in the window of Stopar, or a script could read what is typed elsewhere. The number pad is not included in that.
-
-### Basic windows
-
-Of 100 tables, 48 have a window stored in the `<Forms>` element and only 7 create it by code. So v1 can do both. The content of `<Forms>` is a binary Lazarus form (`TPF0`) in raw deflate, written as hex or Ascii85; all 50 windows from the sample could be read.
-
-| What | Support in v1 (in brackets the number of tables with the control in `<Forms>`) |
-|---|---|
-| Controls | Form (42), Button (26), Label (22), ComboBox (12), Panel (9), Edit (8), Image (7), Splitter as a fixed gap (5), TrackBar (3), ToggleBox (3), ProgressBar (3), CheckBox (3), ListBox (3), GroupBox (2), Memo (1), Timer (1) |
-| Properties | `Caption`, `Text`, `Left`, `Top`, `Width`, `Height`, `ClientWidth`, `ClientHeight`, `Align`, `Anchors`, `Visible`, `Enabled`, `TabOrder`, `Items`, `ItemIndex`, `Checked`, `Min`, `Max`, `Position`, `ReadOnly`, `MaxLength`, `Picture`, `Stretch` |
-| Events | `OnClick` (button 25), `OnClose`, `OnChange`, `OnDblClick`, `OnSelect`, `OnTimer` |
-| Functions | `create*` for the listed controls, `show`, `hide`, `close`, `closeCE` (ends only the script), `getProperty`, `setProperty`, `component_findComponentByName`, the older `form_*`, `control_*`, `listbox_*`, `combobox_*` |
-
-Colors, fonts and border styles are ignored, the window looks like Stopar. An unsupported control or event ends with an error with its name and place. Menus, drawing through `Canvas`, `TreeView`, `ListView` and trainer forms (`TTrainerForm`, 7 tables) stay outside v1.
-
-- **Drawing:** `stopar-lua` only sends a description of the window and receives events. Stopar draws it through GPUI. The description has a limit on the number of controls, on size and on images.
-- **Closing:** Stopar draws the title bar and the script cannot change it. Closing and "Stop script" work even when the script is stuck; `OnClose` does not prevent closing.
-- **Against imitation:** the window always has a "Script window" strip with the name of the table, is never modal, does not cover the consent prompt or any other Stopar dialog, and does not get their focus. The consent prompt is drawn in the main window, where a script cannot draw. The same applies to `showMessage` and `messageDialog`.
+- **Menu:** items of a script are under "Script menu" next to "Lua running" and among the commands (`Ctrl K`), always marked as from the script and behind those of Stopar. At most 100 items, 5 levels and 100 characters each. Their shortcuts work in the window of Stopar, except for keys of writing. Nothing of Stopar can be changed: hiding panels of Cheat Engine and changing the title is left out with a note, everything else on `getMainForm` is an error.
+- **`isKeyPressed`** answers only about keys that the question has shown. A key that the text does not name is refused, and the next question shows it. Keys of writing (letters, digits, signs, space, Enter, Tab, Backspace, Shift, Caps Lock) are "not pressed" unless Ctrl, the left Alt or Super is held, or the window of Stopar is active and nobody writes in it. It needs X11 or XWayland.
+- **`shellExecute`** opens only `http` and `https`. Lua only asks; Stopar shows the whole address, and "Do not open" is the default. Agreeing is possible after a second, so that the question cannot appear under a click. One question at a time, and none after a refusal until Lua runs again. Refused are programs, files, parameters, other schemes, addresses over 500 characters, characters outside of ASCII, and a name before the server (`a@b`).
+- Keys of entries, drop-down lists and threads are missing. Colors of entries are left out, and the output says so.
+- **Keys:** X11 passes on only the keys a script asked for, and the game gets them too. On Wayland that covers only windows that run through XWayland; it was not tried. GPUI has no global shortcuts. The portal `GlobalShortcuts` could do more, but it asks the user in a system dialog and lets them choose other keys, so it is not used yet. Keys of writing without Ctrl, Alt or Super work only in the window of Stopar and not in a text field or a dialog there, or a script could read what is typed elsewhere. The number pad is not included in that.
 
 ### Estimated coverage
 
 | Sample | Tables with Lua | Lua runs completely | With basic windows too |
 |---|---|---|---|
 | Before step 7: 11 repositories, 71 tables from one | 100 | 30 | 57 |
-| Step 7: 244 repositories, at most 4 tables from each | 442 | **78 (18 %)** | **92 (21 %)** |
+| 244 repositories, at most 4 tables from each, after step 7 | 442 | 78 (18 %) | 92 (21 %) |
+| The same after step 8, with the menu, `isKeyPressed` and web pages | 442 | **133 (30 %)** | **151 (34 %)** |
 
-The first sample was skewed by one repository, so earlier estimates were too high. In the second one, 2,337 of 3,599 scripts and blocks (65 %) use only what works, so many of the other tables work in part. The most common missing names are `getMainForm` (125 tables), `createMenuItem` (72), `io` (60), `isKeyPressed` (47), `createForm` (42), Mono (41) and `shellExecute` (36). In 28 tables, all that is missing only changes the look of Cheat Engine.
+The first sample was skewed by one repository, so earlier estimates were too high. In the second one, 2,625 of 3,599 scripts and blocks (73 %) use only what works, so many of the other tables work in part. The most common missing names are `io` (60 tables), `createForm` (42), Mono (41), `createMemScan` (34) and `allocateMemory` (27). Of the 133 tables, 6 ask `isKeyPressed` for letters, which works only with Ctrl or Alt.
 
-Nothing was run. A script counts if it calls no global function that is neither on the list nor its own, and sets no property known not to work; the last column also checks controls and events in `<Forms>`. Auto Assembler and other methods of objects were not assessed, so this is rather an upper estimate. The second sample is skewed too: it comes from a search of GitHub for names of Lua functions, which favors larger scripts and leaves out tables from forums. To repeat the count: `cargo run -p stopar-app --example lua_stats -- FOLDER`.
+Nothing was run. A script counts if it calls no global function that is neither on the list nor its own, and sets no property known not to work; `shellExecute` counts only with a web page written out in the text; the last column also checks controls and events in `<Forms>`. Auto Assembler and other methods of objects were not assessed, so this is rather an upper estimate. The second sample is skewed too: it comes from a search of GitHub for names of Lua functions, which favors larger scripts and leaves out tables from forums. To repeat the count: `cargo run -p stopar-app --example lua_stats -- FOLDER`.
 
 **Library:** `mlua` 0.12.3 (MIT) with bundled Lua 5.3 (MIT); `seccompiler` 0.5 (Apache-2.0 or BSD-3-Clause) and `landlock` 0.4.8 (MIT or Apache-2.0) for the sandbox. Cheat Engine has Lua 5.3.0 and the libraries `lua53-64.dll` in its repository; I did not verify the version in the latest closed release. Luau has its own sandbox but lacks the 64-bit integers and bitwise operators of 5.3, which scripts working with addresses need. `piccolo` has had no release since June 2024.
 
 **Security:** Lua from a table is foreign code.
 - **Nothing runs without consent.** The question shows the code and what the scripts use. Consent applies to the exact content of the file (SHA-256); after a change Stopar asks again. The default choice is to open the table without Lua. Without "Remember", the consent ends with Stopar.
-- **What it covers:** also what the scripts do in the game, `autoAssemble`, `speedhack_setSpeed` and turning on scripts of the table. What cannot be seen in the text (`load`, `_G`) is listed as possible. The list is binding: Stopar checks each call and refuses what was not on it, so a mistake of the analysis cannot give a script more. Only timers run inside the process with Lua; what they do is checked like everything else.
+- **What it covers:** also what the scripts do in the game, `autoAssemble`, `speedhack_setSpeed` and turning on scripts of the table. What cannot be seen in the text (`load`, `_G`) is listed as possible. The list is binding: Stopar checks each call and refuses what was not on it, so a mistake of the analysis cannot give a script more. Only timers run inside the process with Lua; what they do is checked like everything else. Texts that Lua itself puts into the table add nothing to the list. Reading through a pointer in an address (`[game.exe+10]`) and the value of an entry count as reading memory.
 - **What it does not cover:** starting the helper with a password, opening another game, warnings about anti-cheat, files, other permissions, and a click of the user on another script of the table.
-- **The sandbox** is turned on before the first byte from a table is read. The process keeps one descriptor, the connection to Stopar. Landlock forbids files, TCP and signals to others; `seccomp` allows only system calls for memory that cannot run, time and that connection, and anything else ends the process. If a part cannot be turned on, Lua does not run and Stopar says why.
+- **The sandbox** is turned on before the first byte from a table is read. The process keeps one descriptor, the connection to Stopar. Landlock has to forbid files (Linux 5.13). Newer kernels let it forbid TCP and signals to others too, where available. `seccomp` forbids all of that on every kernel: it allows only system calls for memory that cannot run, time and that connection, and anything else ends the process. If a part cannot be turned on, Lua does not run and Stopar says why.
 - **In Lua,** there are `string`, `table`, `math`, `utf8`, `coroutine`, and from `os` only `clock`, `time`, `date`. `io`, `debug`, `package`, `dofile`, `string.dump` and loading of bytecode are missing.
-- **Limits:** 256 MB for Lua and 768 MB for the process, 10 s of processor time for one run of a script, a timer or a key, 200 timers, 100 hotkeys, 8 MB for a message. A script that ignores the limit of time is ended with its process. The session works for Lua at most half of the time.
+- **Limits:** 256 MB for Lua and 768 MB for the process, 10 s of processor time for one run of a script, a timer or a key, 200 timers, 100 hotkeys, 8 MB for a message. A script that ignores the limit of time is ended with its process. The session works for Lua at most half of the time. At most 4 MB of Lua in one table, 1,000 entries to wait for, 8 scripts within each other, and 5 s for a message that has begun. Lua has no `__gc`, because it would run without a limit of time.
 - **The process cannot reach the game or the helper.** It sends requests over a narrow protocol; one that breaks the rules ends it. Its requests become commands with the origin Lua.
-- **Stopping:** the process is killed, so it also works inside one long call. Stopping, closing the table and the end or a crash of Stopar remove timers, hotkeys and frozen values, and scripts turned on by Lua go off with the original bytes back. A speed set by Lua returns to the real one.
-- **Code:** Lua may not write to memory that can run, with one exception. It may change values inside one allocation (`alloc`, not `globalalloc`) of an Auto Assembler script that is on and comes from the open table or from its Lua, if the question showed "Adds code to the game". The question shows that also when a script only writes and the table has a script with memory. **Why this adds no power:** with the same permission, `autoAssemble` may write any bytes to the same place, and the memory was put there by a script the user has allowed. Code of the game, of the speedhack and the gate for Wine stay closed. It is decided at each write, also for frozen values and pointers that move, and ends before the script is turned off, even if its memory stays. The effect of such a command is `Inject`, and it is in the history with the origin Lua.
+- **Stopping:** the process is killed and searches for it end, so it also works inside one long call. Stopping, closing the table and the end or a crash of Stopar remove timers, hotkeys and frozen values, and scripts turned on by Lua go off with the original bytes back. A speed set by Lua returns to the real one.
+- **What belongs to the user:** a script that the question showed as turning entries on and off may do that with all entries of the table, also with those the user has turned on, for scripts only together with "Adds code to the game"; tables commonly do it. It may never keep the user from turning something off: `OnDeactivate` can only object in the output, and a script that is busy is left out after 2 s. Releasing a value the user has frozen by changing, moving or removing its entry needs the same permission. Names of modules and of scripts the user has turned on cannot be changed by Lua, and names do not outlive the table. A script of somebody else stays one, whatever Lua does with its text. Errors of scripts are marked as such.
+- **Code:** Lua may not write to memory that can run, with one exception. It may change values inside one allocation (`alloc`, not `globalalloc`) of an Auto Assembler script that is on and comes from the open table or from its Lua, if the question showed "Adds code to the game". The question shows that also when a script only writes and the table has a script with memory. **Why this adds no power:** with the same permission, `autoAssemble` may write any bytes to the same place, and the memory was put there by a script the user has allowed. Code of the game, of the speedhack and the gate for Wine stay closed. It is decided at each write, also for frozen values and pointers that move, and ends before the script is turned off, even if its memory stays. The effect of such a command is `Inject`, and it is in the history with the origin Lua. **There is a difference in safety, not in power:** a direct write does not stop the threads of the game, and Stop does not take it back, while `autoAssemble` does both.
 - **What the sandbox does not limit:** code added to the game. It runs with the user's rights, including access to files and the network. The question says this directly; tables should be opened only from people the user trusts.
-- **Not checked:** nobody independent has reviewed the sandbox, the protocol, or the exception for memory of scripts.
+- **Checked by reading only:** an independent reading of step 7 found no way out of the sandbox and none to code without permission, but 18 mistakes in permissions and limits. They are fixed. Nobody independent has checked these fixes and the additions of step 8 yet, and the sandbox was never attacked by somebody else.
+
+## After v1: Lua windows
+
+Windows of scripts were planned for version 1 and moved behind it. On the larger sample, Lua runs completely in 133 of 442 tables (30 %) without them and would in 151 (34 %) with them, so they are a lot of work for 18 tables. The design below stays valid. The numbers in it are from the first sample.
+
+Of 100 tables, 48 have a window stored in the `<Forms>` element and only 7 create it by code. So both will be possible. The content of `<Forms>` is a binary Lazarus form (`TPF0`) in raw deflate, written as hex or Ascii85; all 50 windows from the sample could be read.
+
+| What | Support (in brackets the number of tables with the control in `<Forms>`) |
+|---|---|
+| Controls | Form (42), Button (26), Label (22), ComboBox (12), Panel (9), Edit (8), Image (7), Splitter as a fixed gap (5), TrackBar (3), ToggleBox (3), ProgressBar (3), CheckBox (3), ListBox (3), GroupBox (2), Memo (1), Timer (1) |
+| Properties | `Caption`, `Text`, `Left`, `Top`, `Width`, `Height`, `ClientWidth`, `ClientHeight`, `Align`, `Anchors`, `Visible`, `Enabled`, `TabOrder`, `Items`, `ItemIndex`, `Checked`, `Min`, `Max`, `Position`, `ReadOnly`, `MaxLength`, `Picture`, `Stretch` |
+| Events | `OnClick` (button 25), `OnClose`, `OnChange`, `OnDblClick`, `OnSelect`, `OnTimer` |
+| Functions | `create*` for the listed controls, `show`, `hide`, `close`, `closeCE` (ends only the script), `getProperty`, `setProperty`, `component_findComponentByName`, the older `form_*`, `control_*`, `listbox_*`, `combobox_*` |
+
+Colors, fonts and border styles are ignored, the window looks like Stopar. An unsupported control or event ends with an error with its name and place. Drawing through `Canvas`, `TreeView`, `ListView` and trainer forms (`TTrainerForm`, 7 tables) are not planned.
+
+- **Drawing:** `stopar-lua` only sends a description of the window and receives events. Stopar draws it through GPUI. The description has a limit on the number of controls, on size and on images.
+- **Closing:** Stopar draws the title bar and the script cannot change it. Closing and "Stop script" work even when the script is stuck; `OnClose` does not prevent closing.
+- **Against imitation:** the window always has a "Script window" strip with the name of the table, is never modal, does not cover the consent prompt or any other Stopar dialog, and does not get their focus. The consent prompt is drawn in the main window, where a script cannot draw. The same already applies to `showMessage` and `messageDialog`.
 
 ## After v1: MCP server
 
@@ -340,6 +348,14 @@ Lua from tables works natively, in Wine and in Proton, 64-bit and 32-bit; `cargo
 
 **First real game:** the speedhack of step 6 was used on Forgive Me Father 2 through Proton by one person on one computer and worked. Nothing was measured, and nothing else was confirmed on it.
 
+## Results of step 8
+
+The menu, `isKeyPressed` and web pages work in all six environments of `cargo test`, with a keyboard and a program for opening pages made for the test. In the window they were clicked through in Proton, 64-bit, under X11 (Xvfb), with a harmless program in place of the browser.
+
+- **Findings of the reading** of step 7: abilities could grow with texts that Lua had changed, Lua could rename addresses of the user and keep things turned on, and several limits had gaps. Each has a fix and a test, except for the wording about Landlock above. That typing in a text field does not reach a script was tried in the window.
+
+**Not verified:** keys on Wayland, keyboards with other layouts, a real browser, a real game.
+
 ## Order of steps
 
 1. **Done:** test programs, the basis of `stopar-app`, `stopar-target`, direct access and the helper. The findings of the helper review are fixed and the path through `pkexec` was verified again.
@@ -349,7 +365,7 @@ Lua from tables works natively, in Wine and in Proton, 64-bit and 32-bit; `cargo
 5. **Done:** disassembler, hex view, find what writes/accesses, and search for the base address through it.
 6. **Done:** allocation through Wine for 32-bit programs, Auto Assembler, injection, speedhack.
 7. **Done:** Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
-8. Basic Lua windows: reading `<Forms>`, controls and events, tests of closing and of imitating a dialog.
+8. **Done:** the menu of scripts, `isKeyPressed` and web pages; fixes from the reading of step 7. Windows of scripts come [after v1](#after-v1-lua-windows).
 9. A run through on Forgive Me Father 2, screenshots, README.
 
 ## Main risks
@@ -360,8 +376,8 @@ Lua from tables works natively, in Wine and in Proton, 64-bit and 32-bit; `cargo
 | Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit; on a real game in step 9 |
 | A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
 | The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
-| Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 18 % |
-| Windows look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
+| Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 30 % |
+| Windows (after v1) look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
 | A script imitates a Stopar dialog | our own title bar, marking and no modal windows |
 | A foreign script gets around the sandbox through the game | a warning in the prompt, the default choice is without Lua |
 | GPUI changes its API | exact versions, UI separated from the core |

@@ -24,6 +24,8 @@ A single Auto Assembler script has a question like 08 of its own: it is about on
 
 The question before Lua (08) differs from its design in these points: adding code comes first, "Blocked" stays in sight below the list, functions that do not work are listed, a script that makes names while it runs has "Also possible" in amber, and the dialog is higher when the list is longer. If it still does not fit, it says to scroll. "Lua running" and "Stop" look as in 01; without permission there is "Lua is off" and "Run". The output of scripts is not in the designs: it lies below the entries of the address table, takes only as much room as it has lines, up to six, and can be hidden. Messages of scripts lie in the lower right corner, with an amber frame and the words "Script window", and below all dialogs.
 
+"Script menu" next to "Stop" and the question about a web page are not in the designs either. The menu names the table it is from. The question lies in the same corner as messages of scripts, but it is one of Stopar: it has no amber frame, the server stands out in the address, and "Do not open" is the main button.
+
 Everything is in one window with panels that remember their layout. Colors have a fixed meaning: blue is focus, selection, the main action and freezing; amber a change or a warning; red an error and a breakpoint; green a static address and a state that is all right. A selected row in a panel without focus is grey. Below 1240 px the address detail is hidden and search shrinks to an icon.
 
 The elements match GPUI: `DataTable`, `Input`, `Select`, `Checkbox`, `Dialog`, `Command`, `Kbd`, grid layout. The disassembler with jump arrows and the hex view need custom drawing. The Inter and JetBrains Mono fonts (OFL) are in `assets/fonts`.
