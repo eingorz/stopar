@@ -1,9 +1,10 @@
-//! Shared commands and session state. The window, Lua and later MCP call them, so every action has
+//! Shared commands and session state. The window, Lua and AI agents call them, so every action has
 //! an origin, says what it does to the game, and writes can be undone.
 //!
 //! Scans run in the background: the command returns at once and [`Command::JobStatus`] or
 //! [`Command::WaitJob`] tells how far it is. The game is never stopped.
 
+mod agent;
 mod allowed;
 mod freeze;
 mod lua;
@@ -20,6 +21,7 @@ mod template;
 mod watch;
 mod worker;
 
+pub use agent::{AgentChange, AgentClient, AgentInfo, AgentLine, AgentLineState, AgentQuestion};
 pub use lua::{
     Keyboard, LineKind, LuaInfo, LuaKeys, LuaLine, LuaLink, LuaMenuItem, LuaMessage, LuaQuestion, LuaState, LuaText,
     SharedKeyboard,
@@ -46,6 +48,7 @@ pub use watch::{LastOffset, WatchInfo, WatchRow, WatchState};
 pub(crate) use worker::Answer;
 pub use worker::{Remote, Worker};
 
+use agent::Agents;
 use allowed::Allowed;
 use freeze::Freezer;
 use lua::{Lua, host::Request, search::Search};
@@ -89,6 +92,8 @@ const MAX_TEXTS: usize = 200;
 pub enum Origin {
     User,
     Lua,
+    /// An AI agent. It may look; what changes the game needs the consent of the user each time.
+    Agent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -480,6 +485,19 @@ pub enum Command {
         id: u32,
         open: bool,
     },
+    /// Lets AI agents connect until Stopar ends, or ends that at once with all they are doing.
+    AllowAgents {
+        on: bool,
+    },
+    /// Who is connected, what agents do, and the change they want.
+    AgentInfo,
+    /// The user has decided about [`AgentQuestion`]. If something is no longer as it was shown, nothing happens and
+    /// there is a new question. The reason is for the agent.
+    AnswerAgent {
+        id: u32,
+        allow: bool,
+        reason: String,
+    },
     JobStatus,
     /// Waits for the running job, at most for `time`.
     WaitJob {
@@ -515,7 +533,9 @@ impl Command {
             | Command::AnswerLua { .. }
             | Command::PressHotkey { .. }
             | Command::ChooseLuaItem { .. }
-            | Command::AnswerLuaLink { .. } => Effect::Inject,
+            | Command::AnswerLuaLink { .. }
+            | Command::AllowAgents { .. }
+            | Command::AnswerAgent { .. } => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
             _ => Effect::Read,
@@ -561,6 +581,7 @@ pub enum Reply {
     Name(String),
     Question(Box<LuaQuestion>),
     Lua(LuaInfo),
+    Agents(AgentInfo),
     Done,
 }
 
@@ -604,8 +625,12 @@ pub struct Inspected {
 
 #[derive(Debug)]
 pub enum Error {
-    /// A script asked for something only the user may do.
+    /// A script or an agent asked for something only the user may do.
     UserOnly,
+    /// An agent may do it only after the user has agreed.
+    NeedsConsent,
+    /// Why agents cannot connect or what is wrong with an answer.
+    Agent(String),
     NotAttached,
     NothingToUndo,
     /// The kernel denied direct access.
@@ -759,7 +784,9 @@ impl From<stopar_table::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::UserOnly => write!(f, "only the user may do this, not a script"),
+            Error::UserOnly => write!(f, "only the user may do this, not a script or an agent"),
+            Error::NeedsConsent => write!(f, "the user has to agree to this first"),
+            Error::Agent(why) => write!(f, "{why}"),
             Error::NotAttached => write!(f, "no process is attached"),
             Error::NothingToUndo => write!(f, "nothing to undo"),
             Error::NeedsHelper => write!(f, "direct access denied, the helper is needed"),
@@ -881,6 +908,7 @@ pub struct Session {
     allowed: Allowed,
     threads: usize,
     lua: Lua,
+    agents: Agents,
 }
 
 struct Target {
@@ -991,6 +1019,7 @@ impl Session {
             allowed: Allowed::load(config.allowed_scripts.clone()),
             threads: config.threads,
             lua: Lua::new(&config),
+            agents: Agents::new(&config),
             pointers: Pointers::new(config.paths.clone(), config.max_paths, config.path_memory),
             scan: Scan::new(config),
             speed: None,
@@ -1013,6 +1042,7 @@ impl Session {
             self.pointers.accept(found);
         }
         self.pointers.settle(self.target.as_ref().map(Target::game).as_ref(), &self.scan);
+        self.agents.settle(&mut self.scan);
         if self.speed.as_ref().is_some_and(Speed::has_returned)
             && let Err(e) = self.restore_time()
             && let Some(speed) = &mut self.speed
@@ -1073,7 +1103,10 @@ impl Session {
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
         self.settle();
-        if origin != Origin::User {
+        if origin == Origin::Agent {
+            agent::check(&command)?;
+        }
+        if origin == Origin::Lua {
             match self.effect_for(origin, &command) {
                 Effect::Elevate | Effect::File => return Err(Error::UserOnly),
                 Effect::Inject if !self.lua_may(&command) => return Err(Error::UserOnly),
@@ -1117,7 +1150,7 @@ impl Session {
             Command::WriteMemory { addr, bytes } => {
                 if self.has_code(addr, bytes.len(), true) {
                     return match origin {
-                        Origin::User => self.write_code(origin, addr, bytes),
+                        Origin::User | Origin::Agent => self.write_code(origin, addr, bytes),
                         Origin::Lua => self.write_to_script(addr, bytes),
                     };
                 }
@@ -1280,7 +1313,7 @@ impl Session {
                 let bytes = self.read_value(addr, kind)?;
                 let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                target.freezer.freeze(key, path, kind, bytes, origin != Origin::User, in_scripts);
+                target.freezer.freeze(key, path, kind, bytes, origin == Origin::Lua, in_scripts);
                 Ok(Reply::Done)
             }
             Command::FirstScan { value_type, compare, float_match, step, selection } => {
@@ -1533,6 +1566,9 @@ impl Session {
                 self.lua.push(Request::Hotkey { id });
                 Ok(Reply::Done)
             }
+            Command::AllowAgents { on } => done(self.allow_agents(on)),
+            Command::AgentInfo => Ok(Reply::Agents(self.agents.info())),
+            Command::AnswerAgent { id, allow, reason } => done(self.answer_agent(id, allow, &reason)),
             Command::JobStatus => Ok(Reply::Job(self.scan.state())),
             Command::WaitJob { time } => {
                 let state = self.scan.wait(time);
@@ -1604,6 +1640,7 @@ impl Session {
         let bits = modules::target_bits(&memory, &maps)?;
         let details = Process::read(memory.pid()).as_ref().and_then(Details::of);
         let details = Arc::new(details.ok_or(stopar_target::Error::Gone)?);
+        self.agents.game_changed();
         self.watches.clear();
         self.history.clear();
         self.written.clear();
@@ -1670,7 +1707,7 @@ impl Session {
 
     /// The last write that undo is about. While Lua runs, what it writes is not what the user wants back.
     fn last_write(&self) -> Option<usize> {
-        self.history.iter().rposition(|h| h.origin == Origin::User || !self.lua.is_running())
+        self.history.iter().rposition(|h| h.origin != Origin::Lua || !self.lua.is_running())
     }
 
     fn last_written(&self) -> Option<u64> {
@@ -1699,12 +1736,12 @@ impl Session {
         self.written.push(now);
     }
 
-    /// Whether the bytes are code. For the user, a value may also lie in memory that is both code and data,
-    /// which some games use for everything, and where scripts keep values for the table. Nobody else may write to
-    /// anything that can run.
+    /// Whether the bytes are code. For the user, also when they have agreed to a change of an agent, a value may lie in
+    /// memory that is both code and data, which some games use for everything, and where scripts keep values for the
+    /// table. Lua may not write to anything that can run.
     fn is_code(&self, origin: Origin, addr: u64, len: usize) -> Result<bool, Error> {
         self.target()?;
-        Ok(self.has_code(addr, len, origin != Origin::User))
+        Ok(self.has_code(addr, len, origin == Origin::Lua))
     }
 
     /// `all` includes memory that is both code and data. The map is a new one, because an old one would not know
@@ -1740,32 +1777,36 @@ impl Session {
     fn write_value(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
         if self.is_code(origin, addr, bytes.len())? {
             return match origin {
-                Origin::User => self.write_code(origin, addr, bytes),
+                Origin::User | Origin::Agent => self.write_code(origin, addr, bytes),
                 Origin::Lua => self.write_to_script(addr, bytes),
             };
         }
         self.write(origin, addr, bytes)
     }
 
+    /// Whether the user can change these bytes of code by hand now.
+    fn check_code(&self, addr: u64, len: usize) -> Result<(), Error> {
+        if len > MAX_CODE {
+            return Err(Error::TooMuchCode);
+        }
+        let range = addr..addr.saturating_add(len as u64);
+        let overlaps = |all: Vec<std::ops::Range<u64>>| all.iter().any(|p| p.start < range.end && range.start < p.end);
+        if overlaps(self.speed_ranges()) {
+            return Err(Error::SpeedInTheWay);
+        }
+        if overlaps(self.patched()) { Err(Error::AlreadyPatched { addr }) } else { Ok(()) }
+    }
+
     /// The helper stops all threads, checks that none stands in the middle and that the bytes are the expected
     /// ones, and takes the change back when Stopar ends, even after a crash.
     fn write_code(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
-        if origin != Origin::User {
+        if origin == Origin::Lua {
             return Err(Error::UserOnly);
         }
         if bytes.is_empty() {
             return Ok(Reply::Done);
         }
-        if bytes.len() > MAX_CODE {
-            return Err(Error::TooMuchCode);
-        }
-        let range = addr..addr.saturating_add(bytes.len() as u64);
-        if self.speed_ranges().iter().any(|p| p.start < range.end && range.start < p.end) {
-            return Err(Error::SpeedInTheWay);
-        }
-        if self.patched().iter().any(|p| p.start < range.end && range.start < p.end) {
-            return Err(Error::AlreadyPatched { addr });
-        }
+        self.check_code(addr, bytes.len())?;
         let before = self.memory()?.read_vec(addr, bytes.len())?;
         if before == bytes {
             return Ok(Reply::Done);
@@ -1841,6 +1882,11 @@ impl Session {
 
     /// What turning a script on or off needs, for [`Job::prepare`] on any thread. `None` if it is done already.
     pub(crate) fn script_job(&mut self, origin: Origin, command: &Command) -> Result<Option<Job>, Error> {
+        self.script_job_seen(origin, command, None)
+    }
+
+    /// `seen` is a text the user has agreed to just now, for this one time.
+    fn script_job_seen(&mut self, origin: Origin, command: &Command, seen: Option<&str>) -> Result<Option<Job>, Error> {
         self.settle();
         let by_lua = origin == Origin::Lua;
         if by_lua && !self.lua_may(command) {
@@ -1880,7 +1926,7 @@ impl Session {
             (Owner::Entry(key), _) => {
                 let source = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
                 // The permission for Lua covers what it turns on.
-                if !by_lua && !self.is_allowed(&source) {
+                if !by_lua && seen != Some(source.as_str()) && !self.is_allowed(&source) {
                     let lua = stopar_table::contains_lua(&source);
                     return Err(if lua { Error::LuaNotAllowed } else { Error::NotAllowed });
                 }
@@ -2166,6 +2212,7 @@ impl Session {
     }
 
     pub(crate) fn connect(&mut self, queue: std::sync::mpsc::Sender<worker::Message>) {
+        self.agents.connect(queue.clone());
         self.lua.link = Some(queue);
     }
 

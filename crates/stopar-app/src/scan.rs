@@ -51,6 +51,10 @@ pub struct Config {
     pub max_paths: u64,
     /// Most RAM for the search for paths, in bytes. It never takes more than a quarter of what is free.
     pub path_memory: u64,
+    /// `$XDG_RUNTIME_DIR`, where AI agents connect once the user lets them.
+    pub runtime: Option<PathBuf>,
+    /// How long the user has to answer a question of an agent.
+    pub agent_question: Duration,
 }
 
 impl Default for Config {
@@ -63,6 +67,8 @@ impl Default for Config {
             paths: data.unwrap_or_else(env::temp_dir).join("stopar/pointers"),
             max_paths: 5_000_000,
             path_memory: 2 << 30,
+            runtime: stopar_agent::runtime_dir(),
+            agent_question: Duration::from_secs(120),
             scratch: cache.unwrap_or_else(env::temp_dir).join("stopar"),
             disk_limit: 16 << 30,
             // The other half of the processor stays free for the game.

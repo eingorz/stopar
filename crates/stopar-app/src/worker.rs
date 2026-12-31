@@ -1,6 +1,6 @@
 //! Runs a session on a thread of its own, so that the window never waits for it.
 
-use crate::{Command, Config, Error, Origin, Reply, Session, script::Prepared};
+use crate::{Command, Config, Error, Origin, Reply, Session, agent, script::Prepared};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -21,6 +21,8 @@ pub(crate) enum Message {
     Prepared(Box<Prepared>, Answer),
     /// Work for Lua. It is left out when that Lua has been stopped meanwhile.
     Lua(u64, Box<dyn FnOnce(&mut Session) + Send>),
+    /// Work for an AI agent. It is left out when its access has ended meanwhile.
+    Agent(agent::Access, Box<dyn FnOnce(&mut Session) + Send>),
     /// The process with Lua has ended, and why if it is worth telling.
     LuaEnded(u64, Option<String>),
     /// The session itself can send messages too, so its queue never closes on its own.
@@ -84,6 +86,18 @@ impl Worker {
                                 });
                             }
                         }
+                        Message::Agent(access, work) => {
+                            if session.is_agent(access) {
+                                let mut work = Some(work);
+                                // Without an answer, the thread of the agent knows that something went wrong.
+                                let _ = guarded(&mut || {
+                                    if let Some(work) = work.take() {
+                                        work(&mut session);
+                                    }
+                                    Ok(Reply::Done)
+                                });
+                            }
+                        }
                         Message::LuaEnded(run, why) => {
                             let _ = guarded(&mut || {
                                 session.lua_ended(run, why.clone());
@@ -100,7 +114,7 @@ impl Worker {
                         Message::Script(origin, command, answer) => {
                             let answer = match origin {
                                 Origin::User => session.toggle_with_lua(&command, answer),
-                                Origin::Lua => Some(answer),
+                                Origin::Lua | Origin::Agent => Some(answer),
                             };
                             let Some(answer) = answer else { continue };
                             let mut job = None;
@@ -145,7 +159,7 @@ impl Worker {
                 answer(Ok(Reply::Descriptions(crate::pointers::find_program(&program, &file))));
             })),
             // Looking for patterns takes long.
-            command @ (Command::EnableScript { .. } | Command::DisableScript { .. }) => {
+            command @ (Command::EnableScript { .. } | Command::DisableScript { .. }) if origin != Origin::Agent => {
                 drop(self.queue.send(Message::Script(origin, command, answer)));
             }
             // Lasts until the user enters the password. The session goes on meanwhile.

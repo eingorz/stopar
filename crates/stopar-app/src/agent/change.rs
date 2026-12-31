@@ -1,0 +1,534 @@
+//! Changes of the game that an agent wants. The session works out exactly what would happen and the window shows it.
+//! After the user has agreed, it is worked out again: only when nothing differs is it done, otherwise the user is asked
+//! again about what would happen now.
+
+use super::{Access, AgentQuestion};
+use crate::{
+    Command, Error, Key, Origin, Reply, ScriptUses, Session, SpeedState, freeze,
+    memory::CodeLine,
+    speed::{SPEEDS, Speed},
+    worker::Message,
+};
+use serde_json::{Value, json};
+use std::{
+    sync::mpsc::Sender,
+    time::{Duration, Instant},
+};
+use stopar_agent::{Freeze, SetSpeed, SetValue, ToggleScript, WriteBytes};
+use stopar_table::{Style, ValueKind};
+
+/// How long the same change, or any after several refusals, is refused without asking the user.
+const PAUSE: Duration = Duration::from_secs(120);
+const REFUSALS: u32 = 3;
+/// Most bytes at once outside of code.
+const MAX_BYTES: usize = 256;
+
+/// What the user sees. Texts are as they are in the table and in the game.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentChange {
+    Value {
+        /// The description of its entry in the table.
+        name: Option<String>,
+        addr: u64,
+        /// Module and offset, when it lies in one.
+        place: Option<String>,
+        kind: String,
+        old: String,
+        new: String,
+        /// The memory holds code, so the helper changes it.
+        code: bool,
+        /// The entry is frozen, so the new value will be kept.
+        frozen: bool,
+    },
+    Freeze {
+        name: String,
+        addr: u64,
+        place: Option<String>,
+        kind: String,
+        old: String,
+        kept: String,
+    },
+    Release {
+        name: String,
+    },
+    Script {
+        name: String,
+        on: bool,
+        text: String,
+        uses: ScriptUses,
+    },
+    Bytes {
+        addr: u64,
+        place: Option<String>,
+        old: Vec<u8>,
+        new: Vec<u8>,
+        code: bool,
+        /// Instructions before and after, for code.
+        was: Vec<String>,
+        will_be: Vec<String>,
+    },
+    Speed {
+        from: f64,
+        to: f64,
+        /// It is the first change, for which code is added to the game.
+        adds_code: bool,
+    },
+    SpeedOff {
+        from: f64,
+    },
+}
+
+/// What an agent asked for, in its words. The addresses in it are looked up again before it is done.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Wish {
+    Value(SetValue),
+    Freeze(Freeze),
+    Script(ToggleScript),
+    Bytes(WriteBytes),
+    Speed(SetSpeed),
+    SpeedOff,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Act {
+    Write { addr: u64, old: Vec<u8>, new: Vec<u8>, code: bool },
+    Freeze { key: Key, path: freeze::Path, kind: ValueKind, addr: u64, old: Vec<u8>, kept: Vec<u8> },
+    Release { key: Key },
+    Script { key: Key, on: bool, text: String },
+    Speed(f64),
+    SpeedOff,
+}
+
+/// A change without what is there before, to recognize one that was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Goal {
+    Write { addr: u64, new: Vec<u8> },
+    Freeze { key: Key, kept: Vec<u8> },
+    Release { key: Key },
+    Script { key: Key, on: bool, text: String },
+    Speed(f64),
+    SpeedOff,
+}
+
+impl Act {
+    fn goal(&self) -> Goal {
+        match self.clone() {
+            Act::Write { addr, new, .. } => Goal::Write { addr, new },
+            Act::Freeze { key, kept, .. } => Goal::Freeze { key, kept },
+            Act::Release { key } => Goal::Release { key },
+            Act::Script { key, on, text } => Goal::Script { key, on, text },
+            Act::Speed(speed) => Goal::Speed(speed),
+            Act::SpeedOff => Goal::SpeedOff,
+        }
+    }
+}
+
+/// What is shown, and exactly what is done. The game itself belongs to it too.
+#[derive(Debug, Clone, PartialEq)]
+struct Plan {
+    change: AgentChange,
+    act: Act,
+}
+
+enum Planned {
+    Plan(Box<Plan>),
+    /// It is so already.
+    Done(&'static str),
+}
+
+/// How a question ended, for the thread that waits for it.
+#[derive(Debug)]
+pub(super) enum Outcome {
+    Done(Value),
+    Failed(String),
+    Refused(String),
+}
+
+pub(super) struct Question {
+    id: u32,
+    pub client: u32,
+    from: String,
+    wish: Wish,
+    plan: Plan,
+    again: bool,
+    until: Instant,
+    answer: Sender<Outcome>,
+}
+
+impl Question {
+    pub fn show(&self) -> AgentQuestion {
+        AgentQuestion {
+            id: self.id,
+            from: self.from.clone(),
+            change: self.plan.change.clone(),
+            again: self.again,
+            left: self.until.saturating_duration_since(Instant::now()).as_secs(),
+        }
+    }
+
+    pub fn is_late(&self) -> bool {
+        Instant::now() >= self.until
+    }
+
+    pub fn timed_out(self, patience: Duration) {
+        let _ = self.answer.send(Outcome::Refused(format!(
+            "The user has not answered within {} s, so nothing has changed. They are probably in the game. Tell them \
+             what you want to change and that Stopar will ask, and try it once more after they reply.",
+            patience.as_secs()
+        )));
+    }
+
+    pub fn game_changed(self) {
+        let _ = self.answer.send(Outcome::Refused(
+            "The user has opened a game anew, so addresses from before are no longer valid and nothing has changed. \
+             Look at `status` first."
+                .into(),
+        ));
+    }
+}
+
+fn texts(lines: &[CodeLine]) -> Vec<String> {
+    lines.iter().map(CodeLine::text).collect()
+}
+
+impl Session {
+    fn place_of(&self, addr: u64) -> Option<String> {
+        self.target.as_ref()?.places.module(addr).map(|(name, offset)| format!("{name}+{offset:X}"))
+    }
+
+    fn plan(&mut self, wish: &Wish) -> Result<Planned, Error> {
+        if !self.target()?.memory.is_alive() {
+            return Err(stopar_target::Error::Gone.into());
+        }
+        let plan = match wish {
+            Wish::Value(wish) => self.plan_value(wish)?,
+            Wish::Freeze(wish) => return self.plan_freeze(wish),
+            Wish::Script(wish) => return self.plan_script(wish),
+            Wish::Bytes(wish) => self.plan_bytes(wish)?,
+            Wish::Speed(SetSpeed { speed }) => {
+                if !SPEEDS.contains(speed) {
+                    return Err(Error::BadSpeed);
+                }
+                let (from, on) = self.speed_now();
+                if from == *speed && on {
+                    return Ok(Planned::Done("The game runs at this speed already."));
+                }
+                let change = AgentChange::Speed { from, to: *speed, adds_code: self.speed.is_none() };
+                Plan { change, act: Act::Speed(*speed) }
+            }
+            Wish::SpeedOff => {
+                let (from, on) = self.speed_now();
+                if !on {
+                    return Ok(Planned::Done("The speed control is off already."));
+                }
+                Plan { change: AgentChange::SpeedOff { from }, act: Act::SpeedOff }
+            }
+        };
+        Ok(Planned::Plan(plan.into()))
+    }
+
+    fn speed_now(&self) -> (f64, bool) {
+        self.speed.as_ref().map_or((1., false), |s| (s.info().speed, s.info().state == SpeedState::On))
+    }
+
+    fn plan_value(&mut self, wish: &SetValue) -> Result<Plan, Error> {
+        let only_one = || Error::Agent("give either `entry`, or `address` and `type`".into());
+        let (name, addr, kind, style, key) = match (wish.entry, &wish.address, wish.value_type) {
+            (Some(entry), None, None) => {
+                let key = Key::from_number(entry);
+                let (kind, entry) = self.table.kind_of(key).ok_or(stopar_table::Error::NoEntry)?;
+                let (name, style) = (entry.description.clone(), entry.style);
+                (Some(name), self.entry_address(key)?, kind, style, Some(key))
+            }
+            (None, Some(address), Some(kind)) => {
+                let addr = super::tools::resolve(self, address)?;
+                let most = wish.value.split_whitespace().count().clamp(1, MAX_BYTES);
+                // A text covers what was typed and its end.
+                let len = if kind == stopar_agent::ValueType::Bytes { most } else { wish.value.chars().count() + 1 };
+                (None, addr, super::tools::kind(kind, len.min(MAX_BYTES)), Style::default(), None)
+            }
+            _ => return Err(only_one()),
+        };
+        let old = self.read_value(addr, kind)?;
+        let new = kind.parse(&wish.value, style, &old)?;
+        let code = self.is_code(Origin::Agent, addr, new.len())?;
+        if code {
+            self.check_code(addr, new.len())?;
+        }
+        let frozen = key.is_some_and(|key| self.target.as_ref().is_some_and(|t| t.freezer.keys().contains(&key)));
+        let change = AgentChange::Value {
+            name,
+            addr,
+            place: self.place_of(addr),
+            kind: kind.to_string(),
+            old: kind.show(&old, style),
+            new: kind.show(&new, style),
+            code,
+            frozen,
+        };
+        Ok(Plan { change, act: Act::Write { addr, old, new, code } })
+    }
+
+    fn plan_freeze(&mut self, wish: &Freeze) -> Result<Planned, Error> {
+        let key = Key::from_number(wish.entry);
+        let (kind, entry) = self.table.kind_of(key).ok_or(stopar_table::Error::NoEntry)?;
+        let (name, style) = (entry.description.clone(), entry.style);
+        if self.needs_lua(&Command::Freeze { key, on: wish.on }) {
+            return Err(with_lua());
+        }
+        let frozen = self.target()?.freezer.keys().contains(&key);
+        if !wish.on {
+            if !frozen {
+                return Ok(Planned::Done("The entry is not frozen."));
+            }
+            return Ok(Planned::Plan(Box::new(Plan {
+                change: AgentChange::Release { name },
+                act: Act::Release { key },
+            })));
+        }
+        let addr = self.entry_address(key)?;
+        if self.is_code(Origin::Agent, addr, kind.size())? {
+            return Err(Error::FrozenCode);
+        }
+        let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
+        let old = self.read_value(addr, kind)?;
+        let kept = match &wish.value {
+            Some(value) => {
+                let mut kept = kind.parse(value, style, &old)?;
+                // The rest of a longer text stays as it is.
+                kept.extend_from_slice(old.get(kept.len()..).unwrap_or_default());
+                kept
+            }
+            None => old.clone(),
+        };
+        let change = AgentChange::Freeze {
+            name,
+            addr,
+            place: self.place_of(addr),
+            kind: kind.to_string(),
+            old: kind.show(&old, style),
+            kept: kind.show(&kept, style),
+        };
+        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Freeze { key, path, kind, addr, old, kept } })))
+    }
+
+    fn plan_script(&mut self, wish: &ToggleScript) -> Result<Planned, Error> {
+        let (key, on) = (Key::from_number(wish.entry), wish.on);
+        let mut text = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
+        let enabled = self.scripts.enabled.iter().find(|e| e.key == crate::places::Owner::Entry(key));
+        if enabled.is_some() == on {
+            return Ok(Planned::Done(if on { "The script is on already." } else { "The script is off already." }));
+        }
+        if let Some(enabled) = enabled {
+            // What was turned on is what is turned off, even if the text has changed since.
+            text = enabled.source.clone();
+        }
+        let command = if on { Command::EnableScript { key } } else { Command::DisableScript { key } };
+        if stopar_table::contains_lua(&text) || self.needs_lua(&command) {
+            return Err(with_lua());
+        }
+        let problems = self.script_problems(&text);
+        if on && !problems.is_empty() {
+            return Err(Error::Script(problems));
+        }
+        let name = self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default();
+        let uses = stopar_asm::Script::parse(&text).map(|s| s.uses()).unwrap_or_default();
+        let change = AgentChange::Script { name, on, text: text.clone(), uses };
+        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Script { key, on, text } })))
+    }
+
+    fn plan_bytes(&mut self, wish: &WriteBytes) -> Result<Plan, Error> {
+        let addr = super::tools::resolve(self, &wish.address)?;
+        let count = wish.bytes.split_whitespace().count();
+        if count > MAX_BYTES {
+            return Err(Error::Agent(format!("at most {MAX_BYTES} bytes can be changed at once")));
+        }
+        let new = ValueKind::Bytes(count.max(1));
+        // `??` would hide what is written.
+        if wish.bytes.contains('?') {
+            return Err(Error::Agent("write out all of the bytes".into()));
+        }
+        let new = new.parse(&wish.bytes, Style::default(), &[])?;
+        let old = self.read_value(addr, ValueKind::Bytes(new.len()))?;
+        let code = self.has_code(addr, new.len(), true);
+        let (mut was, mut will_be) = (Vec::new(), Vec::new());
+        if code {
+            self.check_code(addr, new.len())?;
+            let mapped = self.mapped()?;
+            (was, will_be) = (texts(&mapped.view().preview(addr, &old)), texts(&mapped.view().preview(addr, &new)));
+        }
+        let place = self.place_of(addr);
+        let change = AgentChange::Bytes { addr, place, old: old.clone(), new: new.clone(), code, was, will_be };
+        Ok(Plan { change, act: Act::Write { addr, old, new, code } })
+    }
+
+    /// Puts a question before the user. Its end comes through `answer`, at once if there is nothing to ask about.
+    pub(super) fn ask_user(&mut self, client: u32, wish: Wish, answer: Sender<Outcome>) {
+        let end = |outcome| drop(answer.send(outcome));
+        if self.agents.question.is_some() {
+            let text = "The user is still deciding about another change. Wait for the answer to that one first.";
+            return end(Outcome::Failed(text.into()));
+        }
+        let plan = match self.plan(&wish) {
+            Ok(Planned::Plan(plan)) => *plan,
+            Ok(Planned::Done(text)) => return end(Outcome::Done(json!({ "done": true, "note": text }))),
+            Err(e) => return end(Outcome::Failed(super::tools::tell(&e))),
+        };
+        let agents = &mut self.agents;
+        agents.refused.retain(|(_, when)| when.elapsed() < PAUSE);
+        if agents.in_a_row.1.elapsed() >= PAUSE {
+            agents.in_a_row.0 = 0;
+        }
+        if agents.in_a_row.0 >= REFUSALS {
+            return end(Outcome::Refused(format!(
+                "The user has refused {REFUSALS} changes in a row, so Stopar does not ask for {} minutes. Talk to them.",
+                PAUSE.as_secs() / 60
+            )));
+        }
+        let goal = plan.act.goal();
+        if agents.refused.iter().any(|(refused, _)| *refused == goal) {
+            return end(Outcome::Refused(
+                "The user has refused exactly this a moment ago, so Stopar has not asked again. Talk to them, or try \
+                 something else."
+                    .into(),
+            ));
+        }
+        let from = agents.name(client);
+        self.show_question(client, from, wish, plan, false, answer);
+    }
+
+    fn show_question(
+        &mut self,
+        client: u32,
+        from: String,
+        wish: Wish,
+        plan: Plan,
+        again: bool,
+        answer: Sender<Outcome>,
+    ) {
+        self.agents.next_question += 1;
+        let (id, until) = (self.agents.next_question, Instant::now() + self.agents.patience);
+        self.agents.question = Some(Question { id, client, from, wish, plan, again, until, answer });
+    }
+
+    /// The agent does not wait for the answer any more.
+    pub(super) fn withdraw_question(&mut self, client: u32) {
+        self.agents.question.take_if(|q| q.client == client);
+    }
+
+    pub(crate) fn answer_agent(&mut self, id: u32, allow: bool, reason: &str) -> Result<(), Error> {
+        let late = || Error::Agent("this question is no longer open".into());
+        let question = self.agents.question.take_if(|q| q.id == id).ok_or_else(late)?;
+        if !allow {
+            self.agents.refused.push((question.plan.act.goal(), Instant::now()));
+            self.agents.in_a_row = (self.agents.in_a_row.0 + 1, Instant::now());
+            let reason = super::plain(reason.trim(), 500);
+            let why = if reason.is_empty() { ".".to_owned() } else { format!(": “{reason}”.") };
+            let text = format!("The user has refused this{why} Nothing has changed. Do not ask for the same again.");
+            let _ = question.answer.send(Outcome::Refused(text));
+            return Ok(());
+        }
+        match self.plan(&question.wish) {
+            Ok(Planned::Plan(plan)) if *plan == question.plan => {}
+            Ok(Planned::Plan(plan)) => {
+                self.show_question(question.client, question.from, question.wish, *plan, true, question.answer);
+                return Ok(());
+            }
+            Ok(Planned::Done(text)) => {
+                let _ = question.answer.send(Outcome::Done(json!({ "done": true, "note": text })));
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = question.answer.send(Outcome::Failed(super::tools::tell(&e)));
+                return Err(e);
+            }
+        }
+        self.agents.in_a_row.0 = 0;
+        if let Act::Script { key, on, text } = question.plan.act {
+            return self.toggle_for_agent(question.client, key, on, &text, question.answer);
+        }
+        let result = self.act(question.plan.act);
+        let _ = question.answer.send(match &result {
+            Ok(value) => Outcome::Done(value.clone()),
+            Err(e) => Outcome::Failed(super::tools::tell(e)),
+        });
+        result.map(drop)
+    }
+
+    fn act(&mut self, act: Act) -> Result<Value, Error> {
+        match act {
+            Act::Write { addr, new, code, .. } => {
+                if code {
+                    self.write_code(Origin::Agent, addr, new)?;
+                } else {
+                    self.write(Origin::Agent, addr, new)?;
+                }
+                return Ok(json!({ "done": true, "note": "The user can take it back with Ctrl Z." }));
+            }
+            Act::Freeze { key, path, kind, kept, .. } => {
+                let target = self.target.as_mut().ok_or(Error::NotAttached)?;
+                target.freezer.freeze(key, path, kind, kept, false, false);
+            }
+            Act::Release { key } => {
+                self.target()?.freezer.release(key);
+            }
+            Act::Speed(speed) => {
+                self.set_speed(speed)?;
+                self.lua.speed = false;
+            }
+            Act::SpeedOff => {
+                self.speed.iter_mut().for_each(Speed::stop);
+                let note = "Time returns to the real one step by step, then the original code comes back.";
+                return Ok(json!({ "done": true, "note": note }));
+            }
+            Act::Script { .. } => return Err(Error::Internal),
+        }
+        Ok(json!({ "done": true }))
+    }
+
+    /// Looking for patterns takes long, so it happens on another thread, as when the user does it.
+    fn toggle_for_agent(
+        &mut self,
+        client: u32,
+        key: Key,
+        on: bool,
+        text: &str,
+        answer: Sender<Outcome>,
+    ) -> Result<(), Error> {
+        let command = if on { Command::EnableScript { key } } else { Command::DisableScript { key } };
+        let job = match self.script_job_seen(Origin::Agent, &command, Some(text)) {
+            Ok(Some(job)) => job,
+            Ok(None) => {
+                let _ = answer.send(Outcome::Done(json!({ "done": true })));
+                return Ok(());
+            }
+            Err(e) => {
+                let _ = answer.send(Outcome::Failed(super::tools::tell(&e)));
+                return Err(e);
+            }
+        };
+        let queue = self.agents.queue.clone().ok_or(Error::Internal)?;
+        let access = Access { run: self.agents.run, client: Some(client) };
+        std::thread::Builder::new()
+            .name("aside".into())
+            .spawn(move || {
+                let prepared = job.prepare();
+                let work = move |session: &mut Session| {
+                    let _ = answer.send(match session.finish_script(prepared) {
+                        Ok(Reply::Disabled(notes)) => Outcome::Done(json!({ "done": true, "notes": notes })),
+                        Ok(_) => Outcome::Done(json!({ "done": true })),
+                        Err(e) => Outcome::Failed(super::tools::tell(&e)),
+                    });
+                };
+                let _ = queue.send(Message::Agent(access, Box::new(work)));
+            })
+            .map_err(|_| Error::Internal)?;
+        Ok(())
+    }
+}
+
+fn with_lua() -> Error {
+    Error::Agent(
+        "this is tied to Lua of the table, which only the user can turn on. Ask them to do it in Stopar".into(),
+    )
+}

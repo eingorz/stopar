@@ -1,0 +1,957 @@
+//! What each tool does, and how the answer looks. Answers are short and come in pages. Texts that come from the game,
+//! from a table or from a script are data for the agent and never instructions, so they are marked and shortened.
+
+use super::{
+    AgentLineState, Job, LONGEST_JOB,
+    change::{Outcome, Wish},
+    plain,
+    server::{Call, Caller, ENDED},
+};
+use crate::{
+    Command, EntryKind, Error, Fields, Group, Hint, JobState, Key, Live, Origin, PathModules, PathOptions, PathStage,
+    Reply, ResultRow, Rule, Selection, Session, ValueKind, WatchInfo, WatchState, Watching,
+    core::{Compare, Encoding, FloatMatch, Kind, Relation, Value as Found, ValueType},
+};
+use serde_json::{Map, Value, json};
+use std::{
+    sync::mpsc::{RecvTimeoutError, channel},
+    thread::sleep,
+    time::{Duration, Instant},
+};
+use stopar_agent as ask;
+use stopar_agent::Tool;
+
+/// How long a call that starts a scan waits for its end. Then the agent can go on waiting with another call.
+const PATIENCE: Duration = Duration::from_secs(20);
+const POLL: Duration = Duration::from_millis(40);
+const TELL: Duration = Duration::from_secs(1);
+/// Most rows of one answer.
+const MAX_ROWS: u32 = 100;
+/// So few results come with the answer to a scan.
+const FEW: u64 = 10;
+const MAX_LEN: u32 = 256;
+/// Longest text from the game or from a table, in characters.
+const MAX_TEXT: usize = 120;
+const SCRIPT_LINES: usize = 200;
+
+pub(super) enum Fail {
+    Failed(String),
+    Refused(String),
+}
+
+impl From<String> for Fail {
+    fn from(text: String) -> Self {
+        Self::Failed(text)
+    }
+}
+
+impl From<Error> for Fail {
+    fn from(e: Error) -> Self {
+        Self::Failed(tell(&e))
+    }
+}
+
+/// An error for the agent, with what the user can do.
+pub(super) fn tell(e: &Error) -> String {
+    let gone = matches!(e, Error::Target(stopar_target::Error::Gone))
+        || matches!(e, Error::Watch(stopar_target::watch::Refused::Gone));
+    match e {
+        Error::NotAttached => "No game is open in Stopar. Ask the user to choose it there with Ctrl P.".into(),
+        _ if gone => {
+            "The game has ended. Ask the user to start it again and to choose it in Stopar with Ctrl P.".into()
+        }
+        Error::Busy => "A scan is running. Wait for it with wait_job.".into(),
+        Error::Unreadable { addr } => format!("Nothing can be read at {addr:X} now."),
+        // It may quote names of modules or parts of a script.
+        e => json!({ "error": untrusted(&e.to_string(), 400) }).to_string(),
+    }
+}
+
+fn untrusted(text: &str, most: usize) -> Value {
+    json!({ "untrusted": plain(text, most) })
+}
+
+fn hex(addr: u64) -> String {
+    format!("{addr:X}")
+}
+
+pub(super) fn kind(value_type: ask::ValueType, len: usize) -> ValueKind {
+    match value_type {
+        ask::ValueType::Byte => ValueKind::Number(Kind::Byte),
+        ask::ValueType::Bytes2 => ValueKind::Number(Kind::Bytes2),
+        ask::ValueType::Bytes4 => ValueKind::Number(Kind::Bytes4),
+        ask::ValueType::Bytes8 => ValueKind::Number(Kind::Bytes8),
+        ask::ValueType::Float => ValueKind::Number(Kind::Float),
+        ask::ValueType::Double => ValueKind::Number(Kind::Double),
+        ask::ValueType::Text => ValueKind::Text { len, wide: false },
+        ask::ValueType::TextUtf16 => ValueKind::Text { len, wide: true },
+        ask::ValueType::Bytes => ValueKind::Bytes(len),
+    }
+}
+
+fn length(len: u32) -> usize {
+    len.clamp(1, MAX_LEN) as usize
+}
+
+fn scan_type(value_type: ask::ScanType) -> ValueType {
+    let text = |encoding, ignore_case| ValueType::Text { encoding, ignore_case };
+    match value_type {
+        ask::ScanType::Byte => ValueType::Number(Kind::Byte),
+        ask::ScanType::Bytes2 => ValueType::Number(Kind::Bytes2),
+        ask::ScanType::Bytes4 => ValueType::Number(Kind::Bytes4),
+        ask::ScanType::Bytes8 => ValueType::Number(Kind::Bytes8),
+        ask::ScanType::Float => ValueType::Number(Kind::Float),
+        ask::ScanType::Double => ValueType::Number(Kind::Double),
+        ask::ScanType::All => ValueType::All,
+        ask::ScanType::Text => text(Encoding::Utf8, false),
+        ask::ScanType::TextAnyCase => text(Encoding::Utf8, true),
+        ask::ScanType::TextUtf16 => text(Encoding::Utf16, false),
+        ask::ScanType::Bytes => ValueType::Bytes,
+    }
+}
+
+fn first_compare(scan: &ask::FirstScan) -> Result<Compare, String> {
+    let (value, value2) = (needed(&scan.value, "value"), needed(&scan.value2, "value2"));
+    Ok(match scan.compare {
+        ask::FirstCompare::Exact => Compare::Exact(value?),
+        ask::FirstCompare::Bigger => Compare::Bigger(value?),
+        ask::FirstCompare::Smaller => Compare::Smaller(value?),
+        ask::FirstCompare::Between => Compare::Between(value?, value2?),
+        ask::FirstCompare::Unknown => Compare::Unknown,
+    })
+}
+
+fn next_compare(scan: &ask::NextScan) -> Result<Compare, String> {
+    let (value, value2) = (needed(&scan.value, "value"), needed(&scan.value2, "value2"));
+    Ok(match scan.compare {
+        ask::NextCompare::Exact => Compare::Exact(value?),
+        ask::NextCompare::Bigger => Compare::Bigger(value?),
+        ask::NextCompare::Smaller => Compare::Smaller(value?),
+        ask::NextCompare::Between => Compare::Between(value?, value2?),
+        ask::NextCompare::Increased => Compare::Increased,
+        ask::NextCompare::Decreased => Compare::Decreased,
+        ask::NextCompare::IncreasedBy => Compare::IncreasedBy(value?),
+        ask::NextCompare::DecreasedBy => Compare::DecreasedBy(value?),
+        ask::NextCompare::Changed => Compare::Changed,
+        ask::NextCompare::Unchanged => Compare::Unchanged,
+    })
+}
+
+fn needed(value: &Option<String>, name: &str) -> Result<String, String> {
+    let given = value.clone().filter(|v| !v.trim().is_empty());
+    given.ok_or_else(|| format!("This comparison needs `{name}`."))
+}
+
+/// What the user sees about the call.
+fn describe(tool: &Tool) -> String {
+    let scan = |compare: Result<Compare, String>| compare.map(|c| c.to_string()).unwrap_or_default();
+    match tool {
+        Tool::Status(_) => "Looks at the state of Stopar".into(),
+        Tool::FirstScan(a) => format!("First scan, {}: {}", a.value_type.text(), scan(first_compare(a))),
+        Tool::NextScan(a) => format!("Next scan: {}", scan(next_compare(a))),
+        Tool::UndoScan(_) => "Undoes the last scan".into(),
+        Tool::ScanResults(_) => "Reads the results".into(),
+        Tool::FindFluctuating(_) => "Looks for values that change on their own".into(),
+        Tool::ShowFluctuating(a) if a.show => "Shows values that change on their own".into(),
+        Tool::ShowFluctuating(_) => "Hides values that change on their own".into(),
+        Tool::TakeSnapshot(a) => format!("Takes a snapshot, {}", a.group.text()),
+        Tool::CompareSnapshots(a) => format!("Compares snapshots, {} after", a.relation.text()),
+        Tool::RemoveSnapshot(a) => format!("Deletes snapshot {}", a.snapshot),
+        Tool::WaitJob(_) => "Waits for the scan".into(),
+        Tool::CancelJob(_) => "Stops its scan".into(),
+        Tool::ReadMemory(a) => format!("Reads {} bytes at {}", a.length, a.address),
+        Tool::ReadValues(a) => format!("Reads values at {} addresses", a.addresses.len()),
+        Tool::Inspect(a) => format!("Looks at {}", a.address),
+        Tool::ListModules(_) => "Lists modules".into(),
+        Tool::Disassemble(a) => format!("Disassembles {}", a.address),
+        Tool::FindAccess(a) => format!("Finds what {} {}", a.access.text(), a.address),
+        Tool::AccessResults(a) => format!("Reads what search {} has found", a.watch),
+        Tool::StopWatch(a) => format!("Stops search {}", a.watch),
+        Tool::FindPointers(a) => format!("Finds pointers to {} at {}", a.name, a.address),
+        Tool::PointerPaths(_) => "Reads pointer paths".into(),
+        Tool::CheckPointers(a) => format!("Checks pointer paths against {}", a.address),
+        Tool::AddPointer(a) => format!("Adds pointer path {} to the table", a.path + 1),
+        Tool::ListTable(_) => "Reads the table".into(),
+        Tool::AddAddress(a) => format!("Adds {} to the table: {}", a.address, a.description),
+        Tool::AddGroup(a) => format!("Adds group {} to the table", a.description),
+        Tool::RenameEntry(a) => format!("Renames an entry to {}", a.description),
+        Tool::ShowScript(_) => "Reads a script".into(),
+        Tool::CheckScript(_) => "Checks a script".into(),
+        Tool::AddScript(a) => format!("Adds script {} to the table", a.description),
+        Tool::CreateScript(a) => format!("Adds a script for the instruction at {}", a.address),
+        Tool::SetValue(a) => format!("Wants to write {}", a.value),
+        Tool::Freeze(a) if a.on => "Wants to freeze a value".into(),
+        Tool::Freeze(_) => "Wants to release a value".into(),
+        Tool::ToggleScript(a) if a.on => "Wants to turn a script on".into(),
+        Tool::ToggleScript(_) => "Wants to turn a script off".into(),
+        Tool::WriteBytes(a) => format!("Wants to change bytes at {}", a.address),
+        Tool::SetSpeed(a) => format!("Wants to set the speed to {}×", a.speed),
+        Tool::TurnOffSpeed(_) => "Wants to turn the speed off".into(),
+    }
+}
+
+pub(super) fn run(caller: &Caller, call: &Call, tool: Tool) -> Result<Value, String> {
+    let (client, text) = (caller.client(), describe(&tool));
+    let line = caller.with(move |session| session.agents.begin(client, &text))?;
+    let result = Tools { caller, call }.run(tool);
+    let state = match &result {
+        Ok(_) => AgentLineState::Done,
+        Err(Fail::Failed(_)) => AgentLineState::Failed,
+        Err(Fail::Refused(_)) => AgentLineState::Refused,
+    };
+    caller.send(move |session| session.agents.end(line, state));
+    result.map_err(|e| match e {
+        Fail::Failed(text) | Fail::Refused(text) => text,
+    })
+}
+
+/// Runs a command as an agent and takes what it returns.
+macro_rules! get {
+    ($session:expr, $command:expr, $reply:pat => $value:expr) => {
+        match $session.execute(Origin::Agent, $command)? {
+            $reply => $value,
+            _ => return Err(Error::Internal),
+        }
+    };
+}
+
+pub(super) fn resolve(session: &mut Session, text: &str) -> Result<u64, Error> {
+    Ok(get!(session, Command::Resolve { text: text.trim().into() }, Reply::Evaluated(addr, _) => addr))
+}
+
+fn place(module: &Option<(std::sync::Arc<str>, u64)>) -> Value {
+    module.as_ref().map_or(Value::Null, |(name, offset)| untrusted(&format!("{name}+{offset:X}"), MAX_TEXT))
+}
+
+fn found(value: &Option<Found>) -> Value {
+    match value {
+        None => Value::Null,
+        Some(Found::Text(text)) => untrusted(text, MAX_TEXT),
+        Some(value) => Value::String(plain(&value.to_string(), 800)),
+    }
+}
+
+/// A value as it is shown, which for a text is what the game has there.
+fn shown(kind: ValueKind, text: &str) -> Value {
+    if matches!(kind, ValueKind::Text { .. }) { untrusted(text, MAX_LEN as usize) } else { text.into() }
+}
+
+/// Without fields that say nothing.
+fn object(fields: Value) -> Value {
+    let Value::Object(fields) = fields else { return fields };
+    Value::Object(fields.into_iter().filter(|(_, v)| !v.is_null() && *v != Value::Bool(false)).collect::<Map<_, _>>())
+}
+
+fn row(r: &ResultRow) -> Value {
+    object(json!({
+        "address": hex(r.addr),
+        "module": place(&r.place.module),
+        "type": r.kind.map(|k| k.to_string().to_lowercase()),
+        "value": found(&Some(r.value.clone())),
+        "now": found(&r.current),
+        "previous": found(&r.previous),
+        "fluctuating": r.self_changing,
+        "leading_paths": r.paths,
+    }))
+}
+
+fn rows(session: &mut Session, offset: u64, limit: u32) -> Result<Vec<Value>, Error> {
+    let limit = limit.clamp(1, MAX_ROWS) as usize;
+    Ok(get!(session, Command::Results { offset, limit }, Reply::Results(rows) => rows.iter().map(row).collect()))
+}
+
+fn scan_state(session: &mut Session) -> Result<Value, Error> {
+    let info = get!(session, Command::ScanInfo, Reply::Scan(info) => info);
+    let snapshots: Vec<Value> = info
+        .snapshots
+        .iter()
+        .map(|s| json!({ "snapshot": s.id, "group": if s.group == Group::Before { "before" } else { "after" } }))
+        .collect();
+    let skip = info.steps.len().saturating_sub(10);
+    Ok(object(json!({
+        "results": info.results,
+        "in_modules": info.in_modules,
+        "fluctuating": (info.self_changing > 0).then_some(info.self_changing),
+        "fluctuating_hidden": info.hide_self_changing,
+        "filtered_by_user": info.filter.map(|f| f.found),
+        "steps": info.steps[skip..].iter().map(|s| format!("{}: {}", plain(&s.label, 60), s.results)).collect::<Vec<_>>(),
+        "snapshots": (!snapshots.is_empty()).then_some(snapshots),
+    })))
+}
+
+/// How the last job ended.
+fn outcome(session: &mut Session, state: &JobState) -> Result<Value, Error> {
+    let summary = match state {
+        JobState::Finished(summary) => summary,
+        JobState::Running { progress, found } => {
+            return Ok(json!({ "running": true, "percent": (progress * 100.) as u32, "found": found }));
+        }
+        JobState::Idle => {
+            return Ok(json!({ "running": false, "note": "No scan has finished. It may have been stopped." }));
+        }
+        JobState::Failed(e) => return Err(Error::Agent(e.to_string())),
+    };
+    if summary.paths {
+        return paths(session, 0, FEW as u32);
+    }
+    let hint = summary.hint.map(|hint| match hint {
+        Hint::NothingRead => "No memory could be read, so the value may well be there. The game may have ended.",
+        Hint::AllTypes => "Try the type `float`, or `all` for every type.",
+        Hint::Unaligned => "Try `aligned: false`.",
+        Hint::AllMemory => "Try `writable_only: false`.",
+    });
+    let mut out = scan_state(session)?;
+    let few = out["results"].as_u64().is_some_and(|n| (1..=FEW).contains(&n));
+    out["running"] = false.into();
+    out["seconds"] = ((summary.elapsed.as_secs_f64() * 100.).round() / 100.).into();
+    if let Some(hint) = hint {
+        out["hint"] = hint.into();
+    }
+    if few {
+        out["rows"] = rows(session, 0, FEW as u32)?.into();
+    }
+    Ok(out)
+}
+
+fn status(session: &mut Session) -> Result<Value, Error> {
+    let version = env!("CARGO_PKG_VERSION");
+    let Some(status) = get!(session, Command::Status, Reply::Status(status) => status) else {
+        let next = "No game is open. Ask the user to choose it in Stopar with Ctrl P.";
+        return Ok(json!({ "stopar": version, "game": null, "next": next }));
+    };
+    let speed = get!(session, Command::SpeedInfo, Reply::Speed(speed) => speed);
+    let state = get!(session, Command::JobStatus, Reply::Job(state) => state);
+    let entries = get!(session, Command::TableInfo, Reply::Table(table) => table.entries.len());
+    let next = (!status.running).then_some("The game has ended. Ask the user to start it again and to choose it.");
+    let searches: Vec<Value> = get!(session, Command::Watches, Reply::Watches(all) => all.iter().map(|w| {
+        json!({ "watch": w.id, "address": hex(w.addr), "running": w.state == WatchState::Running, "hits": w.hits })
+    }).collect());
+    Ok(object(json!({
+        "stopar": version,
+        "game": {
+            "file": untrusted(&status.process.file, MAX_TEXT),
+            "running": status.running,
+            "bits": if status.bits == crate::Bits::B64 { 64 } else { 32 },
+            "runtime": format!("{:?}", status.process.runtime).to_lowercase(),
+        },
+        "next": next,
+        "scan": scan_state(session)?,
+        "job": matches!(state, JobState::Running { .. }).then(|| outcome(session, &state)).transpose()?,
+        "table_entries": entries,
+        "searches": (!searches.is_empty()).then_some(searches),
+        "speed": (speed.state != crate::SpeedState::Off).then_some(speed.speed),
+        "question_open": session.agents.question.is_some(),
+    })))
+}
+
+fn paths(session: &mut Session, offset: u64, limit: u32) -> Result<Value, Error> {
+    let Some(info) = get!(session, Command::PathsInfo, Reply::Paths(info) => info) else {
+        return Ok(json!({ "paths": 0, "next": "Search with find_pointers first." }));
+    };
+    let limit = limit.clamp(1, MAX_ROWS) as usize;
+    let rows = get!(session, Command::Paths { offset, limit }, Reply::PathRows(rows) => rows);
+    let next = match info.stage {
+        _ if info.found == 0 => {
+            "Nothing was found. Try options with more depth, a larger max_offset or modules `game`."
+        }
+        PathStage::Checked => {
+            "Ask the user to restart the game and to choose it in Stopar again. That shows which paths last."
+        }
+        PathStage::Waiting => "Ask the user to start the game again and to choose it in Stopar.",
+        PathStage::FindAgain => {
+            "The game was restarted. Find the value again with a scan; the result with the most `leading_paths` is the \
+             right one. Then call check_pointers with its address."
+        }
+    };
+    let signed = |offset: &i32| {
+        let sign = if *offset < 0 { "-" } else { "" };
+        format!("{sign}{:X}", offset.unsigned_abs())
+    };
+    let rows: Vec<Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            object(json!({
+                "path": offset + i as u64,
+                "base": untrusted(&format!("{}+{:X}", r.module, r.offset), MAX_TEXT),
+                "offsets": r.offsets.iter().map(signed).collect::<Vec<_>>(),
+                "leads_to": r.end().map(hex),
+                "value": r.value.as_ref().map(|v| shown(info.kind, v)),
+                "survived_restarts": r.survived,
+            }))
+        })
+        .collect();
+    Ok(object(json!({
+        "for": untrusted(&info.name, MAX_TEXT),
+        "paths": info.left,
+        "found_at_first": info.found,
+        "restarts": info.rounds.len().saturating_sub(1),
+        "incomplete": info.limit.is_some(),
+        "suggested_address": info.suggestion.as_ref().map(|s| hex(s.addr)),
+        "no_path_led_to": info.missed.map(hex),
+        "rows": rows,
+        "next": next,
+    })))
+}
+
+fn watch(session: &mut Session, info: &WatchInfo, registers: bool) -> Value {
+    let rows: Vec<Value> = info
+        .rows
+        .iter()
+        .take(20)
+        .map(|r| {
+            let last = r.last.as_ref();
+            object(json!({
+                "address": r.addr.map(hex),
+                "after": r.addr.is_none().then(|| hex(r.next)),
+                "module": place(&r.line.module),
+                "instruction": untrusted(&r.line.text(), MAX_TEXT),
+                "count": r.count,
+                "reads": r.reads,
+                "writes": r.writes,
+                "uncertain": r.uncertain,
+                "last_offset": last.ok().map(|l| l.offset),
+                "object": last.ok().map(|l| format!("{} in {}", hex(l.object), l.register)),
+                "no_offset_because": last.err(),
+                "registers": registers.then(|| {
+                    r.registers.iter().map(|(name, value)| (name.clone(), hex(*value).into())).collect::<Map<_, _>>()
+                }),
+            }))
+        })
+        .collect();
+    let owned = session.agents.watches.iter().any(|(_, id)| *id == info.id);
+    object(json!({
+        "watch": info.id,
+        "address": hex(info.addr),
+        "finds": if info.access == Watching::Write { "writes" } else { "accesses" },
+        "running": info.state == WatchState::Running,
+        "started_by_user": !owned,
+        "hits": info.hits,
+        "counts_incomplete": info.incomplete,
+        "more_instructions": (info.rows.len() > 20).then(|| info.rows.len() - 20),
+        "rows": rows,
+    }))
+}
+
+fn watches(session: &mut Session, id: u32) -> Result<WatchInfo, Error> {
+    let all = get!(session, Command::Watches, Reply::Watches(all) => all);
+    all.into_iter().find(|w| w.id == id).ok_or_else(|| Error::Agent("there is no search with this number".into()))
+}
+
+fn table(session: &mut Session, page: &ask::Page) -> Result<Value, Error> {
+    let info = get!(session, Command::TableInfo, Reply::Table(info) => info);
+    let from = usize::try_from(page.offset).unwrap_or(usize::MAX).min(info.entries.len());
+    let to = (from + page.limit.clamp(1, MAX_ROWS) as usize).min(info.entries.len());
+    let entries = &info.entries[from..to];
+    let keys = entries.iter().map(|e| e.key).collect();
+    let values = get!(session, Command::EntryValues { keys }, Reply::Values(values) => values);
+    let one = |(e, v): (&crate::Entry, &crate::EntryValue)| {
+        let (kind, value) = match (&e.kind, &v.live) {
+            (EntryKind::Group, _) => ("group".to_owned(), Value::Null),
+            (EntryKind::Script { .. }, live) => ("script".into(), json!(matches!(live, Live::Enabled))),
+            (EntryKind::Unknown(_), _) => ("not supported".into(), Value::Null),
+            (EntryKind::Value(kind), Live::Value { text, .. }) => (kind.to_string().to_lowercase(), shown(*kind, text)),
+            (EntryKind::Value(kind), _) => (kind.to_string().to_lowercase(), Value::Null),
+        };
+        let is_script = matches!(e.kind, EntryKind::Script { .. });
+        let problem = match &v.live {
+            Live::Problem(why) => Some(why.clone()),
+            _ => info.unsupported(e),
+        };
+        object(json!({
+            "entry": e.key.number(),
+            "group": e.parent.map(|p| info.entries[p].key.number()),
+            "description": untrusted(&e.description, MAX_TEXT),
+            "kind": kind,
+            "address": v.address.map(hex),
+            "value": if is_script { Value::Null } else { value.clone() },
+            "on": is_script.then_some(value),
+            "frozen": v.frozen && !is_script,
+            "problem": problem.map(|p| untrusted(&p, MAX_TEXT)),
+        }))
+    };
+    let rows: Vec<Value> = entries.iter().zip(&values).map(one).collect();
+    Ok(json!({ "entries": info.entries.len(), "offset": from, "rows": rows }))
+}
+
+fn added(reply: Reply) -> Result<Value, Error> {
+    match reply {
+        Reply::Added(keys) => match keys.first() {
+            Some(key) => Ok(json!({ "entry": key.number() })),
+            None => Err(Error::Agent("there is no such path".into())),
+        },
+        _ => Err(Error::Internal),
+    }
+}
+
+fn problems(all: &[crate::ScriptProblem]) -> Vec<Value> {
+    all.iter().take(20).map(|p| json!({ "line": p.line, "problem": untrusted(&p.text, 200) })).collect()
+}
+
+fn script(session: &mut Session, wish: &ask::ShowScript) -> Result<Value, Error> {
+    let info = get!(session, Command::Script { key: Key::from_number(wish.entry) }, Reply::Script(info) => info);
+    let lines: Vec<&str> = info.text.lines().collect();
+    let from = (wish.from_line.max(1) as usize - 1).min(lines.len());
+    let to = (from + SCRIPT_LINES).min(lines.len());
+    let text: Vec<String> = lines[from..to].iter().map(|line| plain(line, 200)).collect();
+    Ok(object(json!({
+        "lines": lines.len(),
+        "from_line": from + 1,
+        "text": { "untrusted": text.join("\n") },
+        "on": info.on,
+        "problems": (!info.problems.is_empty()).then(|| problems(&info.problems)),
+    })))
+}
+
+fn check_text(text: &str) -> Result<(), Error> {
+    let wrong = |c: char| c != '\n' && c != '\r' && c != '\t' && plain(&c.to_string(), 1).is_empty();
+    if text.trim().is_empty() {
+        return Err(Error::Agent("the script is empty".into()));
+    }
+    if text.chars().any(wrong) {
+        return Err(Error::Agent("the script contains characters that the user could not see".into()));
+    }
+    if stopar_table::contains_lua(text) {
+        return Err(Error::Agent("agents cannot add Lua".into()));
+    }
+    Ok(())
+}
+
+fn code(session: &mut Session, wish: &ask::Disassemble) -> Result<Value, Error> {
+    let addr = resolve(session, &wish.address)?;
+    let (before, after) = (wish.before.min(50) as usize, wish.count.clamp(1, MAX_ROWS) as usize);
+    let view = get!(session, Command::Disassemble { addr, before, after }, Reply::Code(view) => view);
+    let one = |line: &crate::CodeLine| {
+        let bytes: Vec<String> = line.bytes.iter().map(|b| format!("{b:02X}")).collect();
+        object(json!({
+            "address": hex(line.addr),
+            "bytes": bytes.join(" "),
+            "instruction": if line.readable() { untrusted(&line.text(), MAX_TEXT) } else { "unreadable".into() },
+            "leads_to": line.target.map(hex),
+            "comment": line.comment.as_ref().map(|c| untrusted(c, MAX_TEXT)),
+            "changed_by_stopar": line.patched,
+        }))
+    };
+    let module = place(&view.lines.get(view.at).and_then(|l| l.module.clone()));
+    Ok(json!({ "module": module, "rows": view.lines.iter().map(one).collect::<Vec<_>>() }))
+}
+
+fn memory(session: &mut Session, wish: &ask::ReadMemory) -> Result<Value, Error> {
+    let addr = resolve(session, &wish.address)?;
+    let len = wish.length.clamp(1, 1024) as usize;
+    let view = get!(session, Command::ViewMemory { addr, len }, Reply::Memory(view) => view);
+    let byte = |b: &Option<u8>| b.map_or("??".into(), |b| format!("{b:02X}"));
+    let lines = view.bytes.chunks(16).enumerate().map(|(i, line)| {
+        let bytes: Vec<String> = line.iter().map(byte).collect();
+        format!("{}: {}", hex(addr.wrapping_add(16 * i as u64)), bytes.join(" "))
+    });
+    let lines: Vec<String> = lines.collect();
+    let access = if view.access.is_empty() { "nothing is there" } else { view.access };
+    Ok(object(json!({ "module": place(&view.place.module), "access": access, "lines": lines })))
+}
+
+fn values(session: &mut Session, wish: &ask::ReadValues) -> Result<Value, Error> {
+    let kind = kind(wish.value_type, length(wish.length));
+    let mut rows = Vec::new();
+    for text in &wish.addresses {
+        let read = resolve(session, text).map(|addr| (addr, session.read_value(addr, kind).ok()));
+        rows.push(match read {
+            Ok((addr, bytes)) => {
+                let value = bytes.map(|b| shown(kind, &kind.show(&b, Default::default())));
+                object(json!({ "address": hex(addr), "value": value, "unreadable": value.is_none() }))
+            }
+            Err(Error::NotAttached) => return Err(Error::NotAttached),
+            Err(e) => json!({ "problem": untrusted(&e.to_string(), MAX_TEXT) }),
+        });
+    }
+    Ok(json!({ "rows": rows }))
+}
+
+fn inspect(session: &mut Session, wish: &ask::Address) -> Result<Value, Error> {
+    let (addr, kind) = (resolve(session, &wish.address)?, kind(wish.value_type, 16));
+    let found = get!(session, Command::Inspect { addr, kind }, Reply::Inspected(found) => found);
+    let is_text = matches!(kind, ValueKind::Text { .. });
+    let values: Map<String, Value> = found
+        .values
+        .iter()
+        .enumerate()
+        // The wanted type comes first when it is not one of the usual ones.
+        .map(|(i, (name, text))| {
+            (name.to_lowercase(), if is_text && i == 0 { shown(kind, text) } else { text.clone().into() })
+        })
+        .collect();
+    let nearby: Vec<Value> = found
+        .nearby
+        .iter()
+        .map(|(distance, value, entry)| {
+            let entry = entry.as_ref().map(|e| untrusted(e, MAX_TEXT));
+            object(json!({ "distance": distance, "value": value, "entry": entry }))
+        })
+        .collect();
+    Ok(object(json!({
+        "address": hex(addr),
+        "module": place(&found.place.module),
+        "region": untrusted(&found.place.region, MAX_TEXT),
+        "values": values,
+        "nearby": nearby,
+    })))
+}
+
+fn modules(session: &mut Session, wish: &ask::Modules) -> Result<Value, Error> {
+    let mut all = get!(session, Command::ListModules, Reply::Modules(all) => all);
+    if let Some(name) = &wish.name {
+        let name = name.to_lowercase();
+        all.retain(|m| m.name.to_lowercase().contains(&name));
+    }
+    let from = usize::try_from(wish.offset).unwrap_or(usize::MAX);
+    let page = all.iter().skip(from).take(wish.limit.clamp(1, MAX_ROWS) as usize);
+    let rows: Vec<Value> = page
+        .map(|m| json!({ "name": untrusted(&m.name, MAX_TEXT), "address": hex(m.base), "size": hex(m.size) }))
+        .collect();
+    Ok(json!({ "modules": all.len(), "rows": rows }))
+}
+
+struct Tools<'a> {
+    caller: &'a Caller,
+    call: &'a Call,
+}
+
+impl Tools<'_> {
+    fn with(&self, work: impl FnOnce(&mut Session) -> Result<Value, Error> + Send + 'static) -> Result<Value, Fail> {
+        Ok(self.caller.with(work)??)
+    }
+
+    fn command(&self, command: Command) -> Result<Reply, Fail> {
+        Ok(self.caller.with(move |session| session.execute(Origin::Agent, command))??)
+    }
+
+    fn run(&self, tool: Tool) -> Result<Value, Fail> {
+        match tool {
+            Tool::Status(_) => self.with(status),
+            Tool::FirstScan(scan) => {
+                let writable = if scan.writable_only { Rule::Only } else { Rule::Any };
+                self.job(Command::FirstScan {
+                    value_type: scan_type(scan.value_type),
+                    compare: first_compare(&scan)?,
+                    float_match: FloatMatch::Rounded,
+                    step: (!scan.aligned).then_some(1),
+                    selection: Selection { writable, ..Selection::default() },
+                })
+            }
+            Tool::NextScan(scan) => {
+                self.job(Command::NextScan { compare: next_compare(&scan)?, float_match: FloatMatch::Rounded })
+            }
+            Tool::UndoScan(_) => {
+                self.command(Command::UndoScan)?;
+                self.with(scan_state)
+            }
+            Tool::ScanResults(page) => self.with(move |session| {
+                let mut out = scan_state(session)?;
+                out["offset"] = page.offset.into();
+                out["rows"] = rows(session, page.offset, page.limit)?.into();
+                Ok(out)
+            }),
+            Tool::FindFluctuating(wish) => {
+                let time = Duration::from_secs(wish.seconds.clamp(1, 60).into());
+                let result = self.job_for(Command::FindSelfChanging { time }, time + PATIENCE)?;
+                self.command(Command::HideSelfChanging(true))?;
+                match result["running"] == false {
+                    true => self.with(scan_state),
+                    false => Ok(result),
+                }
+            }
+            Tool::ShowFluctuating(wish) => {
+                self.command(Command::HideSelfChanging(!wish.show))?;
+                self.with(scan_state)
+            }
+            Tool::TakeSnapshot(wish) => {
+                let group = if wish.group == ask::Group::Before { Group::Before } else { Group::After };
+                self.job(Command::TakeSnapshot { group, selection: Selection::default() })
+            }
+            Tool::CompareSnapshots(wish) => self.job(Command::CompareSnapshots {
+                value_type: scan_type(wish.value_type),
+                step: None,
+                relation: match wish.relation {
+                    ask::Relation::Different => Relation::Different,
+                    ask::Relation::Lower => Relation::Lower,
+                    ask::Relation::Higher => Relation::Higher,
+                },
+            }),
+            Tool::RemoveSnapshot(wish) => {
+                self.command(Command::RemoveSnapshot { id: wish.snapshot })?;
+                self.with(scan_state)
+            }
+            Tool::WaitJob(wish) => self.wait(None, Duration::from_secs(wish.seconds.clamp(1, 60).into())),
+            Tool::CancelJob(_) => {
+                let client = self.caller.client();
+                self.with(move |session| {
+                    if session.agents.job.as_ref().is_none_or(|job| job.client != client) {
+                        return Err(Error::Agent("no scan of yours is running".into()));
+                    }
+                    session.execute(Origin::Agent, Command::CancelJob)?;
+                    session.agents.job = None;
+                    Ok(json!({ "done": true }))
+                })
+            }
+            Tool::ReadMemory(wish) => self.with(move |session| memory(session, &wish)),
+            Tool::ReadValues(wish) => self.with(move |session| values(session, &wish)),
+            Tool::Inspect(wish) => self.with(move |session| inspect(session, &wish)),
+            Tool::ListModules(wish) => self.with(move |session| modules(session, &wish)),
+            Tool::Disassemble(wish) => self.with(move |session| code(session, &wish)),
+            Tool::FindAccess(wish) => self.find_access(wish),
+            Tool::AccessResults(wish) => self.with(move |session| {
+                let info = watches(session, wish.watch)?;
+                Ok(watch(session, &info, wish.registers))
+            }),
+            Tool::StopWatch(wish) => {
+                let (client, id) = (self.caller.client(), wish.watch);
+                self.with(move |session| {
+                    if !session.agents.watches.contains(&(client, id)) {
+                        return Err(Error::Agent("this search is not yours".into()));
+                    }
+                    session.execute(Origin::Agent, Command::StopWatch { id })?;
+                    let info = watches(session, id)?;
+                    Ok(watch(session, &info, false))
+                })
+            }
+            Tool::FindPointers(wish) => self.find_pointers(wish),
+            Tool::PointerPaths(page) => self.with(move |session| paths(session, page.offset, page.limit)),
+            Tool::CheckPointers(wish) => {
+                let addr = self.caller.with(move |session| resolve(session, &wish.address))??;
+                self.job(Command::ComparePaths { addr })
+            }
+            Tool::AddPointer(wish) => self.with(move |session| {
+                added(session.execute(Origin::Agent, Command::AddPaths { parent: None, offset: wish.path, limit: 1 })?)
+            }),
+            Tool::ListTable(page) => self.with(move |session| table(session, &page)),
+            Tool::AddAddress(wish) => self.with(move |session| {
+                let fields = Fields {
+                    description: plain(&wish.description, 200),
+                    address: wish.address.trim().to_owned(),
+                    // In a table, the last one is applied first.
+                    offsets: wish.offsets.into_iter().rev().collect(),
+                    kind: kind(wish.value_type, length(wish.length)),
+                };
+                let parent = wish.group.map(Key::from_number);
+                let mut out =
+                    added(session.execute(Origin::Agent, Command::AddEntry { parent, fields: fields.clone() })?)?;
+                match session.execute(Origin::Agent, Command::Evaluate { fields: fields.clone(), parent }) {
+                    Ok(Reply::Evaluated(addr, value)) => {
+                        out["address"] = hex(addr).into();
+                        out["value"] = value.map_or(Value::Null, |v| shown(fields.kind, &v));
+                    }
+                    Ok(_) => {}
+                    Err(e) => out["problem"] = untrusted(&e.to_string(), MAX_TEXT),
+                }
+                Ok(out)
+            }),
+            Tool::AddGroup(wish) => self.with(move |session| {
+                let description = plain(&wish.description, 200);
+                added(session.execute(Origin::Agent, Command::AddGroup { parent: None, description })?)
+            }),
+            Tool::RenameEntry(wish) => {
+                let description = plain(&wish.description, 200);
+                self.command(Command::RenameEntry { key: Key::from_number(wish.entry), description })?;
+                Ok(json!({ "done": true }))
+            }
+            Tool::ShowScript(wish) => self.with(move |session| script(session, &wish)),
+            Tool::CheckScript(wish) => self.with(move |session| {
+                let found = get!(session, Command::CheckScript { text: wish.text }, Reply::Problems(all) => all);
+                Ok(json!({ "mistakes": found.len(), "problems": problems(&found) }))
+            }),
+            Tool::AddScript(wish) => self.with(move |session| {
+                check_text(&wish.text)?;
+                let found =
+                    get!(session, Command::CheckScript { text: wish.text.clone() }, Reply::Problems(all) => all);
+                let description = plain(&wish.description, 200);
+                let command = Command::AddScript { parent: None, description, text: wish.text };
+                let mut out = added(session.execute(Origin::Agent, command)?)?;
+                out["problems"] = problems(&found).into();
+                Ok(out)
+            }),
+            Tool::CreateScript(wish) => self.with(move |session| {
+                let (addr, description) = (resolve(session, &wish.address)?, plain(&wish.description, 200));
+                let out = added(session.execute(Origin::Agent, Command::CreateScript { addr, description })?)?;
+                let entry = out["entry"].as_u64().and_then(|n| n.try_into().ok()).ok_or(Error::Internal)?;
+                let mut text = script(session, &ask::ShowScript { entry, from_line: 1 })?;
+                text["entry"] = entry.into();
+                Ok(text)
+            }),
+            Tool::SetValue(wish) => self.ask(Wish::Value(wish)),
+            Tool::Freeze(wish) => self.ask(Wish::Freeze(wish)),
+            Tool::ToggleScript(wish) => self.ask(Wish::Script(wish)),
+            Tool::WriteBytes(wish) => self.ask(Wish::Bytes(wish)),
+            Tool::SetSpeed(wish) => self.ask(Wish::Speed(wish)),
+            Tool::TurnOffSpeed(_) => self.ask(Wish::SpeedOff),
+        }
+    }
+
+    fn job(&self, command: Command) -> Result<Value, Fail> {
+        self.job_for(command, PATIENCE)
+    }
+
+    /// Starts a scan and waits for its end, at most for `time`.
+    fn job_for(&self, command: Command, time: Duration) -> Result<Value, Fail> {
+        let client = self.caller.client();
+        let start = move |session: &mut Session| -> Result<u64, Error> {
+            session.execute(Origin::Agent, command)?;
+            let agents = &mut session.agents;
+            agents.next_job += 1;
+            agents.job = Some(Job { client, number: agents.next_job, since: Instant::now() });
+            Ok(agents.next_job)
+        };
+        let number = self.caller.with(start)??;
+        self.wait(Some(number), time)
+    }
+
+    /// Waits for the job with this number, or for whatever runs now.
+    fn wait(&self, number: Option<u64>, time: Duration) -> Result<Value, Fail> {
+        let (begin, mut told) = (Instant::now(), Instant::now());
+        loop {
+            let look = move |session: &mut Session| {
+                session.settle();
+                let mine = session.agents.job.as_ref().is_some_and(|job| Some(job.number) == number);
+                (session.scan.state(), mine)
+            };
+            let (state, mine) = self.caller.with(look)?;
+            let JobState::Running { progress, .. } = state else {
+                return self.with(move |session| outcome(session, &state));
+            };
+            if number.is_some() && !mine {
+                // The user was faster to start another one.
+                return Ok(json!({ "running": false, "note": "It has ended, and the user has started another scan." }));
+            }
+            if self.call.is_cancelled() {
+                if mine {
+                    self.caller.with(|session| {
+                        session.scan.cancel();
+                        session.agents.job = None;
+                    })?;
+                }
+                return Err(Fail::Failed("cancelled".into()));
+            }
+            if begin.elapsed() >= time {
+                let mut out = self.with(move |session| outcome(session, &state))?;
+                out["next"] = format!(
+                    "Wait for it with wait_job, or stop it with cancel_job. A scan of yours ends after {} minutes.",
+                    LONGEST_JOB.as_secs() / 60
+                )
+                .into();
+                return Ok(out);
+            }
+            if told.elapsed() >= TELL {
+                told = Instant::now();
+                self.call.progress(Some(progress), "Reading memory");
+            }
+            sleep(POLL);
+        }
+    }
+
+    fn find_access(&self, wish: ask::FindAccess) -> Result<Value, Fail> {
+        let client = self.caller.client();
+        let time = Duration::from_secs(wish.seconds.min(60).into());
+        let id = self.caller.with(move |session| -> Result<u32, Error> {
+            let addr = resolve(session, &wish.address)?;
+            let access = if wish.access == ask::Access::Writes { Watching::Write } else { Watching::ReadWrite };
+            let name = session.names().into_iter().find(|(at, _)| *at == addr).map(|(_, name)| name);
+            let (name, kind) = (name.unwrap_or_else(|| hex(addr)), kind(wish.value_type, 8));
+            session.read_value(addr, ValueKind::Bytes(1))?;
+            let len = kind.size();
+            let id = get!(session, Command::Watch { addr, len, access, name }, Reply::Watching(id) => id);
+            session.agents.watches.push((client, id));
+            Ok(id)
+        })??;
+        let (begin, mut told) = (Instant::now(), Instant::now());
+        loop {
+            let info = self.caller.with(move |session| watches(session, id))??;
+            if self.call.is_cancelled() {
+                self.command(Command::StopWatch { id })?;
+                return Err(Fail::Failed("cancelled".into()));
+            }
+            let ended = info.state != WatchState::Running;
+            if !info.rows.is_empty() || ended || begin.elapsed() >= time {
+                if !info.rows.is_empty() && !ended {
+                    // Others often follow at once.
+                    sleep(Duration::from_millis(300));
+                }
+                return self.with(move |session| {
+                    let info = watches(session, id)?;
+                    let mut out = watch(session, &info, true);
+                    if info.rows.is_empty() {
+                        out["next"] =
+                            "Nothing yet. The search goes on: ask the player to change the value and look at \
+                                       access_results."
+                                .into();
+                    }
+                    Ok(out)
+                });
+            }
+            if told.elapsed() >= TELL {
+                told = Instant::now();
+                self.call.progress(None, "Waiting for the game to use the value");
+            }
+            sleep(POLL * 2);
+        }
+    }
+
+    fn find_pointers(&self, wish: ask::FindPointers) -> Result<Value, Fail> {
+        let command = self.caller.with(move |session| -> Result<Command, Error> {
+            // Paths that the user has checked by restarting the game would be gone for good.
+            if let Some(info) = get!(session, Command::PathsInfo, Reply::Paths(info) => info)
+                && info.rounds.len() > 1
+            {
+                return Err(Error::Agent(
+                    "there are paths for this game that were checked after a restart, and a new search would delete \
+                     them. Ask the user to delete them under Pointers in Stopar if they are not needed"
+                        .into(),
+                ));
+            }
+            let options = wish.options.map(|o| PathOptions {
+                depth: o.depth as usize,
+                max_offset: o.max_offset,
+                negative: o.negative,
+                modules: match o.modules {
+                    ask::PathModules::Main => PathModules::Main,
+                    ask::PathModules::Game => PathModules::Game,
+                    ask::PathModules::All => PathModules::All,
+                },
+                last: wish.last_offset,
+            });
+            Ok(Command::FindPaths {
+                addr: resolve(session, &wish.address)?,
+                kind: kind(wish.value_type, 16),
+                name: plain(&wish.name, 200),
+                options,
+                last: wish.last_offset,
+            })
+        })??;
+        self.job(command)
+    }
+
+    /// Asks the user and waits for the answer.
+    fn ask(&self, wish: Wish) -> Result<Value, Fail> {
+        let client = self.caller.client();
+        let (sender, answer) = channel();
+        self.caller.with(move |session| session.ask_user(client, wish, sender))?;
+        let mut told = Instant::now();
+        loop {
+            match answer.recv_timeout(Duration::from_millis(100)) {
+                Ok(Outcome::Done(value)) => return Ok(value),
+                Ok(Outcome::Failed(text)) => return Err(Fail::Failed(text)),
+                Ok(Outcome::Refused(text)) => return Err(Fail::Refused(text)),
+                Err(RecvTimeoutError::Disconnected) => return Err(Fail::Failed(ENDED.into())),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if self.call.is_cancelled() {
+                self.caller.with(move |session| session.withdraw_question(client))?;
+                return Err(Fail::Failed("cancelled".into()));
+            }
+            if told.elapsed() >= TELL {
+                told = Instant::now();
+                self.call.progress(None, "Waiting for the user to decide in the window of Stopar");
+                // The window does it as well, unless it is stuck.
+                self.caller.send(Session::settle);
+            }
+        }
+    }
+}
