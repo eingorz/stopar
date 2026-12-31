@@ -123,7 +123,7 @@ Functions that tell the time jump to code of ours, which asks the original funct
 - **1× and turning off** are not the same. At 1×, time has its real pace but stays as far from the real one as it is. Turning off lets it return: at half the speed when the game is ahead, at twice when it is behind. Once they are the same, the original code is put back. For `QueryPerformanceCounter`, only an answer that the game has got proves that, so with a paused game Stopar waits and says so. This also finishes without Stopar, except for putting the code back.
 - **Waits:** a wait that is until a time of the game is converted, or a game that is an hour ahead would wait for an hour. It is made of steps of at most 0.25 s, so it follows changes of the speed and does not get stuck at a low one. Functions that may wake up without a reason do so after a step. Waits for objects in Windows (`WaitForSingleObject`) and `poll` take a length of time and keep the real one, so they always end. The clock follows from the function and its arguments; only `pthread_cond_timedwait` and `timerfd_settime` do not say it, and there the size of the time tells. An alarm more than ten years away is left as it is.
 - **Which clock Wine uses** for `QueryPerformanceCounter` depends on its version. Stopar finds it out from the answers and checks it all the time, because clocks that were the same differ after the computer has slept.
-- **Cancelled threads** (`pthread_cancel`) clean up through our code as well: when a game first cancels a thread, the code registers its unwind tables with `libgcc_s`. `pthread_exit` in a signal handler during a wait is not covered unless the game has cancelled a thread before.
+- **Cancelled threads** (`pthread_cancel`) clean up through our code as well: when a game first cancels a thread, the code registers its unwind tables with `libgcc_s`. `pthread_exit` in a signal handler during a wait is not covered unless the game has cancelled a thread before. Threads that cancel others for the first time at the same moment wait for each other, at most for about a second. **Known limit:** when the speed is turned off before the game has cancelled any thread, and a thread that still waits in our code is cancelled after that, functions it was called from do not clean up, and a lock of the game may stay locked. Keeping this one function replaced after "Turn off" would avoid it, but then the original code would not be back.
 - **Who gets the real time in native games:** the C library itself, drivers, sound, the window system and overlays, by the address of the caller. They compare it with the system, and with another time they could wait forever.
 - **Not affected:** games that read `rdtsc` or the shared page of Windows themselves, time from a server, sound, the wall clock in Windows programs (`GetSystemTime`), CPU time. When the game has not asked for the time for 3 s, Stopar says that the speed has no effect.
 - **Refused:** programs with the C library linked in, because their waits could not follow; programs in a time namespace of their own; functions that a script has replaced. A script or a change by hand over the functions of the speedhack is refused as well.
@@ -159,7 +159,7 @@ The table's `LuaScript` and `{$lua}` blocks in scripts are run. The list is base
 - `autoAssemble` that replaces the same code again takes the earlier change back first.
 - **Menu:** items of a script are under "Script menu" next to "Lua running" and among the commands (`Ctrl K`), always marked as from the script and behind those of Stopar. At most 100 items, 5 levels and 100 characters each. Their shortcuts work in the window of Stopar, except for keys of writing. Nothing of Stopar can be changed: hiding panels of Cheat Engine and changing the title is left out with a note, everything else on `getMainForm` is an error.
 - **`isKeyPressed`** answers only about keys that the question has shown. A key that the text does not name is refused, and the next question shows it. Keys of writing (letters, digits, signs, space, Enter, Tab, Backspace, Shift, Caps Lock) are "not pressed" unless Ctrl, the left Alt or Super is held, or the window of Stopar is active and nobody writes in it. It needs X11 or XWayland.
-- **`shellExecute`** opens only `http` and `https`. Lua only asks; Stopar shows the whole address, and "Do not open" is the default. Agreeing is possible after a second, so that the question cannot appear under a click. One question at a time, and none after a refusal until Lua runs again. Refused are programs, files, parameters, other schemes, addresses over 500 characters, characters outside of ASCII, and a name before the server (`a@b`).
+- **`shellExecute`** opens only `http` and `https`. Lua only asks; Stopar shows the whole address, and "Do not open" is the default. Agreeing is possible once the question was in sight for a second without a dialog over it, so that the question cannot appear under a click. One question at a time, and none after a refusal until Lua runs again. Refused are programs, files, parameters, other schemes, addresses over 500 characters, characters outside of ASCII, and a name before the server (`a@b`).
 - Keys of entries, drop-down lists and threads are missing. Colors of entries are left out, and the output says so.
 - **Keys:** X11 passes on only the keys a script asked for, and the game gets them too. On Wayland that covers only windows that run through XWayland; it was not tried. GPUI has no global shortcuts. The portal `GlobalShortcuts` could do more, but it asks the user in a system dialog and lets them choose other keys, so it is not used yet. Keys of writing without Ctrl, Alt or Super work only in the window of Stopar and not in a text field or a dialog there, or a script could read what is typed elsewhere. The number pad is not included in that.
 
@@ -186,10 +186,10 @@ Nothing was run. A script counts if it calls no global function that is neither 
 - **Limits:** 256 MB for Lua and 768 MB for the process, 10 s of processor time for one run of a script, a timer or a key, 200 timers, 100 hotkeys, 8 MB for a message. A script that ignores the limit of time is ended with its process. The session works for Lua at most half of the time. At most 4 MB of Lua in one table, 1,000 entries to wait for, 8 scripts within each other, and 5 s for a message that has begun. Lua has no `__gc`, because it would run without a limit of time.
 - **The process cannot reach the game or the helper.** It sends requests over a narrow protocol; one that breaks the rules ends it. Its requests become commands with the origin Lua.
 - **Stopping:** the process is killed and searches for it end, so it also works inside one long call. Stopping, closing the table and the end or a crash of Stopar remove timers, hotkeys and frozen values, and scripts turned on by Lua go off with the original bytes back. A speed set by Lua returns to the real one.
-- **What belongs to the user:** a script that the question showed as turning entries on and off may do that with all entries of the table, also with those the user has turned on, for scripts only together with "Adds code to the game"; tables commonly do it. It may never keep the user from turning something off: `OnDeactivate` can only object in the output, and a script that is busy is left out after 2 s. Releasing a value the user has frozen by changing, moving or removing its entry needs the same permission. Names of modules and of scripts the user has turned on cannot be changed by Lua, also not by `registersymbol` and `globalalloc` of scripts that Lua turns on; giving such a name to the address it has already changes nothing. A name from Lua has to look like one: it starts with a letter or `_`, has only letters, digits, `_`, `.` and `:`, is not a hexadecimal number (`face`), not a file (`later.dll`), and not the beginning of the name of a module. So it cannot change what an address in the table means, and names do not outlive the table. A script of somebody else stays one, whatever Lua does with its text. Errors of scripts are marked as such.
+- **What belongs to the user:** a script that the question showed as turning entries on and off may do that with all entries of the table, also with those the user has turned on, for scripts only together with "Adds code to the game"; tables commonly do it. It may never keep the user from turning something off: `OnDeactivate` can only object in the output, and a script that is busy, or a search for a pattern it has started, is left out after 2 s. Releasing a value the user has frozen by changing, moving or removing its entry needs the same permission. Names of modules and of scripts the user has turned on cannot be changed by Lua, also not by `registersymbol` and `globalalloc` of scripts that Lua turns on; giving such a name to the address it has already changes nothing. A name from Lua has to look like one: it starts with a letter or `_`, has only letters, digits, `_`, `.` and `:`, is not a hexadecimal number (`face`), not a file (`later.dll`), and not the beginning of the name of a module. So it cannot change what an address in the table means, and names do not outlive the table. **Known limit:** a label that a script of Auto Assembler does not declare is taken for a name when there is one, as in Cheat Engine, so a name from Lua can still change a script with undeclared labels. A script of somebody else stays one, whatever Lua does with its text. Errors of scripts are marked as such.
 - **Code:** Lua may not write to memory that can run, with one exception. It may change values inside one allocation (`alloc`, not `globalalloc`) of an Auto Assembler script that is on and comes from the open table or from its Lua, if the question showed "Adds code to the game". The question shows that also when a script only writes and the table has a script with memory. **Why this adds no power:** with the same permission, `autoAssemble` may write any bytes to the same place, and the memory was put there by a script the user has allowed. Code of the game, of the speedhack and the gate for Wine stay closed. It is decided at each write, also for frozen values and pointers that move, and ends before the script is turned off, even if its memory stays. The effect of such a command is `Inject`, and it is in the history with the origin Lua. **There is a difference in safety, not in power:** a direct write does not stop the threads of the game, and Stop does not take it back, while `autoAssemble` does both.
 - **What the sandbox does not limit:** code added to the game. It runs with the user's rights, including access to files and the network. The question says this directly; tables should be opened only from people the user trusts.
-- **Checked by reading only:** an independent reading of step 7 found no way out of the sandbox and none to code without permission, but 18 mistakes in permissions and limits. They are fixed. Nobody independent has checked these fixes and the additions of step 8 yet, and the sandbox was never attacked by somebody else.
+- **Checked by reading only:** an independent reading of step 7 found no way out of the sandbox and none to code without permission, but 18 mistakes in permissions and limits. A second reading, of the fixes and of step 8, found 8 more, 3 of them in what the question promises and in names. All are fixed, except for one limit of [cancelled threads](#speedhack). Nobody independent has checked the last fixes yet, and the sandbox was never attacked by somebody else.
 
 ## After v1: Lua windows
 
@@ -349,7 +349,7 @@ Lua from tables works natively, in Wine and in Proton, 64-bit and 32-bit; `cargo
 
 **Not verified:** Lua on a real game, scripts of others in a running program, keys on Wayland, 32-bit programs in the window, systems without Landlock (only simulated), an independent review.
 
-**First real game:** the speedhack of step 6 was used on Forgive Me Father 2 through Proton by one person on one computer and worked. Nothing was measured, and nothing else was confirmed on it.
+**First real game:** the speedhack of step 6 was used on Forgive Me Father 2, see [step 9](#step-9-so-far).
 
 ## Results of step 8
 
@@ -358,6 +358,18 @@ The menu, `isKeyPressed` and web pages work in all six environments of `cargo te
 - **Findings of the reading** of step 7: abilities could grow with texts that Lua had changed, Lua could rename addresses of the user and keep things turned on, and several limits had gaps. Each has a fix and a test, except for the wording about Landlock above. That typing in a text field does not reach a script was tried in the window.
 
 **Not verified:** keys on Wayland, keyboards with other layouts, a real browser, a real game.
+
+## Step 9 so far
+
+The owner of the project tried Forgive Me Father 2 in Proton on one computer (GNOME, Wayland, NVIDIA). These worked:
+
+- finding the ammunition, changing and freezing it
+- "find what writes"
+- the speedhack
+
+This is one game, one person and one computer, and nothing was measured.
+
+**Not tried on a real game yet:** a script made from an instruction (`Ctrl I`), a pointer scan with a restart, saving a `.CT` table and opening it again, Lua, and tables made by Cheat Engine. There are no screenshots of a real game either. Where the lists above say that a real game was not verified, only these three points have been confirmed since.
 
 ## Order of steps
 
@@ -369,14 +381,14 @@ The menu, `isKeyPressed` and web pages work in all six environments of `cargo te
 6. **Done:** allocation through Wine for 32-bit programs, Auto Assembler, injection, speedhack.
 7. **Done:** Lua: a process with a sandbox, consent, functions from the list; tests of escaping and of stopping an endless loop.
 8. **Done:** the menu of scripts, `isKeyPressed` and web pages; fixes from the reading of step 7. Windows of scripts come [after v1](#after-v1-lua-windows).
-9. A run through on Forgive Me Father 2, screenshots, README.
+9. A run through on Forgive Me Father 2, screenshots, README. [Begun](#step-9-so-far).
 
 ## Main risks
 
 | Risk | What to do about it |
 |---|---|
-| Rights with Proton do not work as expected | verified, direct access works; plain Wine needs the helper or `stopar run` |
-| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit; on a real game in step 9 |
+| Rights with Proton do not work as expected | verified, direct access works, also for one real game; plain Wine needs the helper or `stopar run` |
+| Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit, and with the speedhack on one real game; scripts on a real game in step 9 |
 | A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
 | The Auto Assembler dialect is broad | v1 supports the listed subset, otherwise a clear error |
 | Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 30 % |
