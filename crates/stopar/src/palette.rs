@@ -146,12 +146,30 @@ impl Main {
         });
         add(has_result, "Add selected results to table", "Results", "Enter", |t, w, cx| t.add_results(w, cx));
         add(steps, "Filter results", "Results", "Ctrl F", |_, w, cx| w.dispatch_action(Box::new(Filter), cx));
+        let subject = self.subject_address().is_some();
+        add(idle && subject, "Find pointer paths to the selected address", "Pointers", "Ctrl B", |t, w, cx| {
+            t.find_paths(w, cx);
+        });
+        let paths = self.paths.info.as_ref();
+        add(paths.is_some_and(|p| p.left > 0), "Add the best pointer path to the table", "Pointers", "", |t, w, cx| {
+            t.use_best_path(w, cx);
+        });
+        add(paths.is_some_and(|p| p.can_undo), "Undo the last check of pointer paths", "Pointers", "", |t, w, cx| {
+            t.undo_paths(w, cx);
+        });
         add(attached || table, "Undo last write or edit", "Edit", "Ctrl Z", |_, w, cx| {
             w.dispatch_action(Box::new(UndoLast), cx);
         });
-        add(!self.at_start(), "Go to scan", "Window", "Alt 1", |t, w, cx| t.focus_scan(w, cx));
-        add(!self.at_start(), "Go to results", "Window", "Alt 2", |t, w, cx| t.results.focus.focus(w, cx));
-        add(!self.at_start(), "Go to address table", "Window", "Alt 3", |t, w, cx| t.entries.focus.focus(w, cx));
+        add(!self.at_start(), "Go to scan", "Window", "Alt 1", |_, w, cx| {
+            w.dispatch_action(Box::new(FocusScan), cx);
+        });
+        add(!self.at_start(), "Go to results", "Window", "Alt 2", |_, w, cx| {
+            w.dispatch_action(Box::new(FocusResults), cx);
+        });
+        add(!self.at_start(), "Go to address table", "Window", "Alt 3", |_, w, cx| {
+            w.dispatch_action(Box::new(FocusTable), cx);
+        });
+        add(!self.at_start(), "Go to pointers", "Window", "Alt 4", |t, w, cx| t.show_pointers(w, cx));
         add(true, "Quit", "Window", "Ctrl Q", |t, w, cx| t.quit(w, cx));
         out
     }

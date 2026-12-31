@@ -27,6 +27,7 @@ pub enum Which {
     Entries,
     Recent,
     Games,
+    Paths,
     Modal,
 }
 
@@ -54,6 +55,7 @@ impl Main {
             Which::Entries => Some(&mut self.entries),
             Which::Recent => Some(&mut self.recent),
             Which::Games => Some(&mut self.games),
+            Which::Paths => Some(&mut self.paths.list),
             Which::Modal => match &mut self.modal {
                 Some(Modal::Picker(p)) => Some(&mut p.list),
                 Some(Modal::Palette(p)) => Some(&mut p.list),
@@ -74,6 +76,7 @@ impl Main {
                 Which::Entries => "entries",
                 Which::Recent => "recent",
                 Which::Games => "games",
+                Which::Paths => "paths",
                 Which::Modal => "choices",
             })
             .relative()
@@ -272,7 +275,7 @@ impl Main {
     }
 
     /// Name of the entry of the table with the same address.
-    fn entry_at(&self, row: &ResultRow) -> Option<String> {
+    pub fn entry_at(&self, row: &ResultRow) -> Option<String> {
         let key = self.values.values().find(|v| v.address == Some(row.addr))?.key;
         self.table
             .as_ref()?
@@ -447,7 +450,7 @@ impl Main {
                         .into(),
                 );
             }
-            JobState::Finished(summary) => {
+            JobState::Finished(summary) if !summary.paths => {
                 lines.push("Nothing was found.".into());
                 lines.push(what_was_read(summary));
                 let (text, button) = advice(summary.hint);
@@ -512,7 +515,7 @@ impl Main {
     }
 }
 
-fn region(row: &ResultRow) -> String {
+pub fn region(row: &ResultRow) -> String {
     match &row.place.module {
         Some((module, _)) => row.place.region.replacen(&**module, &short_module(module), 1),
         None => row.place.region.clone(),
@@ -520,7 +523,7 @@ fn region(row: &ResultRow) -> String {
 }
 
 /// Columns have room for about ten digits.
-fn short(text: &str) -> String {
+pub fn short(text: &str) -> String {
     match text.parse::<f64>() {
         Ok(value) if text.len() > 11 && text.contains(['.', 'e']) => format!("{value:.4e}"),
         _ => text.to_owned(),

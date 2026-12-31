@@ -5,7 +5,7 @@ use crate::{
     form::{How, Mode, NUMBERS, PATTERNS, RELATIONS},
     theme::*,
     widgets::*,
-    window::{Main, MenuOf},
+    window::{Main, MenuOf, View},
 };
 use gpui_kit::{prelude::*, *};
 use stopar_app::{Bits, Command, EntryKind, JobState, Runtime};
@@ -71,6 +71,36 @@ impl Main {
                 }
             })
             .child(icon("chevron-down").text_color(rgb(TEXT_3)));
+        let views = [(View::Scan, "Scan", "crosshair"), (View::Pointers, "Pointers", "route")];
+        let views = views.map(|(view, label, name)| {
+            let on = self.view == view;
+            row()
+                .id(label)
+                .role(Role::Tab)
+                .aria_label(label)
+                .h(px(28.))
+                .px(px(10.))
+                .gap(px(8.))
+                .rounded(px(5.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(if on { TEXT } else { TEXT_2 }))
+                .when(on, |this| this.bg(rgb(RAISED)))
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .when(self.tab(), |this| this.tab_index(0).focus_visible(|s| s.shadow(ring())))
+                .on_click(cx.listener(move |this, _, window, cx| match view {
+                    View::Scan => this.show_scan(window, cx),
+                    View::Pointers => this.show_pointers(window, cx),
+                }))
+                .child(icon(name).text_color(rgb(if on { TEXT } else { TEXT_2 })))
+                .child(label)
+        });
+        let views = (!self.at_start()).then(|| {
+            row()
+                .flex_shrink_0()
+                .gap(px(2.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .children(views)
+        });
         let narrow = window.viewport_size().width < NARROW;
         let search = row()
             .id("palette")
@@ -121,6 +151,7 @@ impl Main {
             .on_mouse_down(MouseButton::Right, |event, window, _| window.show_window_menu(event.position))
             .child(brand)
             .child(div().min_w_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(chip))
+            .children(views)
             .child(space())
             .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(search))
             .when(own_frame, |this| {
@@ -146,6 +177,8 @@ impl Main {
             &[("↑ ↓", "Select"), ("Tab", "Next"), ("Enter", "Open"), ("Ctrl K", "Commands")]
         } else if self.editing.is_some() {
             &[("Enter", "Write value"), ("Esc", "Cancel")]
+        } else if self.view == View::Pointers {
+            self.path_keys(window)
         } else if self.results.focus.is_focused(window) {
             &[("Enter", "Add to table"), ("F2", "Edit value"), ("Shift ↓", "Select more"), ("Ctrl F", "Filter")]
         } else if self.entries.focus.is_focused(window) {
@@ -175,6 +208,9 @@ impl Main {
     }
 
     fn summary(&self, _: &mut Context<Self>) -> String {
+        if self.view == View::Pointers {
+            return self.path_summary();
+        }
         if self.status.is_none() {
             return String::new();
         }
@@ -187,6 +223,7 @@ impl Main {
                 let plural = if count == 1 { "" } else { "s" };
                 format!("{count} snapshot{plural}, {} on disk", megabytes(info.disk_used))
             }
+            (JobState::Finished(s), _) if s.paths => String::new(),
             (JobState::Finished(s), _) if s.stats.bytes_read > 0 => {
                 let read = s.stats.bytes_read;
                 // A next scan often reads only a few values.
@@ -268,6 +305,7 @@ impl Main {
                 let now = RELATIONS.iter().position(|(r, _)| *r == self.relation).unwrap_or(0);
                 (RELATIONS.iter().map(|(_, label)| (*label).into()).collect(), now)
             }
+            MenuOf::PathSearch | MenuOf::PathDepth | MenuOf::PathOffset | MenuOf::PathModules => self.path_menu(of),
             MenuOf::Columns => (NUMBERS[..6].iter().map(|n| (*n).into()).collect(), usize::MAX),
             MenuOf::EntryType | MenuOf::EntryGroup => match &self.modal {
                 Some(Modal::Entry(entry)) if of == MenuOf::EntryType => {
@@ -300,6 +338,9 @@ impl Main {
                 self.settings_changed(cx);
             }
             MenuOf::Relation => self.relation = RELATIONS[index].0,
+            MenuOf::PathSearch | MenuOf::PathDepth | MenuOf::PathOffset | MenuOf::PathModules => {
+                self.choose_path_option(of, index);
+            }
             MenuOf::Columns => {
                 let name = NUMBERS[index];
                 match self.settings.columns.iter().position(|c| c == name) {
@@ -324,6 +365,10 @@ impl Main {
             }
         }
         self.close_menu(window, cx);
+        if matches!(of, MenuOf::PathSearch | MenuOf::PathDepth | MenuOf::PathOffset | MenuOf::PathModules) {
+            // Enter then starts the search.
+            self.focus_paths(window, cx);
+        }
         if matches!(of, MenuOf::How | MenuOf::Type | MenuOf::Relation) {
             // The next step is a value, or Enter.
             self.focus_scan(window, cx);

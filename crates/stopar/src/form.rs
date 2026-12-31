@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 use stopar_app::{
-    Command, Rule, Selection, Settings,
+    Command, Rule, Selection, Settings, ValueKind,
     core::{Compare, Encoding, FloatMatch, InputError, Kind, Relation, ValueType},
 };
 
@@ -124,6 +124,19 @@ pub fn value_type(name: &str) -> ValueType {
 
 pub fn kind(name: &str) -> Option<Kind> {
     Kind::ALL.into_iter().find(|k| k.to_string() == name)
+}
+
+/// The type to search for to find a value of the table again.
+pub fn type_of(kind: ValueKind) -> ValueType {
+    match kind {
+        ValueKind::Number(kind) => ValueType::Number(kind),
+        ValueKind::Text { wide, .. } => {
+            let encoding = if wide { Encoding::Utf16 } else { Encoding::Utf8 };
+            ValueType::Text { encoding, ignore_case: false }
+        }
+        ValueKind::Bytes(_) => ValueType::Bytes,
+        ValueKind::Bits { .. } => ValueType::Number(Kind::Byte),
+    }
 }
 
 pub fn selection(settings: &Settings) -> Selection {

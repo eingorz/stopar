@@ -262,6 +262,12 @@ pub enum Command {
         offset: u64,
         limit: usize,
     },
+    /// Adds the first of all paths, whatever is shown. `replace` is an entry with an address from before the
+    /// restart, which gets the path instead.
+    AddBestPath {
+        parent: Option<Key>,
+        replace: Option<Key>,
+    },
     /// Running processes of a program, to attach to it when it is started again.
     FindProgram {
         program: String,
@@ -797,6 +803,18 @@ impl Session {
             Command::AddPaths { parent, offset, limit } => {
                 let fields = self.pointers.fields(offset, limit)?;
                 self.edit(|t| fields.iter().map(|f| t.add(parent, f)).collect()).map(Reply::Added)
+            }
+            Command::AddBestPath { replace: Some(key), .. } => {
+                let mut fields = self.pointers.best()?;
+                let entry = self.table.table.entry(key).ok_or(stopar_table::Error::NoEntry)?;
+                fields.description = entry.description.clone();
+                self.edit(|t| t.edit(key, &fields))?;
+                self.release_missing();
+                Ok(Reply::Added(vec![key]))
+            }
+            Command::AddBestPath { parent, replace: None } => {
+                let best = self.pointers.best()?;
+                self.edit(|t| t.add(parent, &best)).map(|key| Reply::Added(vec![key]))
             }
             Command::FindProgram { program, file } => Ok(Reply::Descriptions(pointers::find_program(&program, &file))),
             Command::JobStatus => Ok(Reply::Job(self.scan.state())),

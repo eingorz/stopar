@@ -151,6 +151,7 @@ impl Main {
         self.how = crate::form::How::Exact;
         self.filter.update(cx, |input, cx| input.set_value("", window, cx));
         self.say(format!("{} is open and keeps running.", details.title), cx);
+        self.paths.attached();
         // The start screen goes away once the state is read.
         self.focus_after = true;
     }

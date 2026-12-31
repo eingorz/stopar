@@ -71,16 +71,23 @@ impl Main {
         });
         let place = detail.map(|d| {
             let fixed = d.place.module.is_some();
+            let pointer = entry.as_ref().is_some_and(|e| !e.offsets.is_empty());
             section()
                 .child(label("Region"))
                 .child(line(if d.place.region.is_empty() { "unknown".into() } else { d.place.region.clone() }))
-                .child(div().pt(px(4.)).text_size(px(12.)).text_color(rgb(if fixed { OK } else { TEXT_3 })).child(
-                    if fixed {
-                        "In a module, the address stays valid after a restart."
-                    } else {
-                        "Not in a module, the address changes after a restart."
-                    },
-                ))
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .text_size(px(12.))
+                        .text_color(rgb(if fixed || pointer { OK } else { TEXT_3 }))
+                        .child(if pointer {
+                            "Found through pointers, also after a restart."
+                        } else if fixed {
+                            "In a module, the address stays valid after a restart."
+                        } else {
+                            "Not in a module, the address changes after a restart."
+                        }),
+                )
         });
         let nearby = detail.map(|d| {
             let kind = address.map(|(_, kind)| kind);
@@ -126,6 +133,8 @@ impl Main {
         };
         let is_value = entry.as_ref().is_some_and(|e| matches!(e.kind, EntryKind::Value(_)));
         let frozen = entry.as_ref().and_then(|e| self.values.get(&e.key)).is_some_and(|v| v.frozen);
+        // An address in a module needs no pointers.
+        let moves = detail.is_some_and(|d| d.place.module.is_none()) && self.status.as_ref().is_some_and(|s| s.running);
         let actions = column()
             .py(px(4.))
             .when(is_value, |this| {
@@ -157,6 +166,12 @@ impl Main {
                         }
                     },
                 ))),
+            })
+            .when(moves, |this| {
+                this.child(
+                    action("detail-paths", "Find pointer paths", "Ctrl B")
+                        .on_click(cx.listener(|this, _, window, cx| this.find_paths(window, cx))),
+                )
             })
             .when(address.is_some(), |this| {
                 this.child(

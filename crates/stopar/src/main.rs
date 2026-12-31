@@ -5,9 +5,11 @@ mod actions;
 mod detail;
 mod dialogs;
 mod form;
+mod gpu;
 mod list;
 mod palette;
 mod picker;
+mod pointers;
 mod results;
 mod scan;
 mod start;
@@ -18,7 +20,7 @@ mod widgets;
 mod window;
 
 use gpui_kit::{component::TitleBar, *};
-use std::{path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode, time::Duration};
 use stopar_app::Settings;
 use window::Main;
 
@@ -48,6 +50,7 @@ fn main() -> ExitCode {
         eprintln!("Stopar does not run as root. Start it as your user, it asks for a password when a game needs it.");
         return ExitCode::FAILURE;
     }
+    gpu::prefer_vulkan();
     let path = Settings::default_path();
     let (settings, message) = path.as_deref().map(Settings::load).unwrap_or_default();
     gpui_kit::application().with_assets(theme::Icons).run(move |cx| {
@@ -75,6 +78,9 @@ fn main() -> ExitCode {
         let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             let gpu = window.gpu_specs().map_or("unknown".into(), |g| format!("{} ({})", g.device_name, g.driver_info));
             eprintln!("stopar: display {}, GPU {gpu}", cx.compositor_name());
+            if window.gpu_specs().is_some_and(|g| g.is_software_emulated) {
+                gpu::retry_with_opengl();
+            }
             cx.new(|cx| {
                 let mut main = Main::new(settings, path, window, cx);
                 if let Some(message) = message {
@@ -88,9 +94,14 @@ fn main() -> ExitCode {
         });
         cx.spawn(async move |cx| {
             if let Err(e) = opened.await {
+                gpu::retry_with_opengl();
                 eprintln!("The window cannot be opened: {e}");
                 cx.update(|cx| cx.quit());
             }
+            // Fonts and shaders are loaded by now, and what that took would never be given back.
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            // SAFETY: only returns unused memory to the system.
+            unsafe { libc::malloc_trim(0) };
         })
         .detach();
     });

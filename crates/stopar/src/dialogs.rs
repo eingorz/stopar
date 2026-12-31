@@ -4,6 +4,7 @@ use crate::{
     form,
     palette::Palette,
     picker::{Picker, dialog_foot},
+    pointers::Wanted,
     table::file_name,
     theme::*,
     widgets::*,
@@ -82,6 +83,13 @@ pub enum Modal {
         first: FocusHandle,
         after: Option<After>,
     },
+    /// Paths that took restarts of the game to check would be lost.
+    DropPaths {
+        focus: FocusHandle,
+        first: FocusHandle,
+        /// What to look for instead.
+        then: Option<Wanted>,
+    },
 }
 
 pub struct EntryForm {
@@ -113,7 +121,8 @@ impl Modal {
             | Modal::AntiCheat { focus, .. }
             | Modal::Access { focus, .. }
             | Modal::Unsaved { focus, .. }
-            | Modal::Overwrite { focus, .. } => focus,
+            | Modal::Overwrite { focus, .. }
+            | Modal::DropPaths { focus, .. } => focus,
         }
     }
 
@@ -142,7 +151,8 @@ impl Main {
             Modal::AntiCheat { first, .. }
             | Modal::Access { first, .. }
             | Modal::Unsaved { first, .. }
-            | Modal::Overwrite { first, .. } => first.focus(window, cx),
+            | Modal::Overwrite { first, .. }
+            | Modal::DropPaths { first, .. } => first.focus(window, cx),
             other => other.focus().focus(window, cx),
         }
         self.modal = Some(modal);
@@ -588,6 +598,7 @@ impl Main {
             Modal::Access { .. } => self.access_view(cx),
             Modal::Unsaved { .. } => self.unsaved_view(cx),
             Modal::Overwrite { .. } => self.overwrite_view(cx),
+            Modal::DropPaths { .. } => self.drop_paths_view(cx),
         };
         let dialog = div()
             .id("dialog")
@@ -872,6 +883,27 @@ impl Main {
                         this.save_then(false, after, window, cx);
                     },
                 ))),
+        )
+    }
+
+    fn drop_paths_view(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(Modal::DropPaths { first, .. }) = &self.modal else { return div() };
+        let first = first.clone();
+        let (name, restarts) =
+            self.paths.info.as_ref().map(|p| (p.name.clone(), p.rounds.len() - 1)).unwrap_or_default();
+        let restarts = if restarts == 1 { "a restart".to_owned() } else { format!("{restarts} restarts") };
+        let text = format!("The paths to {name} were checked after {restarts} of the game. They would be deleted.");
+        let Prepared(cancel, click) = Self::cancel_button(cx);
+        column().w(px(480.)).child(Self::head("Delete these paths?", None)).child(div().p(px(14.)).child(text)).child(
+            dialog_foot()
+                .child(space())
+                .child(Button::new("drop-paths", "Delete").build(cx.listener(|this, _, window, cx| {
+                    let Some(Modal::DropPaths { then, .. }) = &this.modal else { return };
+                    let then = then.clone();
+                    this.close_modal(window, cx);
+                    this.drop_paths(then, window, cx);
+                })))
+                .child(cancel.primary().focus(&first).build(click)),
         )
     }
 

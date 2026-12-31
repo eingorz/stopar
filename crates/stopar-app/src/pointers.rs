@@ -63,6 +63,16 @@ impl Default for PathOptions {
 }
 
 impl PathOptions {
+    /// What to try when these found nothing.
+    pub fn deeper(&self) -> Self {
+        Self {
+            depth: (self.depth + 1).min(MAX_DEPTH),
+            max_offset: self.max_offset.saturating_mul(2).min(0x1_0000),
+            negative: true,
+            modules: PathModules::All,
+        }
+    }
+
     fn reach(&self) -> Reach {
         Reach { ahead: self.max_offset, behind: if self.negative { self.max_offset } else { 0 } }
     }
@@ -404,7 +414,8 @@ pub(crate) struct Pointers {
     aside: Option<Task<Aside>>,
     /// Where the paths lead in the attached process, with the most frequent ends first.
     ends: Vec<(u64, u64)>,
-    paths_to: HashMap<u64, u64>,
+    /// The same by address; `None` while it is not known yet.
+    paths_to: Option<HashMap<u64, u64>>,
     /// For which results of the scan the suggestion was looked for.
     suggested: Option<(u64, Option<Suggestion>)>,
     missed: Option<u64>,
@@ -430,7 +441,7 @@ impl Pointers {
             run: None,
             aside: None,
             ends: Vec::new(),
-            paths_to: HashMap::new(),
+            paths_to: None,
             suggested: None,
             missed: None,
             view: View::default(),
@@ -444,7 +455,7 @@ impl Pointers {
         let known = self.search.as_ref().is_some_and(|s| game.same_program(&s.about));
         self.run = Some((game.memory.pid(), run(game.memory.pid()), known));
         self.aside = None;
-        self.ends.clear();
+        self.forget_ends();
         self.missed = None;
         if known {
             self.count_ends(game, scan);
@@ -467,6 +478,11 @@ impl Pointers {
         self.version += 1;
         self.suggested = None;
         self.start_filter();
+    }
+
+    fn forget_ends(&mut self) {
+        self.ends.clear();
+        self.paths_to = None;
     }
 
     /// Finds out where the paths lead now, which helps to find the value again.
@@ -500,7 +516,7 @@ impl Pointers {
                 }
             }
             Some(Aside::Ends(ends)) => {
-                self.paths_to = ends.iter().copied().collect();
+                self.paths_to = Some(ends.iter().copied().collect());
                 self.ends = ends;
                 self.suggested = None;
             }
@@ -521,7 +537,7 @@ impl Pointers {
                 if let Some(run) = &mut self.run {
                     run.2 = true;
                 }
-                self.ends.clear();
+                self.forget_ends();
                 self.set(Some(search));
             }
             Found::Missed(addr) => self.missed = Some(addr),
@@ -707,7 +723,7 @@ impl Pointers {
             }
         }
         self.aside = None;
-        self.ends.clear();
+        self.forget_ends();
         self.missed = None;
         self.set(None);
         Ok(())
@@ -767,38 +783,47 @@ impl Pointers {
         out
     }
 
+    fn row(&self, search: &Search, live: Option<(&Live, &Game)>, set: usize, route: Route) -> PathRow {
+        let name = search.about.modules.get(usize::from(route.module)).map_or("", String::as_str);
+        let restarts = search.restarts();
+        let mut row = PathRow {
+            module: name.into(),
+            offset: route.offset.into(),
+            // The set after the paths left holds those that failed in the last check, and so on.
+            survived: restarts - set,
+            restarts,
+            through: Vec::new(),
+            value: None,
+            offsets: route.offsets.clone(),
+        };
+        if let Some((live, game)) = live
+            && let Some(base) = stopar_table::Lookup::name(&**game.places, name)
+        {
+            row.through = follow(live, base, &route, search.size());
+            row.value = row.end().and_then(|addr| {
+                let mut bytes = vec![0; search.kind.size()];
+                let read = stopar_core::Source::read(live, addr, &mut bytes);
+                (read == bytes.len()).then(|| search.kind.show(&bytes, Style::default()))
+            });
+        }
+        row
+    }
+
     pub fn rows(&self, game: Option<&Game>, offset: u64, limit: usize) -> Result<Vec<PathRow>, Error> {
         let Some(search) = &self.search else { return Ok(Vec::new()) };
         let game = game.filter(|_| self.run.as_ref().is_some_and(|r| r.2));
         let live = game.and_then(|g| Some((Live::new(g.memory).ok()?, g)));
-        let names: Vec<Arc<str>> = search.about.modules.iter().map(|m| m.as_str().into()).collect();
-        let restarts = search.restarts();
+        let live = live.as_ref().map(|(live, game)| (live, *game));
         let routes = self.routes(search, offset..offset.saturating_add(limit as u64));
-        let row = |(set, route): (usize, Route)| {
-            let name = &names[usize::from(route.module)];
-            let mut row = PathRow {
-                module: name.clone(),
-                offset: route.offset.into(),
-                // The set after the paths left holds those that failed in the last check, and so on.
-                survived: if set == 0 { restarts } else { restarts - set },
-                restarts,
-                through: Vec::new(),
-                value: None,
-                offsets: route.offsets.clone(),
-            };
-            if let Some((live, game)) = &live
-                && let Some(base) = stopar_table::Lookup::name(&**game.places, name)
-            {
-                row.through = follow(live, base, &route, search.size());
-                row.value = row.end().and_then(|addr| {
-                    let mut bytes = vec![0; search.kind.size()];
-                    let read = stopar_core::Source::read(live, addr, &mut bytes);
-                    (read == bytes.len()).then(|| search.kind.show(&bytes, Style::default()))
-                });
-            }
-            row
-        };
-        Ok(routes.into_iter().map(row).collect())
+        Ok(routes.into_iter().map(|(set, route)| self.row(search, live, set, route)).collect())
+    }
+
+    /// The shortest of the paths that survived most restarts.
+    pub fn best(&self) -> Result<Fields, Error> {
+        let search = self.search.as_ref().ok_or(Error::NoPaths)?;
+        let route = search.sets[0].rows(0, 1).pop().ok_or(Error::NoPaths)?;
+        let row = self.row(search, None, 0, route);
+        Ok(row.fields(&search.about.name, search.kind))
     }
 
     /// Entries for the table.
@@ -813,7 +838,7 @@ impl Pointers {
 
     /// How many paths lead to an address in a game that was started again.
     pub fn leading_to(&self, addr: u64) -> Option<u64> {
-        (!self.ends.is_empty()).then(|| self.paths_to.get(&addr).copied().unwrap_or(0))
+        Some(self.paths_to.as_ref()?.get(&addr).copied().unwrap_or(0))
     }
 
     fn stage(&self, running: bool) -> PathStage {

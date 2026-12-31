@@ -335,11 +335,11 @@ impl Main {
     }
 }
 
-fn boxed() -> Div {
+pub fn boxed() -> Div {
     column().border_1().border_color(rgb(LINE)).rounded(px(5.)).overflow_hidden()
 }
 
-fn small_row(on: bool, more: bool) -> Div {
+pub fn small_row(on: bool, more: bool) -> Div {
     row()
         .h(px(26.))
         .px(px(9.))

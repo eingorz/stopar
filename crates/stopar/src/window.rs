@@ -5,6 +5,7 @@ use crate::{
     dialogs::Modal,
     form::{self, How, Mode},
     list::ListView,
+    pointers::Paths,
     theme::*,
     widgets::*,
 };
@@ -21,13 +22,17 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_app::{
-    Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key, Origin, Reply, ResultRow,
-    ScanInfo, Settings, Status, TableInfo, Undone, ValueKind, Worker,
+    Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key, Origin, PathRow,
+    PathsInfo, Reply, ResultRow, ScanInfo, Settings, Status, TableInfo, Undone, ValueKind, Worker,
     core::{Kind, Relation, ValueType},
 };
 
 /// How often visible values are read.
-const REFRESH: Duration = Duration::from_millis(100);
+const REFRESH: Duration = Duration::from_millis(200);
+/// The same while something runs, so that its end shows at once.
+const REFRESH_BUSY: Duration = Duration::from_millis(100);
+/// The same while the user is in the game.
+const REFRESH_INACTIVE: Duration = Duration::from_millis(500);
 const PROCESSES: Duration = Duration::from_secs(2);
 const FOCUS_LOST: Duration = Duration::from_millis(250);
 const NOTICE: Duration = Duration::from_secs(6);
@@ -59,6 +64,17 @@ pub enum MenuOf {
     Columns,
     EntryType,
     EntryGroup,
+    PathSearch,
+    PathDepth,
+    PathOffset,
+    PathModules,
+}
+
+/// What fills the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Scan,
+    Pointers,
 }
 
 pub struct Menu {
@@ -69,7 +85,7 @@ pub struct Menu {
 }
 
 pub struct Main {
-    worker: Rc<Worker>,
+    pub worker: Rc<Worker>,
     pub settings: Settings,
     settings_path: Option<PathBuf>,
     pub focus: FocusHandle,
@@ -89,6 +105,10 @@ pub struct Main {
     /// What is missing for the helper with a password.
     pub password_missing: Option<SharedString>,
 
+    pub view: View,
+    pub paths: Paths,
+    /// The job that runs or ran last works on paths.
+    pub paths_job: bool,
     pub mode: Mode,
     pub how: How,
     pub type_name: &'static str,
@@ -134,6 +154,7 @@ struct Wants {
     rows: (usize, usize),
     keys: Vec<Key>,
     detail: Option<(u64, ValueKind)>,
+    paths: (usize, usize),
 }
 
 struct Got {
@@ -144,9 +165,11 @@ struct Got {
     rows: (usize, Vec<ResultRow>),
     values: HashMap<Key, EntryValue>,
     detail: Option<Inspected>,
+    paths: Option<PathsInfo>,
+    path_rows: (usize, Vec<PathRow>),
 }
 
-fn ask(worker: &Worker, command: Command) -> impl Future<Output = Result<Reply, Error>> + use<> {
+pub fn ask(worker: &Worker, command: Command) -> impl Future<Output = Result<Reply, Error>> + use<> {
     let (sender, receiver) = oneshot::channel();
     worker.send(Origin::User, command, move |reply| drop(sender.send(reply)));
     receiver.map(|reply| reply.unwrap_or(Err(Error::Internal)))
@@ -177,11 +200,20 @@ async fn read(worker: &Worker, wants: Wants) -> Got {
         Some((addr, kind)) => get!(Command::Inspect { addr, kind }, Reply::Inspected(d) => Some(d), None),
         None => None,
     };
+    let (first, limit) = wants.paths;
+    let path_rows = if limit > 0 {
+        let command = Command::Paths { offset: first as u64, limit };
+        get!(command, Reply::PathRows(rows) => rows, Vec::new())
+    } else {
+        Vec::new()
+    };
     Got {
         // The state comes last, so that rows never belong to a newer version than it says.
         table: get!(Command::TableInfo, Reply::Table(t) => Some(t), None),
         job: get!(Command::JobStatus, Reply::Job(j) => j, JobState::Idle),
         info: get!(Command::ScanInfo, Reply::Scan(i) => Some(i), None),
+        paths: get!(Command::PathsInfo, Reply::Paths(p) => p.map(|p| *p), None),
+        path_rows: (first, path_rows),
         rows: (offset, rows),
         values: values.into_iter().map(|v| (v.key, v)).collect(),
         status,
@@ -246,6 +278,9 @@ impl Main {
             processes: None,
             processes_asked: None,
             password_missing: stopar_app::password_available().err().map(|e| e.to_string().into()),
+            view: View::Scan,
+            paths: Paths::new(window, cx),
+            paths_job: false,
             mode: Mode::Value,
             how: How::Exact,
             type_name,
@@ -289,13 +324,20 @@ impl Main {
         cx.spawn_in(window, async move |this, cx| {
             while let Ok(wants) = this.update_in(cx, |this, window, cx| {
                 this.ask_processes(window, cx);
+                this.ask_again(window, cx);
                 this.wants()
             }) {
                 let got = read(&worker, wants).await;
-                if this.update_in(cx, |this, window, cx| this.accept(got, window, cx)).is_err() {
-                    break;
-                }
-                select(poked.next(), Box::pin(cx.background_executor().timer(REFRESH))).await;
+                let accepted = this.update_in(cx, |this, window, cx| {
+                    this.accept(got, window, cx);
+                    match window.is_window_active() {
+                        _ if this.busy() => REFRESH_BUSY,
+                        true => REFRESH,
+                        false => REFRESH_INACTIVE,
+                    }
+                });
+                let Ok(pause) = accepted else { break };
+                select(poked.next(), Box::pin(cx.background_executor().timer(pause))).await;
             }
         })
         .detach();
@@ -321,7 +363,12 @@ impl Main {
         {
             keys.push(key);
         }
-        Wants { rows: (start, end - start), keys, detail: self.subject_address() }
+        // Only what the view shows has to be read.
+        if self.view == View::Pointers {
+            let rows = if self.path_candidates() { (start, end - start) } else { (0, 0) };
+            return Wants { rows, keys: Vec::new(), detail: None, paths: self.paths.wants(AROUND) };
+        }
+        Wants { rows: (start, end - start), keys, detail: self.subject_address(), paths: (0, 0) }
     }
 
     fn accept(&mut self, got: Got, window: &mut Window, cx: &mut Context<Self>) {
@@ -329,11 +376,16 @@ impl Main {
             || self.status != got.status
             || self.rows != got.rows
             || self.values != got.values
-            || self.detail != got.detail;
+            || self.detail != got.detail
+            || self.paths.info != got.paths
+            || self.paths.rows != got.path_rows;
         let running = matches!(self.job, JobState::Running { .. });
         changed |= running || matches!(got.job, JobState::Running { .. });
         if self.status.as_ref().is_some_and(|s| s.running) && got.status.as_ref().is_some_and(|s| !s.running) {
-            self.say("The game has ended. Frozen values are released.", cx);
+            // The guide for pointers says it itself.
+            if self.view == View::Scan {
+                self.say("The game has ended. Frozen values are released.", cx);
+            }
         }
         let version = |t: &Option<TableInfo>| t.as_ref().map(|t| (t.version, t.modified, t.path.clone()));
         let table_changed = version(&self.table) != version(&got.table);
@@ -348,6 +400,7 @@ impl Main {
         }
         self.info = got.info;
         self.job = got.job;
+        self.accept_paths(got.paths, got.path_rows);
         if table_changed {
             self.table_changed();
             changed = true;
@@ -356,7 +409,7 @@ impl Main {
         if self.focus_after && self.status.as_ref().is_some_and(|s| s.running) {
             self.focus_after = false;
             if self.modal.is_none() {
-                self.focus_scan(window, cx);
+                self.focus_form(window, cx);
             }
         }
         let count = self.info.as_ref().map_or(0, shown_results);
@@ -372,6 +425,7 @@ impl Main {
             self.notice = None;
             changed = true;
         }
+        self.settle_path_focus(window, cx);
         self.ask_snapshot_values(cx);
         self.keep_focus(window, cx);
         // Wayland tells it only after the window is open, and it changes between monitors.
@@ -412,6 +466,7 @@ impl Main {
         if !How::all(first, self.mode).contains(&self.how) {
             self.how = How::Exact;
         }
+        self.paths.focus_next = self.view == View::Pointers;
         match &self.job {
             JobState::Failed(e) => {
                 let text = sentence(&e.to_string());
@@ -679,7 +734,7 @@ impl Main {
             Some(_) => return None,
             None => {}
         }
-        [&mut self.results, &mut self.entries, &mut self.recent, &mut self.games]
+        [&mut self.results, &mut self.entries, &mut self.recent, &mut self.games, &mut self.paths.list]
             .into_iter()
             .find(|list| list.focus.is_focused(window))
     }
@@ -696,7 +751,7 @@ impl Main {
 
     /// The detail follows the cursor.
     pub fn cursor_moved(&mut self, window: &Window) {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.view == View::Pointers {
             return;
         }
         if self.results.focus.is_focused(window) {
@@ -742,10 +797,25 @@ impl Main {
             if self.filter.read(cx).focus_handle(cx).is_focused(window) && !self.filter.read(cx).value().is_empty() {
                 self.filter.update(cx, |input, cx| input.set_value("", window, cx));
                 self.apply_filter(cx);
-            } else {
-                self.focus_scan(window, cx);
+            } else if !self.cancel_in_paths(window, cx) {
+                self.focus_form(window, cx);
             }
         }
+        cx.notify();
+    }
+
+    /// The part of the view where the user says what to do next.
+    pub fn focus_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.view {
+            View::Scan => self.focus_scan(window, cx),
+            View::Pointers => self.focus_paths(window, cx),
+        }
+    }
+
+    pub fn show_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = View::Scan;
+        self.focus_scan(window, cx);
+        self.refresh();
         cx.notify();
     }
 
@@ -784,6 +854,8 @@ impl Main {
             self.confirm_modal(window, cx);
         } else if self.editing.is_some() {
             self.finish_editing(window, cx);
+        } else if self.view == View::Pointers && !self.at_start() {
+            self.confirm_paths(window, cx);
         } else if self.results.focus.is_focused(window) {
             self.add_results(window, cx);
         } else if self.entries.focus.is_focused(window) {
@@ -826,6 +898,9 @@ impl Main {
         }
         let size = window.viewport_size() - window_shadow(window);
         let narrow = size.width < NARROW;
+        if self.view == View::Pointers {
+            return self.pointers_view(narrow, window, cx).into_any_element();
+        }
         let low = size.height < LOW;
         // Proportions of the grid in the design.
         let top = match (narrow, low, self.mode) {
@@ -959,7 +1034,19 @@ impl Render for Main {
             .on_action(cx.listener(|this, _: &SnapshotBefore, window, cx| this.snapshot(Group::Before, window, cx)))
             .on_action(cx.listener(|this, _: &SnapshotAfter, window, cx| this.snapshot(Group::After, window, cx)))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit(window, cx)))
-            .on_action(cx.listener(|this, _: &AddEntry, window, cx| this.add_entry(window, cx)))
+            .on_action(cx.listener(|this, _: &AddEntry, window, cx| {
+                if this.view == View::Pointers && this.tab() {
+                    this.add_path(window, cx);
+                } else {
+                    this.add_entry(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPaths, window, cx| this.find_paths(window, cx)))
+            .on_action(cx.listener(|this, _: &FocusPointers, window, cx| {
+                if this.tab() && !this.at_start() {
+                    this.show_pointers(window, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &AddGroup, window, cx| this.add_group(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleFreeze, window, cx| this.toggle_freeze(window, cx)))
             .on_action(cx.listener(|this, _: &EditValue, window, cx| this.edit_value(window, cx)))
@@ -970,11 +1057,14 @@ impl Render for Main {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_address(cx)))
             .on_action(cx.listener(|this, _: &FocusScan, window, cx| {
                 if this.tab() {
-                    this.focus_scan(window, cx);
+                    this.show_scan(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusResults, window, cx| {
-                if this.tab() {
+                if this.tab() && this.view == View::Pointers && !this.path_candidates() {
+                    this.paths.list.focus.focus(window, cx);
+                    cx.notify();
+                } else if this.tab() {
                     this.results.focus.focus(window, cx);
                     this.cursor_moved(window);
                     cx.notify();
@@ -982,6 +1072,7 @@ impl Render for Main {
             }))
             .on_action(cx.listener(|this, _: &FocusTable, window, cx| {
                 if this.tab() {
+                    this.view = View::Scan;
                     this.entries.focus.focus(window, cx);
                     this.cursor_moved(window);
                     cx.notify();
@@ -989,7 +1080,8 @@ impl Render for Main {
             }))
             .on_action(cx.listener(|this, _: &Filter, window, cx| {
                 if this.tab() && !this.at_start() {
-                    this.filter.update(cx, |input, cx| input.focus(window, cx));
+                    let filter = if this.view == View::Pointers { &this.paths.filter } else { &this.filter };
+                    filter.clone().update(cx, |input, cx| input.focus(window, cx));
                 }
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
