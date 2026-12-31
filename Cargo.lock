@@ -3747,6 +3747,8 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -6241,6 +6243,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rmcp"
+version = "3.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1926ae6175835d2965f93664808b54539fee7e5a9a788369c3d23e7424627739"
+dependencies = [
+ "base64 0.23.1",
+ "futures",
+ "indexmap",
+ "jiff 1.1.1",
+ "libc",
+ "pastey 0.2.4",
+ "percent-encoding",
+ "pin-project-lite",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.28",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unicode-general-category",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "ropey"
 version = "2.0.0-beta.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6922,6 +6950,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "stopar-agent"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "schemars",
+ "serde",
+ "serde_json",
+ "stopar-testprogs",
+]
+
+[[package]]
 name = "stopar-app"
 version = "0.1.0"
 dependencies = [
@@ -6930,6 +6969,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stopar-agent",
  "stopar-asm",
  "stopar-core",
  "stopar-helper",
@@ -6992,6 +7032,16 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "stopar-mcp"
+version = "0.1.0"
+dependencies = [
+ "rmcp",
+ "serde_json",
+ "stopar-agent",
+ "tokio",
 ]
 
 [[package]]
@@ -7411,8 +7461,20 @@ dependencies = [
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
+ "tokio-macros",
  "tracing",
  "windows-link 0.101.0",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.14",
 ]
 
 [[package]]
@@ -7691,6 +7753,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c1cb5db39152898a79168971543b1cb5020dff7fe43c8dc468b0885f5e29df5"
 
 [[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
+
+[[package]]
 name = "unicode-id"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7707,6 +7775,15 @@ name = "unicode-linebreak"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-properties"

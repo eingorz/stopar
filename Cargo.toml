@@ -25,10 +25,14 @@ memchr = "2.8.4"
 memmap2 = "0.9.12"
 # Cheat Engine uses Lua 5.3 too. It is compiled in, so nothing has to be installed.
 mlua = { version = "0.12.3", default-features = false, features = ["lua53", "vendored"] }
+# The official SDK for MCP. Only a server over stdio, so neither HTTP nor anything that opens a port is built.
+rmcp = { version = "3.17.1", default-features = false, features = ["base64", "server", "transport-io"] }
+schemars = "1.2.1"
 seccompiler = "0.5.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
 sha2 = { version = "0.11.3", default-features = false }
+stopar-agent = { path = "crates/stopar-agent" }
 stopar-app = { path = "crates/stopar-app" }
 stopar-asm = { path = "crates/stopar-asm" }
 stopar-core = { path = "crates/stopar-core" }
@@ -38,6 +42,7 @@ stopar-lua = { path = "crates/stopar-lua" }
 stopar-table = { path = "crates/stopar-table" }
 stopar-target = { path = "crates/stopar-target" }
 stopar-testprogs = { path = "crates/stopar-testprogs" }
+tokio = { version = "1.49.0", default-features = false, features = ["macros", "rt", "sync", "time"] }
 # Only for keys that Lua scripts wait for. GPUI uses it as well.
 x11rb = "0.13.2"
 
