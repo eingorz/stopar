@@ -8,7 +8,7 @@
 
 use crate::{
     journal::{Hijack, Journal, Patched},
-    stacks,
+    stacks::{Leads, Search},
     target::{Process, Target},
 };
 use std::{
@@ -356,36 +356,60 @@ impl Stopped {
         }
         let inside: Vec<_> = new.iter().map(Patched::inside).collect();
         let mut moved = Vec::new();
+        let search = Search::new(&inside);
         for &tid in &self.tids {
             let regs = get_regs(tid)?;
-            if inside.iter().any(|i| i.contains(&regs.rip)) {
+            if search.contains(regs.rip) {
                 let destination = changes.iter().flat_map(|c| &c.moves).find(|(from, _)| *from == regs.rip);
                 match destination {
                     Some((_, to)) if (regs.orig_rax as i64) < 0 => {
-                        moved.push((tid, libc::user_regs_struct { rip: *to, ..regs }));
+                        moved.push((tid, regs, *to));
                     }
                     _ => return fail(FailKind::Busy, format!("thread {tid} is inside the patched bytes")),
                 }
             }
-            if stacks::leads_into(mem, maps, &regs, &inside) {
-                return fail(FailKind::Busy, format!("thread {tid} will return into the patched bytes"));
+            if search.thread(mem, maps, &regs) != Leads::Nowhere {
+                return fail(FailKind::Busy, format!("thread {tid} may return into the patched bytes"));
             }
         }
         if !journal.add(&new) {
             return fail(FailKind::NoSpace, "too many active patches");
         }
-        for (tid, regs) in &moved {
-            set_regs(*tid, regs)?;
+        let move_threads = |back: bool| -> Result<()> {
+            for (tid, regs, to) in &moved {
+                set_regs(*tid, &libc::user_regs_struct { rip: if back { regs.rip } else { *to }, ..*regs })?;
+            }
+            Ok(())
+        };
+        if let Err(e) = move_threads(false) {
+            journal.of_patch(id).iter().for_each(|(i, _)| journal.clear(*i));
+            // One that has ended needs nothing.
+            let _ = move_threads(true);
+            return Err(e);
         }
         fault("patch-before-write");
         // Each change in one write. SIGKILL does not interrupt it within a page.
         for (i, change) in new.iter().enumerate() {
             if let Err(e) = mem.write(change.addr, change.new_bytes()) {
-                // If that fails too, the watchdog does it from the record.
-                for change in &new[..=i] {
-                    mem.write(change.addr, change.original())?;
+                // The other places were not touched. Of these, what cannot be put back stays in the record, so that
+                // the end of the helper or the watchdog tries it again.
+                let mut clean = true;
+                for (slot, change) in journal.of_patch(id) {
+                    let touched = new[..=i].iter().any(|c| c.addr == change.addr);
+                    if touched {
+                        let _ = mem.write(change.addr, change.original());
+                    }
+                    let is_back = |now: Vec<u8>| now == change.original();
+                    if !touched || mem.read_vec(change.addr, change.original().len()).is_ok_and(is_back) {
+                        journal.clear(slot);
+                    } else {
+                        clean = false;
+                    }
                 }
-                journal.of_patch(id).iter().for_each(|(i, _)| journal.clear(*i));
+                if clean {
+                    // Threads were moved behind the jump, which is not there.
+                    let _ = move_threads(true);
+                }
                 return Err(e.into());
             }
             fault("patch-halfway");
@@ -394,44 +418,62 @@ impl Stopped {
         Ok(id)
     }
 
-    /// Whether a thread runs in one of the ranges or will return there.
+    /// Whether a thread runs in one of the ranges or may return there.
     pub fn uses(&self, mem: &Memory, maps: &[Mapping], ranges: &[Range<u64>]) -> bool {
-        self.tids
-            .iter()
-            .filter_map(|tid| get_regs(*tid).ok())
-            .any(|regs| ranges.iter().any(|r| r.contains(&regs.rip)) || stacks::leads_into(mem, maps, &regs, ranges))
+        let search = Search::new(ranges);
+        let mut threads = self.tids.iter().filter_map(|tid| get_regs(*tid).ok());
+        threads.any(|regs| search.contains(regs.rip) || search.thread(mem, maps, &regs) != Leads::Nowhere)
     }
 
     /// Restores all bytes of a patch and returns how many changes it had. While a thread is inside one of them,
     /// nothing is restored. Bytes that somebody else has replaced stay, and so does their record; only data are
-    /// expected to be changed by the program itself.
+    /// expected to be changed by the program itself. A place that fails does not keep the others from being
+    /// restored, and one that is no longer in the program has nothing to restore.
     fn revert(&self, mem: &Memory, maps: &[Mapping], journal: &Journal, patch: u32) -> Result<usize> {
         let changes = journal.of_patch(patch);
-        let (mut ours, mut done, mut foreign) = (Vec::new(), Vec::new(), None);
+        let (mut ours, mut done, mut failure) = (Vec::new(), 0, None);
         for (i, change) in &changes {
-            let now = mem.read_vec(change.addr, change.original().len())?;
+            let now = match mem.read_vec(change.addr, change.original().len()) {
+                Ok(now) => now,
+                Err(_) if is_gone(maps, change) => {
+                    journal.clear(*i);
+                    done += 1;
+                    continue;
+                }
+                Err(e) => {
+                    let message = format!("bytes at {:#x} cannot be read: {e}", change.addr);
+                    failure = Some(Failure { kind: Failure::from(e).kind, message });
+                    continue;
+                }
+            };
             if now == change.new_bytes() || is_torn(change, &now) {
-                ours.push(change);
-                done.push(*i);
+                ours.push((*i, change));
             } else if now == change.original() || is_data(maps, change) {
-                done.push(*i);
+                journal.clear(*i);
+                done += 1;
             } else {
-                foreign = Some(change.addr);
+                let message = format!("bytes at {:#x} were changed by someone else", change.addr);
+                failure = Some(Failure { kind: FailKind::Conflict, message });
             }
         }
-        let inside: Vec<_> = ours.iter().map(|c| c.inside()).filter(|r| !r.is_empty()).collect();
+        let inside: Vec<_> = ours.iter().map(|(_, c)| c.inside()).collect();
         if self.uses(mem, maps, &inside) {
             return fail(FailKind::Busy, "a thread stays inside the patched bytes");
         }
-        for change in &ours {
-            mem.write(change.addr, change.original())?;
+        for (i, change) in ours {
+            match mem.write(change.addr, change.original()) {
+                Ok(()) => {
+                    journal.clear(i);
+                    done += 1;
+                }
+                Err(e) => {
+                    let message = format!("bytes at {:#x} cannot be restored: {e}", change.addr);
+                    failure = Some(Failure { kind: Failure::from(e).kind, message });
+                }
+            }
             fault("revert-halfway");
         }
-        done.iter().for_each(|i| journal.clear(*i));
-        match foreign {
-            Some(addr) => fail(FailKind::Conflict, format!("bytes at {addr:#x} were changed by someone else")),
-            None => Ok(done.len()),
-        }
+        failure.map_or(Ok(done), Err)
     }
 
     /// Registers of all threads.
@@ -505,7 +547,19 @@ pub fn restore_all(target: &Target, journal: &Journal) -> (usize, Vec<String>) {
             Err(_) if !target.is_alive() => return (restored, Vec::new()),
             Err(e) => return (restored, vec![e.message]),
         };
-        let maps = maps::read_in(&target.process.dir).unwrap_or_default();
+        let maps = match maps::read_in(&target.process.dir) {
+            Ok(maps) if !maps.is_empty() => maps,
+            // Without the map, nobody knows what may be restored and where threads will return.
+            result => {
+                drop(stopped);
+                if Instant::now() > deadline {
+                    let why = result.err().map_or_else(|| "it is empty".into(), |e| e.to_string());
+                    return (restored, vec![format!("the memory map of the program cannot be read: {why}")]);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+        };
         let mut failures = Vec::new();
         if let Some(saved) = journal.hijack() {
             match stopped.restore_hijack(&target.mem, &saved) {
@@ -536,6 +590,12 @@ fn is_torn(change: &Patched, now: &[u8]) -> bool {
     (first..now.len())
         .step_by(0x1000)
         .any(|at| now[..at] == change.new_bytes()[..at] && now[at..] == change.original()[at..])
+}
+
+/// No memory is mapped there any more, for example because the module was unloaded.
+fn is_gone(maps: &[Mapping], change: &Patched) -> bool {
+    let range = change.range();
+    !maps.is_empty() && !maps.iter().any(|m| m.start < range.end && range.start < m.end)
 }
 
 /// Memory for values, which the program changes as it runs.
@@ -706,6 +766,72 @@ mod tests {
         assert_eq!(stopped.revert(mem, &maps, &journal, id).unwrap(), 1);
         assert_eq!(mem.read_array(at).unwrap(), [1, 1, 1, 1, 7, 9, 1, 1]);
         assert!(!journal.is_dirty());
+    }
+
+    fn change(addr: u64, expect: u8, new: u8) -> Change {
+        Change { addr, expect: vec![expect; 4], new: vec![new; 4], moves: Vec::new() }
+    }
+
+    #[test]
+    fn one_place_that_is_gone_does_not_keep_the_others_changed() {
+        let program = Program::start("gone");
+        let (mem, at) = (&program.target.mem, program.scratch);
+        let journal = Journal::new().unwrap();
+        mem.write(at, &[1; 4]).unwrap();
+        // Three pages of its own; the middle one disappears after the patch.
+        let stopped = program.target.stop().unwrap();
+        let maps = || maps::read_in(&program.target.process.dir).unwrap();
+        let block = stopped.mmap(mem, &maps(), &journal, Place::Anywhere, 0x3000).unwrap();
+        let (gone, last) = (block + 0x1000, block + 0x2000);
+        let changes = [change(block, 0, 9), change(gone, 0, 9), change(at, 1, 9), change(last, 0, 9)];
+        let id = stopped.patch(mem, &maps(), &journal, &changes).unwrap();
+        stopped.munmap(mem, &maps(), &journal, gone, 0x1000).unwrap();
+        assert_eq!(stopped.revert(mem, &maps(), &journal, id).unwrap(), 4);
+        for (addr, bytes) in [(block, [0; 4]), (at, [1; 4]), (last, [0; 4])] {
+            assert_eq!(mem.read_array(addr).unwrap(), bytes);
+        }
+        assert!(!journal.is_dirty());
+
+        // It is still in the map, but cannot be read: this is reported, and only this stays in the record.
+        let changes = [change(block, 0, 9), change(at, 1, 9)];
+        let id = stopped.patch(mem, &maps(), &journal, &changes).unwrap();
+        let mut old = maps();
+        stopped.munmap(mem, &old, &journal, block, 0x1000).unwrap();
+        old.retain(|m| m.contains(block) || m.contains(at));
+        assert!(stopped.revert(mem, &old, &journal, id).is_err());
+        assert_eq!(mem.read_array(at).unwrap(), [1; 4]);
+        assert_eq!(journal.changes().iter().map(|(_, c)| c.addr).collect::<Vec<_>>(), [block]);
+        // The next attempt knows that it is gone.
+        drop(stopped);
+        assert_eq!(restore_all(&program.target, &journal), (1, Vec::new()));
+        assert!(!journal.is_dirty() && program.target.is_alive());
+    }
+
+    #[test]
+    fn a_patch_that_cannot_be_written_leaves_nothing_behind() {
+        let program = Program::start("unwritten");
+        let (mem, at) = (&program.target.mem, program.scratch);
+        let journal = Journal::new().unwrap();
+        mem.write(at, &[1; 8]).unwrap();
+        let stopped = program.target.stop().unwrap();
+        let maps = || maps::read_in(&program.target.process.dir).unwrap();
+        // Memory that can be read but not written, not even by a debugger: a shared mapping of a read-only file.
+        let path = stopped.mmap(mem, &maps(), &journal, Place::Anywhere, 0x1000).unwrap();
+        mem.write(path, b"/proc/self/exe\0").unwrap();
+        let (open, mmap) = (2, 9);
+        let file = stopped.syscall(mem, &maps(), &journal, open, [path, 0, 0, 0, 0, 0]).unwrap();
+        let (read, shared) = (libc::PROT_READ as u64, libc::MAP_SHARED as u64);
+        let locked = stopped.syscall(mem, &maps(), &journal, mmap, [0, 0x1000, read, shared, file, 0]).unwrap();
+        let maps = maps();
+        assert!(mem.write(locked, &[1]).is_err(), "the kernel lets it be written");
+        let now = mem.read_vec(locked, 4).unwrap();
+        let last = Change { addr: locked, expect: now, new: vec![9; 4], moves: Vec::new() };
+        for _ in 0..2 {
+            assert!(stopped.patch(mem, &maps, &journal, &[change(at, 1, 9), last.clone()]).is_err());
+            assert_eq!(mem.read_array(at).unwrap(), [1; 8]);
+            assert!(!journal.is_dirty(), "the places are taken for good");
+        }
+        assert!(stopped.patch(mem, &maps, &journal, &[change(at, 1, 9)]).is_ok());
     }
 
     #[test]
