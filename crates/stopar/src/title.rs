@@ -161,6 +161,7 @@ impl Main {
             .child(div().min_w_0().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(chip))
             .children(views)
             .child(space())
+            .child(self.agents_button(short, cx))
             .children(self.speed_button(short, cx))
             .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(search))
             .when(own_frame, |this| {
@@ -180,7 +181,9 @@ impl Main {
 
     pub fn status_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let running = self.status.as_ref().is_some_and(|s| s.running);
-        let keys: &[(&str, &str)] = if matches!(self.modal, Some(Modal::Speed(_))) {
+        let keys: &[(&str, &str)] = if matches!(self.modal, Some(Modal::Change(_))) {
+            &[("Enter", "Refuse"), ("Esc", "Refuse"), ("Tab", "Next")]
+        } else if matches!(self.modal, Some(Modal::Speed(_))) {
             &[("Enter", "Set"), ("Tab", "Next"), ("Esc", "Close"), ("Alt +", "Faster"), ("Alt -", "Slower")]
         } else if self.modal.is_some() {
             &[("Enter", "Confirm"), ("Esc", "Cancel"), ("Tab", "Next")]
@@ -221,6 +224,7 @@ impl Main {
             .whitespace_nowrap()
             .children(keys)
             .child(space())
+            .children(self.agents_doing())
             .child(line(right))
     }
 

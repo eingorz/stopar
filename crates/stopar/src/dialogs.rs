@@ -54,6 +54,10 @@ pub enum Modal {
     Consent(crate::script::Consent),
     /// Lua of the table wants to run.
     Lua(crate::lua::LuaConsent),
+    /// Access for AI agents.
+    Agents(crate::agents::AccessForm),
+    /// A change that an agent wants.
+    Change(crate::agents::ChangeForm),
     /// The speed of time in the game.
     Speed(crate::speed::SpeedForm),
     /// Write bytes, or change code.
@@ -123,6 +127,8 @@ impl Modal {
             Modal::Entry(e) => &e.focus,
             Modal::Bytes(b) => &b.focus,
             Modal::Speed(s) => &s.focus,
+            Modal::Agents(a) => &a.focus,
+            Modal::Change(c) => &c.focus,
             Modal::Consent(c) => &c.focus,
             Modal::Lua(l) => &l.focus,
             Modal::Name { focus, .. }
@@ -160,6 +166,8 @@ impl Main {
             // The safe choice has the focus, so that Enter cannot do harm.
             Modal::Consent(consent) => consent.first.focus(window, cx),
             Modal::Lua(consent) => consent.first.focus(window, cx),
+            Modal::Agents(form) => form.first.focus(window, cx),
+            Modal::Change(form) => form.first.focus(window, cx),
             Modal::AntiCheat { first, .. }
             | Modal::Access { first, .. }
             | Modal::Unsaved { first, .. }
@@ -192,6 +200,8 @@ impl Main {
             Some(Modal::Path { .. }) => self.use_path(window, cx),
             Some(Modal::Bytes(_)) => self.save_bytes(window, cx),
             Some(Modal::Speed(_)) => self.set_typed_speed(window, cx),
+            // In the field with the reason.
+            Some(Modal::Change(_)) => self.answer_change(false, window, cx),
             // Buttons react to Enter themselves.
             _ => {}
         }
@@ -601,7 +611,7 @@ impl Main {
         let focus = modal.focus().clone();
         let top = match modal {
             Modal::Palette(_) => 96.,
-            Modal::Speed(_) => 42.,
+            Modal::Speed(_) | Modal::Agents(_) => 42.,
             _ => 120.,
         };
         let content = match modal {
@@ -613,6 +623,8 @@ impl Main {
             Modal::Path { .. } => self.path_view(window, cx),
             Modal::Bytes(_) => self.bytes_view(window, cx),
             Modal::Speed(_) => self.speed_view(window, cx),
+            Modal::Agents(_) => self.agents_view(cx),
+            Modal::Change(_) => self.change_view(window, cx),
             Modal::Consent(_) => self.consent_view(window, cx),
             Modal::Lua(_) => self.lua_consent_view(window, cx),
             Modal::AntiCheat { .. } => self.anti_cheat_view(cx),
@@ -641,9 +653,10 @@ impl Main {
                 inset: false,
             }])
             .child(content);
-        let cheap = matches!(self.modal, Some(Modal::Picker(_) | Modal::Palette(_) | Modal::Speed(_)));
+        let cheap =
+            matches!(self.modal, Some(Modal::Picker(_) | Modal::Palette(_) | Modal::Speed(_) | Modal::Agents(_)));
         // The speed belongs to its button, and values in the window show what it does.
-        let hangs = matches!(self.modal, Some(Modal::Speed(_)));
+        let hangs = matches!(self.modal, Some(Modal::Speed(_) | Modal::Agents(_)));
         let layer = div()
             .id("scrim")
             .absolute()

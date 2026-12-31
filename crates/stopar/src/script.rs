@@ -157,6 +157,79 @@ impl ScriptPane {
     }
 }
 
+/// What a script does and its whole text, with a warning before it is turned on. `height` is how much room there is.
+pub fn script_parts(
+    uses: &stopar_app::ScriptUses,
+    text: &str,
+    scroll: &UniformListScrollHandle,
+    height: f32,
+    warn: bool,
+) -> Div {
+    let use_ = |title: &'static str, names: Vec<String>| {
+        const SHOWN: usize = 6;
+        let more = names.len().saturating_sub(SHOWN);
+        let mut text = names.into_iter().take(SHOWN).collect::<Vec<_>>().join(", ");
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        column().gap(px(1.)).child(div().child(title)).when(!text.is_empty(), |this| {
+            this.child(div().font_family(MONO).text_size(px(12.)).text_color(rgb(TEXT_3)).child(text))
+        })
+    };
+    let small = |text: &'static str| div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text);
+    let left = column()
+        .id("consent-uses")
+        .w(px(300.))
+        .flex_shrink_0()
+        .p(px(12.))
+        .gap(px(12.))
+        .overflow_y_scroll()
+        .border_r_1()
+        .border_color(rgb(LINE))
+        .child(small("What the script does"))
+        .child(use_("Changes code or values of the game", uses.changed.clone()))
+        .when(!uses.allocated.is_empty(), |this| this.child(use_("Adds code to the game", uses.allocated.clone())))
+        .when(!uses.patterns.is_empty(), |this| {
+            this.child(use_("Searches the memory of the game", uses.patterns.clone()))
+        })
+        .when(!uses.registered.is_empty(), |this| {
+            this.child(use_("Gives names to addresses", uses.registered.clone()))
+        });
+    let parts = if text.len() <= MAX_COLORED { paint(text) } else { Vec::new() };
+    let parts = parts.into_iter().map(|(range, paint)| (range, color(paint))).collect();
+    let lines = text.matches('\n').count() + 1;
+    let code = numbered("consent-code", text, parts, scroll);
+    let right = column()
+        .flex_1()
+        .min_w_0()
+        .p(px(12.))
+        .gap(px(8.))
+        .child(
+            row()
+                .child(small("Text of the script"))
+                .child(space())
+                .child(div().text_size(px(12.)).text_color(rgb(TEXT_3)).child(count(lines, "line"))),
+        )
+        .child(div().flex_1().min_h_0().child(code));
+    let height = height.clamp(140., 320.).min((lines as f32 * 19. + 60.).max(230.));
+    column().child(div().flex().h(px(height)).child(left).child(right)).when(warn, |this| {
+        this.child(
+            row()
+                .items_start()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(CHANGED)))
+                .child(div().flex_1().min_w_0().child(
+                    "Nothing limits the code that a script adds to the game. It can do anything your account can, \
+                     so turn on only scripts you trust.",
+                )),
+        )
+    })
+}
+
 /// Lines of a text that can only be read, with numbers and colors. The parts are sorted and do not overlap.
 pub fn numbered(
     id: &'static str,
@@ -604,77 +677,15 @@ impl Main {
 
     pub fn consent_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(Modal::Consent(consent)) = &self.modal else { return div() };
-        let info = &consent.info;
         let file = self.table.as_ref().and_then(|t| t.path.as_deref()).map(crate::table::file_name);
-        let use_ = |title: &'static str, names: Vec<String>| {
-            const SHOWN: usize = 6;
-            let more = names.len().saturating_sub(SHOWN);
-            let mut text = names.into_iter().take(SHOWN).collect::<Vec<_>>().join(", ");
-            if more > 0 {
-                text.push_str(&format!(" and {more} more"));
-            }
-            column().gap(px(1.)).child(div().child(title)).when(!text.is_empty(), |this| {
-                this.child(div().font_family(MONO).text_size(px(12.)).text_color(rgb(TEXT_3)).child(text))
-            })
-        };
-        let small = |text: &'static str| div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text);
-        let uses = &info.uses;
-        let left = column()
-            .id("consent-uses")
-            .w(px(300.))
-            .flex_shrink_0()
-            .p(px(12.))
-            .gap(px(12.))
-            .overflow_y_scroll()
-            .border_r_1()
-            .border_color(rgb(LINE))
-            .child(small("What the script does"))
-            .child(use_("Changes code or values of the game", uses.changed.clone()))
-            .when(!uses.allocated.is_empty(), |this| this.child(use_("Adds code to the game", uses.allocated.clone())))
-            .when(!uses.patterns.is_empty(), |this| {
-                this.child(use_("Searches the memory of the game", uses.patterns.clone()))
-            })
-            .when(!uses.registered.is_empty(), |this| {
-                this.child(use_("Gives names to addresses", uses.registered.clone()))
-            });
-        let parts = if info.text.len() <= MAX_COLORED { paint(&info.text) } else { Vec::new() };
-        let parts = parts.into_iter().map(|(range, paint)| (range, color(paint))).collect();
-        let lines = info.text.matches('\n').count() + 1;
-        let code = numbered("consent-code", &info.text, parts, &consent.scroll);
-        let right = column()
-            .flex_1()
-            .min_w_0()
-            .p(px(12.))
-            .gap(px(8.))
-            .child(
-                row()
-                    .child(small("Text of the script"))
-                    .child(space())
-                    .child(div().text_size(px(12.)).text_color(rgb(TEXT_3)).child(count(lines, "line"))),
-            )
-            .child(div().flex_1().min_h_0().child(code));
-        let height = f32::from(window.viewport_size().height);
-        let height = (height - 330.).clamp(140., 320.).min((lines as f32 * 19. + 60.).max(230.));
+        let height = f32::from(window.viewport_size().height) - 330.;
+        let parts = script_parts(&consent.info.uses, &consent.info.text, &consent.scroll, height, true);
         let first = consent.first.clone();
         let remember = consent.remember;
         column()
             .w(px(820.))
             .child(Self::head(format!("Turn on {} from this table?", named(&consent.name)), file))
-            .child(div().flex().h(px(height)).child(left).child(right))
-            .child(
-                row()
-                    .items_start()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(CHANGED)))
-                    .child(div().flex_1().min_w_0().child(
-                        "Nothing limits the code that a script adds to the game. It can do anything your account can, \
-                         so turn on only scripts you trust.",
-                    )),
-            )
+            .child(parts)
             .child(
                 dialog_foot()
                     .child(checkbox(

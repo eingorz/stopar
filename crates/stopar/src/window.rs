@@ -2,6 +2,7 @@
 
 use crate::{
     actions::*,
+    agents::AgentPane,
     dialogs::Modal,
     form::{self, How, Mode},
     list::ListView,
@@ -25,9 +26,9 @@ use std::{
     time::{Duration, Instant},
 };
 use stopar_app::{
-    BytesView, CodeView, Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState, Key,
-    LuaInfo, Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, SpeedInfo, Status, TableInfo, Undone,
-    ValueKind, WatchInfo, Watching, Worker,
+    AgentInfo, BytesView, CodeView, Command, Config, Details, EntryKind, EntryValue, Error, Group, Inspected, JobState,
+    Key, LuaInfo, Origin, PathRow, PathsInfo, Reply, ResultRow, ScanInfo, Settings, SpeedInfo, Status, TableInfo,
+    Undone, ValueKind, WatchInfo, Watching, Worker,
     core::{Kind, Relation, ValueType},
 };
 
@@ -104,6 +105,7 @@ pub struct Main {
     pub table: Option<TableInfo>,
     pub speed: SpeedInfo,
     pub lua: LuaPane,
+    pub agents: AgentPane,
     pub rows: (usize, Vec<ResultRow>),
     pub values: HashMap<Key, EntryValue>,
     pub detail: Option<Inspected>,
@@ -186,6 +188,7 @@ struct Got {
     watches: Vec<WatchInfo>,
     speed: SpeedInfo,
     lua: LuaInfo,
+    agents: AgentInfo,
 }
 
 pub fn ask(worker: &Worker, command: Command) -> impl Future<Output = Result<Reply, Error>> + use<> {
@@ -241,6 +244,7 @@ async fn read(worker: &Worker, wants: Wants) -> Got {
         bytes,
         speed: get!(Command::SpeedInfo, Reply::Speed(speed) => speed, SpeedInfo::off()),
         lua: get!(Command::LuaInfo, Reply::Lua(lua) => lua, LuaInfo::default()),
+        agents: get!(Command::AgentInfo, Reply::Agents(agents) => agents, AgentInfo::default()),
         watches: get!(Command::Watches, Reply::Watches(all) => all, Vec::new()),
         // The state comes last, so that rows never belong to a newer version than it says.
         table: get!(Command::TableInfo, Reply::Table(t) => Some(t), None),
@@ -312,6 +316,7 @@ impl Main {
             table: None,
             speed: SpeedInfo::off(),
             lua,
+            agents: AgentPane::default(),
             rows: (0, Vec::new()),
             values: HashMap::new(),
             detail: None,
@@ -455,6 +460,7 @@ impl Main {
         self.accept_paths(got.paths, got.path_rows);
         changed |= self.accept_speed(got.speed, cx);
         changed |= self.accept_lua(got.lua, window, cx);
+        changed |= self.accept_agents(got.agents, window, cx);
         changed |= self.accept_memory(got.code, got.bytes, got.watches, window, cx);
         if table_changed {
             self.table_changed();
@@ -878,6 +884,8 @@ impl Main {
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.is_some() {
             self.close_menu(window, cx);
+        } else if matches!(self.modal, Some(Modal::Change(_))) {
+            self.answer_change(false, window, cx);
         } else if self.modal.is_some() {
             self.close_modal(window, cx);
         } else if self.editing.take().is_some() {

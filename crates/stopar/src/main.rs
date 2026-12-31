@@ -2,6 +2,7 @@
 //! they return.
 
 mod actions;
+mod agents;
 mod code;
 mod detail;
 mod dialogs;

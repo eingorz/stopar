@@ -96,6 +96,10 @@ impl Main {
         let runs = self.lua_runs();
         add(lua && !runs, "Run Lua of the table", "Scripts", "", |t, w, cx| t.ask_lua(None, w, cx));
         add(runs, "Stop Lua", "Scripts", "", |t, w, cx| t.stop_lua(w, cx));
+        let agents = self.agents.info.on;
+        add(!agents, "Let AI agents connect", "Agents", "", |t, w, cx| t.open_agents(w, cx));
+        add(agents, "What AI agents do", "Agents", "", |t, w, cx| t.open_agents(w, cx));
+        add(agents, "Turn off access for AI agents", "Agents", "", |t, w, cx| t.allow_agents(false, w, cx));
         add(true, "Add address", "Table", "Ctrl T", |t, w, cx| t.add_entry(w, cx));
         add(true, "Add group", "Table", "Ctrl G", |t, w, cx| t.add_group(w, cx));
         if entry.is_some() {

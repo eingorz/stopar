@@ -152,11 +152,11 @@ fn button_name(button: u8) -> &'static str {
 
 /// A question of Stopar about something a script wants cannot be agreed to sooner than this. Otherwise it could appear
 /// under a click that was meant for something else.
-const READ_FIRST: Duration = Duration::from_millis(1000);
+pub const READ_FIRST: Duration = Duration::from_millis(1000);
 
 /// Since when the user can read the question that is on the screen.
 #[derive(Default)]
-struct FirstLook {
+pub struct FirstLook {
     id: u32,
     since: Option<Instant>,
 }
@@ -164,7 +164,7 @@ struct FirstLook {
 impl FirstLook {
     /// Whether the question was in sight long enough, and whether it came into sight just now. `covered` means that a
     /// dialog lies over it.
-    fn at(&mut self, id: u32, covered: bool, now: Instant) -> (bool, bool) {
+    pub fn at(&mut self, id: u32, covered: bool, now: Instant) -> (bool, bool) {
         if self.id != id || covered {
             *self = Self { id, since: None };
         }
