@@ -105,7 +105,13 @@ pub struct Uses {
     pub keys: BTreeSet<u8>,
     /// It is also asked about keys that the text does not say.
     pub other_keys: bool,
+    /// Lists above, in small letters, so that a long text does not mean looking through long lists.
+    #[doc(hidden)]
+    pub known: HashSet<(Option<Ability>, String)>,
 }
+
+/// Most names in one list. The list of functions is shorter, only made up names reach it.
+const MAX_LIST: usize = 200;
 
 fn add(names: &mut Vec<String>, name: &str) {
     if !names.iter().any(|n| n == name) {
@@ -120,6 +126,8 @@ impl Uses {
         let part = |i: usize| tokens.get(i).map_or("", |(range, _)| &text[range.clone()]);
         let mut line = first_line;
         let mut counted = 0;
+        let mut pointers = false;
+        let mut asks_keys = false;
         for (i, (range, token)) in tokens.iter().enumerate() {
             line += text[counted..range.start].matches('\n').count() as u32;
             counted = range.start;
@@ -127,8 +135,10 @@ impl Uses {
             if *token == Token::Text {
                 // A name of an event can be given as a text.
                 let inside = name.trim_matches(['"', '\'', '[', ']', '=']);
+                // `[game.exe+10]+4` in an address reads what is there.
+                pointers |= is_pointer(inside_quotes(name));
                 for (ability, names) in member(inside).iter().map(|a| (*a, inside)) {
-                    add(self.abilities.entry(ability).or_default(), names);
+                    self.use_name(ability, names);
                 }
                 continue;
             }
@@ -139,7 +149,7 @@ impl Uses {
             // `..` joins texts, so what follows is a name of its own.
             if before == ":" || before == "." && (i < 2 || part(i - 2) != ".") {
                 for ability in member(name) {
-                    add(self.abilities.entry(*ability).or_default(), name);
+                    self.use_name(*ability, name);
                 }
                 if let Some(why) = missing_member(name) {
                     self.miss(name, why, line);
@@ -151,7 +161,8 @@ impl Uses {
                 continue;
             }
             if name == "isKeyPressed" && !defined.contains(name) {
-                self.keys_of(&(0..tokens.len()).map(part).collect::<Vec<_>>(), i);
+                asks_keys = true;
+                self.key_of([part(i + 1), part(i + 2), part(i + 3)]);
             }
             // The parts of the main window that do not exist here.
             let form = match name {
@@ -174,31 +185,56 @@ impl Uses {
             match global(name) {
                 Some(Known::Works(abilities)) => {
                     for ability in abilities {
-                        add(self.abilities.entry(*ability).or_default(), name);
+                        self.use_name(*ability, name);
                     }
                 }
                 Some(Known::Missing(why)) => self.miss(name, why, line),
                 None => {}
             }
         }
+        if asks_keys {
+            // Names of keys anywhere in the text count, because they often come through a variable, and the user sees
+            // all of them.
+            let names = tokens.iter().filter(|(_, t)| *t == Token::Name);
+            self.keys.extend(names.filter_map(|(range, _)| keys::number(&text[range.clone()])));
+        }
+        if pointers && [Ability::Write, Ability::Names].iter().any(|a| self.abilities.contains_key(a)) {
+            self.use_name(Ability::Read, "[pointers]");
+        }
     }
 
-    /// What `isKeyPressed` at this place is asked about. Names of keys anywhere in the text count too, because they
-    /// often come through a variable, and the user sees all of them.
-    fn keys_of(&mut self, tokens: &[&str], at: usize) {
-        self.keys.extend(tokens.iter().filter_map(|name| keys::number(name)));
-        let part = |i: usize| tokens.get(at + i).copied().unwrap_or("");
-        let literal = part(2).strip_prefix("0x").map_or(part(2).parse().ok(), |hex| u8::from_str_radix(hex, 16).ok());
-        match literal.or(keys::number(part(2))) {
-            Some(key) if part(1) == "(" && part(3) == ")" => drop(self.keys.insert(key)),
+    /// The key that one `isKeyPressed` is asked about, if the text says it: what follows the name.
+    fn key_of(&mut self, [open, key, close]: [&str; 3]) {
+        let literal = key.strip_prefix("0x").map_or(key.parse().ok(), |hex| u8::from_str_radix(hex, 16).ok());
+        match literal.or(keys::number(key)) {
+            Some(key) if open == "(" && close == ")" => drop(self.keys.insert(key)),
             _ => self.other_keys = true,
         }
     }
 
     fn miss(&mut self, name: &str, why: Missing, line: u32) {
-        if !self.missing.iter().any(|(n, ..)| n == name) {
+        if self.missing.len() < MAX_LIST && self.known.insert((None, name.to_owned())) {
             self.missing.push((name.to_owned(), why, line));
         }
+    }
+
+    fn use_name(&mut self, ability: Ability, name: &str) {
+        let names = self.abilities.entry(ability).or_default();
+        if names.len() < MAX_LIST && self.known.insert((Some(ability), name.to_ascii_lowercase())) {
+            names.push(name.to_owned());
+        }
+    }
+
+    /// Adds what another script uses.
+    pub fn merge(&mut self, more: Uses) {
+        for (ability, names) in more.abilities {
+            self.abilities.entry(ability).or_default();
+            names.iter().for_each(|name| self.use_name(ability, name));
+        }
+        more.hidden.iter().for_each(|name| add(&mut self.hidden, name));
+        more.missing.into_iter().for_each(|(name, why, line)| self.miss(&name, why, line));
+        self.keys.extend(more.keys);
+        self.other_keys |= more.other_keys;
     }
 
     /// Everything the question shows to the user, and so all that the script gets.
@@ -220,13 +256,33 @@ pub fn defined(text: &str) -> HashSet<String> {
         if part(i) == "function" && i >= 2 && part(i - 1) == "=" && is_name(i - 2) && (i < 3 || part(i - 3) != ".") {
             out.insert(part(i - 2).to_owned());
         }
-        if part(i) == "local" && is_name(i + 1) {
+        if part(i) == "local" && is_name(i + 1) && !is_alias(text, &tokens, i + 1) {
             out.insert(part(i + 1).to_owned());
         }
     }
     // The events are defined by scripts and called by the program.
     out.retain(|name| !matches!(global(name), Some(Known::Missing(Missing::Events))));
     out
+}
+
+/// `local readInteger = readInteger`, also in a longer list on one line, is still the function Stopar knows.
+pub fn is_alias(text: &str, tokens: &[(Range<usize>, Token)], at: usize) -> bool {
+    let part = |i: usize| &text[tokens[i].0.clone()];
+    let line_end = text[tokens[at].0.end..].find('\n').map_or(text.len(), |n| tokens[at].0.end + n);
+    let rest = (at + 1..tokens.len()).take_while(|i| tokens[*i].0.start < line_end);
+    let mut values = rest.skip_while(|i| part(*i) != "=").skip(1).take_while(|i| part(*i) != "local");
+    values.any(|i| part(i) == part(at) && ![".", ":"].contains(&part(i - 1)))
+}
+
+/// What a text in quotes holds.
+fn inside_quotes(text: &str) -> &str {
+    text.strip_prefix(['"', '\'']).unwrap_or_default().trim_end_matches(['"', '\''])
+}
+
+/// `[game.exe+10]+4`. The parts of Auto Assembler scripts look similar.
+fn is_pointer(text: &str) -> bool {
+    let lower = text.trim_start().to_ascii_lowercase();
+    lower.starts_with('[') && !lower.starts_with("[enable]") && !lower.starts_with("[disable]")
 }
 
 /// Names worth a color: functions Stopar knows.
@@ -285,6 +341,28 @@ mod tests {
         let missing: Vec<_> = found.missing.iter().map(|(n, _, line)| (n.as_str(), *line)).collect();
         assert_eq!(missing, [("runCommand", 6), ("os.execute", 6)]);
         assert!(found.may(Ability::Read) && !found.may(Ability::Code) && found.hidden.is_empty());
+    }
+
+    #[test]
+    fn a_local_name_for_a_function_is_the_function() {
+        for text in [
+            "local readInteger = readInteger\nreadInteger(1)",
+            "local writeFloat, readInteger = writeFloat, readInteger",
+            "local readInteger = readInteger or print",
+        ] {
+            assert!(uses(text).may(Ability::Read), "{text}");
+        }
+        assert!(!uses("local readInteger = 5\nreadInteger = 6").may(Ability::Read));
+        assert!(!uses("local readInteger = t.readInteger").may(Ability::Read));
+        assert_eq!(uses("local createForm = createForm").missing.len(), 1);
+    }
+
+    #[test]
+    fn an_address_with_a_pointer_reads() {
+        assert!(uses("writeInteger('[game.exe+10]+4', 1)").may(Ability::Read));
+        assert!(!uses("writeInteger('game.exe+10', 1)").may(Ability::Read));
+        assert!(!uses("autoAssemble('[ENABLE]\\nnop') writeInteger(1, 1)").may(Ability::Read));
+        assert!(!uses("print(('x'):match('[a-z]'))").may(Ability::Read));
     }
 
     #[test]

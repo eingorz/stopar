@@ -6,11 +6,12 @@ use super::{
 };
 use crate::{Answer, Command, Error, Live, Origin, Reply, Session, worker::Message};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     os::fd::AsRawFd,
     path::PathBuf,
     sync::{
         Arc, Mutex, MutexGuard,
+        atomic::AtomicBool,
         mpsc::{Sender, channel},
     },
     thread,
@@ -30,6 +31,8 @@ use stopar_table::{Entry, EntryKind, Fields, Key, ValueKind};
 
 /// How long the user waits for a script that computes before an entry is turned on.
 const BUSY: Duration = Duration::from_secs(10);
+/// The same before one is turned off, which then goes on without it.
+const BUSY_OFF: Duration = Duration::from_secs(2);
 /// How long the user has to open the game a script asked for.
 const OPEN: Duration = Duration::from_secs(120);
 /// Most commands a script may add, and most programs it may ask for.
@@ -125,6 +128,13 @@ struct Host {
     opening: Option<(u32, i32, Instant)>,
     pace: Pace,
     keyboard: SharedKeyboard,
+    cancel: Arc<AtomicBool>,
+    /// Entries whose Lua runs now, one for each script within another.
+    running: Vec<Option<u32>>,
+    /// While the user turns an entry off: when to go on without the script.
+    give_up: Option<Instant>,
+    /// Results nobody waits for any more.
+    abandoned: HashSet<u32>,
 }
 
 /// For scripts, a failure is a text.
@@ -135,6 +145,8 @@ fn failure(e: &Error) -> Failure {
     }
 }
 
+const NO_ANSWER: &str = "the script was busy, so this went on without it";
+const PROTOCOL: &str = "Lua was ended, because it does not follow the protocol";
 const CODE: &str = "there is code or other memory that can run, and a script may only change that with autoAssemble, or \
                     inside of what alloc of a script that is on has given";
 
@@ -167,6 +179,10 @@ impl Host {
             opening: None,
             pace: Pace::default(),
             keyboard: setup.keyboard,
+            running: Vec::new(),
+            give_up: None,
+            abandoned: HashSet::new(),
+            cancel: setup.switch.cancel.clone(),
         };
         let started = host.lua.send(&ToLua::Start { forms: setup.forms, opened: setup.opened });
         let pid = host.lua.killer().pid();
@@ -192,7 +208,9 @@ impl Host {
         loop {
             match self.later.pop_front() {
                 Some(Request::Toggle { key, on, answer, .. }) => {
+                    self.give_up = (!on).then(|| Instant::now() + BUSY_OFF);
                     let result = self.toggle(None, Origin::User, key, on)?;
+                    self.give_up = None;
                     answer(result);
                 }
                 Some(_) => {}
@@ -229,15 +247,33 @@ impl Host {
 
     /// Runs Lua and waits for its end. Calls that come meanwhile are answered.
     fn activate(&mut self, within: Option<u32>, what: Activation) -> Result<Outcome, End> {
+        // The process refuses this itself. One that does not is not what it should be, and it must not fill our stack.
+        if self.running.len() > lua::MAX_DEPTH {
+            return Err(Some(PROTOCOL.into()));
+        }
+        if self.has_given_up() {
+            return Ok(Err(Failure::new(NO_ANSWER)));
+        }
+        self.running.push(if let Activation::Chunk { entry, .. } = &what { *entry } else { None });
         self.next += 1;
         let id = self.next;
         self.send(&ToLua::Run { id, within, what })?;
-        loop {
+        let result = loop {
             if let Some(result) = self.finished.remove(&id) {
-                return Ok(result);
+                break result;
+            }
+            if self.has_given_up() {
+                self.abandoned.insert(id);
+                break Err(Failure::new(NO_ANSWER));
             }
             self.step()?;
-        }
+        };
+        self.running.pop();
+        Ok(result)
+    }
+
+    fn has_given_up(&self) -> bool {
+        self.give_up.is_some_and(|at| at <= Instant::now())
     }
 
     /// Handles what comes first: a request of Stopar or a message from Lua.
@@ -247,9 +283,9 @@ impl Host {
             events: libc::POLLIN,
             revents: 0,
         });
-        let waits = !self.later.is_empty() || self.opening.is_some();
+        let waits = !self.later.is_empty() || self.opening.is_some() || self.give_up.is_some();
         // SAFETY: a valid array of two.
-        unsafe { libc::poll(poll.as_mut_ptr(), 2, if waits { 500 } else { -1 }) };
+        unsafe { libc::poll(poll.as_mut_ptr(), 2, if waits { 100 } else { -1 }) };
         if poll[1].revents != 0 {
             for request in self.inbox.take() {
                 self.request(request)?;
@@ -313,11 +349,21 @@ impl Host {
         if let Some((seq, ..)) = self.opening.take_if(|(.., since)| since.elapsed() > OPEN) {
             self.reply(seq, Err(Failure::new("the game was not opened")))?;
         }
-        while let Some(Request::Toggle { since, .. }) = self.later.front()
-            && since.elapsed() > BUSY
+        // Turning something off does not wait for long, it also works without Lua.
+        let limit = |on: bool| if on { BUSY } else { BUSY_OFF };
+        while let Some(at) = self
+            .later
+            .iter()
+            .position(|r| matches!(r, Request::Toggle { on, since, .. } if since.elapsed() > limit(*on)))
         {
-            if let Some(request) = self.later.pop_front() {
-                request.refuse(Error::LuaBusy);
+            match self.later.remove(at) {
+                Some(Request::Toggle { key, on: false, answer, .. }) => {
+                    let result = self.with(move |session| session.turn_off_without_lua(key))?;
+                    self.say(LineKind::Note, "A script was busy, so an entry was turned off without asking it.");
+                    answer(result);
+                }
+                Some(request) => request.refuse(Error::LuaBusy),
+                None => {}
             }
         }
         Ok(())
@@ -337,20 +383,23 @@ impl Host {
             FromLua::Problem(why) => self.say(LineKind::Error, cut(why.to_string())),
             FromLua::Finished { id, result } => {
                 if id > self.next || self.finished.len() > lua::MAX_DEPTH {
-                    return Err(Some("Lua was ended, because it does not follow the protocol".into()));
+                    return Err(Some(PROTOCOL.into()));
+                }
+                if self.abandoned.remove(&id) {
+                    return Ok(());
                 }
                 self.finished.insert(id, result.map_err(|e| Failure { text: cut(e.text), ..e }));
             }
             FromLua::Call { seq, call } => {
                 if call.check().is_err() {
-                    return Err(Some("Lua was ended, because it does not follow the protocol".into()));
+                    return Err(Some(PROTOCOL.into()));
                 }
                 if let Some(result) = self.call(seq, call)? {
                     self.reply(seq, result)?;
                 }
             }
             FromLua::Ready | FromLua::Refused { .. } => {
-                return Err(Some("Lua was ended, because it does not follow the protocol".into()));
+                return Err(Some(PROTOCOL.into()));
             }
         }
         Ok(())
@@ -389,6 +438,11 @@ impl Host {
             Call::Scan { pattern, module, protection, align, most } => {
                 let most = most as usize;
                 let search = self.with(move |s| s.search(pattern, module, protection, align, most))?;
+                let cancel = self.cancel.clone();
+                let search = search.map(|mut search| {
+                    search.view.cancel = cancel;
+                    search
+                });
                 match search.and_then(|search| search.run()) {
                     Ok(found) => Ok(R::Numbers(found)),
                     Err(e) => Err(failure(&e)),
@@ -450,7 +504,16 @@ impl Host {
             Call::RemoveEntry { entry } => self.simple(Command::RemoveEntry { key: Key::from_number(entry) })?,
             Call::WatchEntry { entry, on, off } => {
                 let key = Key::from_number(entry);
+                if !self.running.contains(&Some(entry)) && !self.board().uses.may(Ability::Table) {
+                    return Ok(Some(Err(Failure::new(not_shown(Ability::Table)))));
+                }
+                if !self.entries()?.iter().any(|e| e.key == key) {
+                    return Ok(Some(Err(Failure::new("the entry no longer exists"))));
+                }
                 let mut board = self.board();
+                if (on || off) && board.watched.len() >= super::MAX_WATCHED && !board.watched.contains_key(&key) {
+                    return Ok(Some(Err(Failure::new("a script cannot wait for more entries"))));
+                }
                 if on || off {
                     board.watched.insert(key, (on, off));
                 } else {
@@ -580,6 +643,10 @@ impl Host {
             At::Number(addr) => return Ok(Ok(addr)),
             At::Text(text) => text,
         };
+        // What a pointer leads to is what is in memory.
+        if text.contains('[') && !self.board().uses.may(Ability::Read) {
+            return Ok(Err(lua::Reply::Failed(not_shown(Ability::Read).into())));
+        }
         Ok(match self.command(Origin::Lua, Command::Resolve { text })? {
             Ok(Reply::Evaluated(addr, _)) => Ok(addr),
             Err(e) => Err(lua::Reply::Failed(one_line(&e))),
@@ -671,6 +738,10 @@ impl Host {
             Ok(Reply::Values(mut all)) => all.pop(),
             _ => None,
         };
+        let active = value.as_ref().is_some_and(|v| v.frozen);
+        // The value, and an address behind pointers, are from memory of the game.
+        let value =
+            value.filter(|_| self.board().uses.may(Ability::Read) || !matches!(entry.kind, EntryKind::Value(_)));
         let live = value.as_ref().map(|v| &v.live);
         Ok(Ok(lua::Reply::Entry(Box::new(EntryInfo {
             id: entry.id.unwrap_or(-1),
@@ -684,7 +755,7 @@ impl Host {
                 Some(Live::Value { text, .. }) => Some(text.clone()),
                 _ => None,
             },
-            active: value.as_ref().is_some_and(|v| v.frozen),
+            active,
             parent: entry.parent.map(|p| entries[p].key.number()),
             children: entries.iter().filter(|e| e.parent == Some(index)).count() as u32,
             hex: entry.style.hex,
@@ -768,12 +839,23 @@ impl Host {
         let watched = self.board().watched.get(&key).is_some_and(|(up, down)| if on { *up } else { *down });
         if watched {
             let ask = Activation::Toggle { entry: key.number(), on, before: true };
+            // Nothing a script says keeps the user from turning something off.
+            let may_refuse = on || origin == Origin::Lua;
             match self.activate(within, ask)? {
                 Ok(lua::Value::Bool(true)) => {}
-                Ok(_) => return Ok(Err(Error::LuaRefused)),
+                Ok(_) if may_refuse => return Ok(Err(Error::LuaRefused)),
+                Ok(_) => {
+                    let name = self.name(key)?;
+                    self.say(
+                        LineKind::Note,
+                        format!("A script did not want “{name}” to be turned off. You did it anyway."),
+                    );
+                }
                 Err(why) => {
                     self.say(LineKind::Error, why.to_string());
-                    return Ok(Err(Error::Lua(why.to_string())));
+                    if may_refuse {
+                        return Ok(Err(Error::LuaSays(why.to_string())));
+                    }
                 }
             }
         }
@@ -799,6 +881,7 @@ impl Host {
             Ok(None) => return Ok(Ok(Reply::Done)),
             Err(e) => return Ok(Err(e)),
         };
+        job.view.cancel = self.cancel.clone();
         let entry = if let crate::places::Owner::Entry(key) = job.key { Some(key.number()) } else { None };
         let (source, enable, name) = (job.source.clone(), job.enable, job.name.clone());
         job.expanded = Some(self.expand(within, &source, enable, false, &name, entry)?);
@@ -925,8 +1008,11 @@ fn needed(call: &Call) -> Option<Ability> {
         Call::Read { .. } => Ability::Read,
         Call::Write { .. } | Call::Set { change: Change::Value(_), .. } => Ability::Write,
         Call::Scan { .. } => Ability::Search,
-        Call::Resolve { .. } | Call::NameOf { .. } | Call::ModuleSize { .. } => return None,
-        Call::AddSymbol { .. } | Call::RemoveSymbol { .. } => Ability::Names,
+        Call::Resolve { .. }
+        | Call::NameOf { .. }
+        | Call::ModuleSize { .. }
+        | Call::AddSymbol { .. }
+        | Call::RemoveSymbol { .. } => Ability::Names,
         Call::Games | Call::OpenGame(_) | Call::WantGame { .. } => Ability::Process,
         Call::Set { change: Change::Active(_), .. } => Ability::Toggle,
         // With `memrec`, a block knows its entry without asking for the table.
@@ -952,7 +1038,7 @@ fn not_shown(ability: Ability) -> &'static str {
         Ability::Write => "the question before the scripts did not say that they write to memory of the game",
         Ability::Code => "the question before the scripts did not say that they add code to the game",
         Ability::Speed => "the question before the scripts did not say that they change the speed",
-        Ability::Toggle => "the question before the scripts did not say that they turn entries on",
+        Ability::Toggle => super::NOT_TOGGLE,
         Ability::Table => "the question before the scripts did not say that they work with the table",
         Ability::Search => "the question before the scripts did not say that they search memory of the game",
         Ability::Names => "the question before the scripts did not say that they name addresses",

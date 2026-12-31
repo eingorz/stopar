@@ -2,7 +2,8 @@
 
 use crate::protocol::{EXIT_PROTOCOL, EXIT_STUCK, FromLua, ToLua, receive, send};
 use std::{
-    fmt, io,
+    fmt,
+    io::{self, Read},
     os::{
         fd::{AsRawFd, OwnedFd, RawFd},
         unix::{net::UnixStream, process::ExitStatusExt},
@@ -10,11 +11,13 @@ use std::{
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Turning the sandbox on takes milliseconds.
 const START: Duration = Duration::from_secs(10);
+/// For a whole message once it has begun.
+const MESSAGE: Duration = Duration::from_secs(5);
 /// The process reads whenever it does not compute, and that is limited.
 const SEND: Duration = Duration::from_secs(20);
 
@@ -65,7 +68,39 @@ impl Killer {
 
 pub struct Process {
     socket: UnixStream,
+    /// How long to wait for a message to begin.
+    first: Option<Duration>,
     killer: Killer,
+}
+
+/// Reads one message that has to be complete in time, however slowly its parts come.
+struct Timed<'a> {
+    socket: &'a UnixStream,
+    /// How long to wait for its beginning; `None` for as long as it takes.
+    first: Option<Duration>,
+    /// Set by its beginning.
+    ends: Option<Instant>,
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let left = match self.ends {
+            None => self.first,
+            Some(ends) => Some(ends.saturating_duration_since(Instant::now())),
+        };
+        if left.is_some_and(|left| left.is_zero()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "a message was not finished in time"));
+        }
+        self.socket.set_read_timeout(left)?;
+        let result = self.socket.read(buffer);
+        self.ends.get_or_insert_with(|| Instant::now() + MESSAGE);
+        match result {
+            Err(e) if [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut].contains(&e.kind()) => {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "a message was not finished in time"))
+            }
+            result => result,
+        }
+    }
 }
 
 impl Process {
@@ -81,11 +116,10 @@ impl Process {
         command.stdin(Stdio::from(OwnedFd::from(theirs))).stdout(Stdio::null()).stderr(Stdio::null());
         let child = command.spawn()?;
         drop(command);
-        let mut process = Self { socket: ours, killer: Killer(Arc::new(Mutex::new(child))) };
-        process.socket.set_read_timeout(Some(START))?;
+        let mut process = Self { first: Some(START), socket: ours, killer: Killer(Arc::new(Mutex::new(child))) };
         process.socket.set_write_timeout(Some(SEND))?;
         let first = process.receive()?;
-        process.socket.set_read_timeout(None)?;
+        process.first = None;
         match first {
             FromLua::Ready => Ok(process),
             FromLua::Refused { why } => Err(Error::NoSandbox(why)),
@@ -111,7 +145,9 @@ impl Process {
 
     /// The next message. After any error the process is gone.
     pub fn receive(&mut self) -> Result<FromLua, Error> {
-        receive(&mut self.socket).map_err(|e| self.ended(e))
+        let mut timed = Timed { socket: &self.socket, first: self.first, ends: None };
+        let result = receive(&mut timed);
+        result.map_err(|e| self.ended(e))
     }
 
     fn ended(&mut self, e: io::Error) -> Error {

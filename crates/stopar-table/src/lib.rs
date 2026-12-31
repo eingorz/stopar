@@ -386,7 +386,14 @@ impl Table {
 
     /// Text of an Auto Assembler script, with `\n` at the ends of lines.
     pub fn script(&self, key: Key) -> Option<String> {
-        let entry = self.entry(key).filter(|e| matches!(e.kind, EntryKind::Script { .. }))?;
+        self.script_of(self.entry(key)?)
+    }
+
+    /// The same for an entry of this table that is known already, which does not have to be looked for.
+    pub fn script_of(&self, entry: &Entry) -> Option<String> {
+        if !matches!(entry.kind, EntryKind::Script { .. }) {
+            return None;
+        }
         let node = self.tree.child(&self.source, entry.node, SCRIPT);
         Some(node.map_or_else(String::new, |n| unix_lines(&self.tree.text(&self.source, n))))
     }

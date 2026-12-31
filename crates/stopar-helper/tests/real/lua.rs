@@ -534,6 +534,90 @@ pub fn writes_to_memory_of_scripts(kind: Kind) -> Outcome {
     runs(&p.rig)
 }
 
+/// What a running script changes in the table gives it nothing that the question did not show, and it cannot keep the
+/// user from turning things off.
+pub fn keeps_to_the_question(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options::default())?;
+    let quiet = "[ENABLE]\n{$lua}\nprint('A is on')\n{$asm}\n[DISABLE]\n";
+    let hp = p.addr("hp");
+    let scratch = p.addr("scratch");
+    let items = [
+        script("A", quiet),
+        script("B", "[ENABLE]\n{$lua}\nlocal x = 1\n{$asm}\n[DISABLE]\n"),
+        value("HP", hp, "4 Bytes"),
+    ];
+    let lua = format!(
+        "local list = getAddressList()\n\
+         list.getMemoryRecordByDescription('B').Script = '[ENABLE]\\n{{$lua}}\\nisKeyPressed(VK_F5) speedhack_setSpeed(2)\\n{{$asm}}\\n[DISABLE]\\n'\n\
+         list.getMemoryRecordByDescription('HP').OnDeactivate = function() return false end\n\
+         createHotkey(function()\n\
+           print(pcall(getAddress, ('x[{scratch:X}]'):sub(2)))\n\
+           print(list.getMemoryRecordByDescription('HP')['Val' .. 'ue'])\n\
+           print('tried')\n\
+         end, VK_F1)\n\
+         createHotkey(function() print('busy') while true do end end, VK_F2)"
+    );
+    p.open(&lua, &items)?;
+    let shown = p.question()?.uses;
+    for ability in [Ability::Speed, Ability::KeyState, Ability::Read] {
+        ensure!(!shown.may(ability), "{ability:?} is in the question");
+    }
+    p.allow()?;
+    wait_until("the end of the script", || p.info().is_ok_and(|i| i.keys.len() == 2))?;
+    // The entry is one that the user has seen. The other one, which Lua has rewritten, must not count with it.
+    let key = p.key("A")?;
+    p.run(Command::EnableScript { key })?;
+    p.printed("A is on")?;
+    ensure!(p.info()?.seen_keys.is_empty(), "Lua got what the user has not seen: {:?}", p.info()?.seen_keys);
+    let refused = p.ask(Command::EnableScript { key: p.key("B")? });
+    ensure!(
+        matches!(refused, Err(Error::LuaNotAllowed)),
+        "a text from Lua was taken for one the user has seen: {refused:?}"
+    );
+    p.run(Command::ClearLuaOutput)?;
+    let ids: Vec<u32> = p.info()?.keys.iter().map(|k| k.id).collect();
+    p.run(Command::PressHotkey { id: ids[0] })?;
+    let lines = p.printed("tried")?;
+    ensure!(lines[0].starts_with("false") && lines[0].contains("did not say that they read memory"), "{lines:?}");
+    ensure!(lines[1] == "??", "{lines:?}");
+
+    // There is a limit to what it can wait for, and it cannot wait for what does not exist.
+    let other = Worker::start(lua_config(&format!("{}-many", p.rig.id)));
+    let file = tmp().join(&p.rig.id).join("many.CT");
+    let many: Vec<Item> = (0..1001).map(|_| value("x", scratch, "4 Bytes")).collect();
+    let wait = "local list = getAddressList() local one = list[1000] local ok, why\n\
+                for i = 0, 1000 do ok, why = pcall(function() list[i].OnActivate = print end) if not ok then print(i, why) break end end\n\
+                one.destroy() print(pcall(function() one.OnActivate = print end)) print('done')";
+    fs::write(&file, table(wait, &many))?;
+    let q = Player { worker: other, rig: p.rig, file };
+    q.run(Command::OpenTable { path: q.file.clone() })?;
+    q.allow()?;
+    let lines = q.printed("done")?;
+    ensure!(lines[0].starts_with("1000\t") && lines[0].contains("cannot wait for more"), "{lines:?}");
+    ensure!(lines[1].contains("no longer exists"), "{lines:?}");
+    let p = Player { worker: p.worker, rig: q.rig, file: p.file };
+
+    // The script does not want it, and later it does not even answer.
+    let hp = p.key("HP")?;
+    for busy in [false, true] {
+        p.run(Command::Freeze { key: hp, on: true })?;
+        ensure!(p.live("HP")?.1, "it is not frozen");
+        if busy {
+            p.run(Command::PressHotkey { id: ids[1] })?;
+            p.printed("busy")?;
+        }
+        let begin = Instant::now();
+        p.run(Command::Freeze { key: hp, on: false })?;
+        ensure!(!p.live("HP")?.1 && begin.elapsed() < Duration::from_secs(4), "it is still frozen");
+        if busy {
+            let key = p.key("A")?;
+            p.run(Command::DisableScript { key })?;
+            ensure!(p.live("A")?.0 == Live::Nothing, "it is still on");
+        }
+    }
+    runs(&p.rig)
+}
+
 /// A keyboard for tests. It notes what it was asked about.
 #[derive(Default)]
 struct Keys {

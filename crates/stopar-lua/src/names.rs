@@ -2,6 +2,8 @@
 //! do not work. The names are from its public documentation, `celua.txt`; how the functions behave follows from the
 //! same text.
 
+use std::{collections::HashMap, sync::LazyLock};
+
 /// What a script can do. The user sees these before it runs, and Stopar refuses a script what was not shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Ability {
@@ -158,6 +160,10 @@ const MEMBERS: &[(&str, &[Ability])] = &[
     ("getvalue", &[Read]),
     ("setvalue", &[Write]),
     ("numericalvalue", &[Read]),
+    // They follow pointers.
+    ("currentaddress", &[Read]),
+    ("getcurrentaddress", &[Read]),
+    ("addressstring", &[Read]),
     // An object from elsewhere, for example given to an event.
     ("getmemoryrecord", &[Table]),
     ("getmemoryrecordbydescription", &[Table]),
@@ -360,15 +366,19 @@ pub enum Known {
 
 /// What is known about a global name.
 pub fn global(name: &str) -> Option<Known> {
-    if let Some((_, abilities)) = WORKING.iter().find(|(n, _)| *n == name) {
-        return Some(Known::Works(abilities));
+    static LISTED: LazyLock<HashMap<&str, Known>> = LazyLock::new(|| {
+        let missing = |(why, names): &(Missing, &'static str)| {
+            let why = Known::Missing(*why);
+            names.split_ascii_whitespace().map(move |name| (name, why)).collect::<Vec<_>>()
+        };
+        let mono = MONO.iter().map(|name| (*name, Known::Missing(Missing::Mono)));
+        let working = WORKING.iter().map(|(name, abilities)| (*name, Known::Works(abilities)));
+        MISSING.iter().flat_map(missing).chain(mono).chain(working).collect()
+    });
+    if let Some(known) = LISTED.get(name) {
+        return Some(*known);
     }
-    if MONO.contains(&name) {
-        return Some(Known::Missing(Missing::Mono));
-    }
-    let listed = MISSING.iter().find(|(_, names)| names.split_ascii_whitespace().any(|n| n == name));
-    let by_start = || PREFIXES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, why)| *why);
-    listed.map(|(why, _)| *why).or_else(by_start).map(Known::Missing)
+    PREFIXES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, why)| Known::Missing(*why))
 }
 
 /// What a name behind a dot lets a script do. Case does not matter there.

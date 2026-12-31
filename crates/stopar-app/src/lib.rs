@@ -323,6 +323,12 @@ pub enum Command {
         key: Key,
         text: String,
     },
+    /// The same, but only if the text is still the one that was edited. Lua may change it meanwhile.
+    ReplaceScript {
+        key: Key,
+        old: String,
+        text: String,
+    },
     /// Adds a script that replaces the instruction at the address by a jump to new code and back.
     CreateScript {
         addr: u64,
@@ -663,6 +669,8 @@ pub enum Error {
     Lua(String),
     /// The user has not allowed Lua of this table yet.
     LuaNotAllowed,
+    /// A text from a script, not from Stopar.
+    LuaSays(String),
     /// Lua does not run, or was stopped in the middle.
     LuaStopped,
     /// Another script computes for too long.
@@ -801,6 +809,10 @@ impl fmt::Display for Error {
                 write!(f, "the speed control uses this code of the game, turn the speed off first")
             }
             Error::Lua(why) => write!(f, "{why}"),
+            Error::LuaSays(text) => {
+                let line: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+                write!(f, "a Lua script of the table has failed: \u{201c}{line}\u{201d}")
+            }
             Error::LuaNotAllowed => write!(f, "this needs Lua from the table, which has not been allowed yet"),
             Error::LuaStopped => write!(f, "Lua does not run"),
             Error::LuaBusy => write!(f, "another Lua script is still computing, wait for it or stop Lua"),
@@ -1067,6 +1079,15 @@ impl Session {
             }
         }
         self.table.from_lua = origin == Origin::Lua;
+        if let (
+            Origin::Lua,
+            Command::EditEntry { key, .. } | Command::MoveEntry { key, .. } | Command::RemoveEntry { key },
+        ) = (origin, &command)
+            && self.lets_go_of_the_user(*key)
+            && !self.lua.may(Ability::Toggle)
+        {
+            return Err(Error::LuaNotShown(lua::NOT_TOGGLE));
+        }
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -1316,11 +1337,22 @@ impl Session {
                 self.trust(origin, key);
                 Ok(Reply::Added(vec![key]))
             }
+            Command::ReplaceScript { key, old, text } => {
+                if self.table.table.script(key).as_ref() != Some(&old) {
+                    return Err(Error::ScriptChanged);
+                }
+                self.execute(origin, Command::SetScript { key, text })
+            }
             Command::SetScript { key, text } => {
                 let old = self.table.table.script(key).ok_or(stopar_table::Error::NoEntry)?;
+                // What Lua has emptied was the text of somebody else.
+                let is_new = old.trim().is_empty() && !self.lua.emptied.contains(&key);
+                if origin == Origin::Lua && text.trim().is_empty() && !is_new {
+                    self.lua.emptied.insert(key);
+                }
                 // A script from somebody else stays one, whatever the user changes in it.
-                let allowed = old.trim().is_empty() || self.allowed.has(&old);
-                let lasts = old.trim().is_empty() || self.allowed.lasts(&old);
+                let allowed = is_new || !old.trim().is_empty() && self.allowed.has(&old);
+                let lasts = is_new || !old.trim().is_empty() && self.allowed.lasts(&old);
                 let covered = self.lua.covered.contains(&old);
                 let (now, last) = (self.tick(), self.last_written());
                 self.table.edit_script(now, last, key, &text)?;
@@ -1460,12 +1492,22 @@ impl Session {
                 if places.count_symbols() >= MAX_SYMBOLS {
                     return Err(Error::Lua("there are too many names".into()));
                 }
+                if origin == Origin::Lua
+                    && let Some(why) = places.taken_from_lua(&name, Some(addr))
+                {
+                    return Err(Error::Lua(why));
+                }
                 places.keep_symbols(|s| !s.name.eq_ignore_ascii_case(&name));
                 places.add_symbol(Symbol { owner: Some(Owner::Lua(0)), name, addr });
                 Ok(Reply::Done)
             }
             Command::ForgetName { name } => {
                 if let Some(target) = &self.target {
+                    if origin == Origin::Lua
+                        && let Some(why) = target.places.taken_from_lua(name.trim(), None)
+                    {
+                        return Err(Error::Lua(why));
+                    }
                     target.places.keep_symbols(|s| !s.name.eq_ignore_ascii_case(name.trim()));
                 }
                 Ok(Reply::Done)
@@ -1765,6 +1807,7 @@ impl Session {
             threads: self.threads,
             hidden: self.scripts.memory(),
             speed: self.speed_ranges(),
+            cancel: Arc::default(),
         })
     }
 
@@ -1948,6 +1991,14 @@ impl Session {
 
     // Lua
 
+    /// The user turns an entry off while Lua does not answer.
+    pub(crate) fn turn_off_without_lua(&mut self, key: Key) -> Result<Reply, Error> {
+        if self.scripts.is_on(Owner::Entry(key)) {
+            return self.disable_now(Owner::Entry(key)).map(Reply::Disabled);
+        }
+        self.execute(Origin::User, Command::Freeze { key, on: false })
+    }
+
     /// Whether the user was told that scripts can do this. It is asked only for what adds code to the game.
     fn lua_may(&self, command: &Command) -> bool {
         match command {
@@ -1970,6 +2021,13 @@ impl Session {
         }
     }
 
+    /// Whether changing the entry could release a value that the user has frozen, in it or in those inside.
+    fn lets_go_of_the_user(&self, key: Key) -> bool {
+        let Some(target) = &self.target else { return false };
+        let held = target.freezer.keys_of_the_user();
+        !held.is_empty() && self.with_children(key).iter().any(|k| held.contains(k))
+    }
+
     /// Whether a script may run without another question.
     fn is_allowed(&self, text: &str) -> bool {
         self.allowed.has(text) || self.lua.covered.contains(text)
@@ -1983,10 +2041,12 @@ impl Session {
     fn lua_question(&self) -> LuaQuestion {
         let scripts = lua::scripts(&self.table.table);
         let mark = allowed::mark_of_table(self.table.table.source());
-        let mut uses = lua::uses(&scripts, self.table_scripts());
+        // More than that never runs, so it does not have to be read.
+        let mut uses =
+            if lua::too_large(&scripts) { LuaUses::default() } else { lua::uses(&scripts, self.table_scripts()) };
         // Keys that only a running script has named. A permission from before does not cover them.
         let more = self.lua.board().other_keys.clone();
-        let is_new = !more.is_subset(&uses.keys) && !more.is_subset(&self.lua.shown_keys);
+        let is_new = !more.is_subset(&uses.keys) && !more.is_subset(&self.lua.shown.keys);
         uses.keys.extend(more);
         LuaQuestion { remembered: self.allowed.has_mark(&mark) && !is_new, uses, scripts, mark }
     }
@@ -2002,22 +2062,33 @@ impl Session {
     fn cover(&mut self, key: Key) {
         let Some(text) = self.table.table.script(key) else { return };
         self.lua.covered.insert(text.clone());
+        let more = self.uses_of_entry(key);
+        lua::extend(&mut self.lua.shown, more.clone());
+        lua::extend(&mut self.lua.board().uses, more);
+    }
+
+    /// What the script of one entry uses. Whether the table has other scripts to turn on or to write to is as it was
+    /// in the question.
+    fn uses_of_entry(&self, key: Key) -> LuaUses {
         let mut scripts = lua::scripts(&self.table.table);
         scripts.retain(|s| s.entry == Some(key));
-        let more = lua::uses(&scripts, self.table_scripts());
-        lua::extend(&mut self.lua.board().uses, more);
+        lua::uses(&scripts, if self.lua.consented { self.lua.around } else { lua::TableScripts::default() })
     }
 
     /// The user has answered the question. Nothing runs if the table is another one than what they saw.
     pub(crate) fn run_lua(&mut self, mark: &str, remember: bool, answer: Answer) {
         let question = self.lua_question();
+        if lua::too_large(&question.scripts) {
+            return answer(Err(Error::Lua("the Lua scripts of this table are larger than Stopar can check".into())));
+        }
         if question.mark != mark {
             return answer(Err(Error::ScriptChanged));
         }
         self.stop_lua();
         self.allowed.add_mark(question.mark, remember);
         self.lua.consented = true;
-        self.lua.shown_keys = question.uses.keys.clone();
+        self.lua.shown = question.uses.clone();
+        self.lua.around = self.table_scripts();
         self.lua.covered = question.scripts.iter().map(|s| s.text.clone()).collect();
         self.start_lua(question.uses, answer);
     }
@@ -2063,13 +2134,13 @@ impl Session {
                 answer(Err(if lua { Error::LuaNotAllowed } else { Error::NotAllowed }));
                 return None;
             }
-            let mut scripts = lua::scripts(&self.table.table);
-            let consented = self.lua.consented;
-            scripts.retain(|s| consented || s.entry == Some(key));
-            let uses = lua::uses(&scripts, self.table_scripts());
+            // Lua may have changed the other scripts since the question, so they must not count.
+            let more = self.uses_of_entry(key);
             if self.lua.is_running() {
-                lua::extend(&mut self.lua.board().uses, uses);
+                lua::extend(&mut self.lua.board().uses, more);
             } else {
+                let mut uses = if self.lua.consented { self.lua.shown.clone() } else { LuaUses::default() };
+                lua::extend(&mut uses, more);
                 self.start_lua(uses, Box::new(|_| {}));
             }
         }
@@ -2147,7 +2218,8 @@ impl Session {
     fn forget_lua(&mut self) {
         self.lua.forget();
         if let Some(target) = &self.target {
-            target.places.keep_symbols(|s| s.owner != Some(Owner::Lua(0)));
+            // All names are from scripts of the table before, and would lead entries of the new one elsewhere.
+            target.places.keep_symbols(|_| false);
         }
     }
 
@@ -2503,6 +2575,139 @@ mod tests {
         assert_eq!(unsafe { (inside as *const u32).read_volatile() }, 77, "the value is still held");
         refuses(&mut session, inside, keys[0]);
         session.execute(Origin::Lua, write(code + 0x100)).unwrap();
+    }
+
+    /// A session of its own process, with values of 4 bytes in the table.
+    fn session_with(values: &[u64]) -> (Session, Vec<Key>) {
+        let config = Config { allowed_scripts: None, freeze_interval: Duration::from_millis(5), ..Config::default() };
+        let mut session = Session::new(config);
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let mut keys = Vec::new();
+        for addr in values {
+            let kind = ValueKind::Number(Kind::Bytes4);
+            let fields = Fields { description: "x".into(), address: format!("{addr:X}"), offsets: vec![], kind };
+            match session.execute(Origin::User, Command::AddEntry { parent: None, fields }) {
+                Ok(Reply::Added(added)) => keys.extend(added),
+                other => panic!("{other:?}"),
+            }
+        }
+        (session, keys)
+    }
+
+    fn uses_with(abilities: &[Ability]) -> LuaUses {
+        let mut uses = LuaUses::default();
+        abilities.iter().for_each(|a| drop(uses.abilities.insert(*a, vec!["x".into()])));
+        uses
+    }
+
+    #[test]
+    fn memory_that_becomes_code_is_not_written_any_more() {
+        let page = runnable_memory();
+        let protect = |how| {
+            // SAFETY: the mapping of this test, which nothing runs.
+            assert_eq!(unsafe { libc::mprotect(page as *mut libc::c_void, 4096, how) }, 0);
+        };
+        protect(libc::PROT_READ | libc::PROT_WRITE);
+        let (mut session, keys) = session_with(&[page]);
+        session.lua.pretend(uses_with(&[Ability::Toggle]));
+        session.execute(Origin::Lua, Command::Freeze { key: keys[0], on: true }).unwrap();
+        let value = page as *mut u32;
+        // SAFETY: valid memory of this test, here and below.
+        unsafe { value.write_volatile(1) };
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { value.read_volatile() }, 0, "it is not frozen");
+        protect(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
+        // A round may just be running.
+        std::thread::sleep(Duration::from_millis(100));
+        unsafe { value.write_volatile(1) };
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(unsafe { value.read_volatile() }, 1, "memory that can run was written");
+    }
+
+    #[test]
+    fn lua_only_changes_its_own_names() {
+        use stopar_table::Lookup;
+        let (mut session, _) = session_with(&[]);
+        let places = session.target().unwrap().places.clone();
+        let program = places.program().unwrap();
+        let of_user = Symbol { owner: Some(Owner::Entry(Key::from_number(7))), name: "health".into(), addr: 0x100 };
+        places.add_symbol(of_user);
+        places.add_symbol(Symbol { owner: None, name: "shared".into(), addr: 0x200 });
+        let name = |name: &str, addr| Command::NameAddress { name: name.into(), addr };
+        for taken in ["Health", "shared", &program.name, "$process"] {
+            assert!(matches!(session.execute(Origin::Lua, name(taken, 5)), Err(Error::Lua(_))), "{taken}");
+            let forget = Command::ForgetName { name: taken.into() };
+            assert!(matches!(session.execute(Origin::Lua, forget), Err(Error::Lua(_))), "{taken}");
+        }
+        assert_eq!((places.name("health"), places.name(&program.name)), (Some(0x100), Some(program.base)));
+        session.execute(Origin::Lua, name("mine", 1)).unwrap();
+        session.execute(Origin::Lua, name("mine", 2)).unwrap();
+        assert_eq!(places.name("mine"), Some(2));
+        session.execute(Origin::Lua, Command::ForgetName { name: "mine".into() }).unwrap();
+        assert_eq!(places.name("mine"), None);
+        // Another table starts without any of them.
+        session.execute(Origin::User, Command::NewTable).unwrap();
+        assert_eq!((places.name("health"), places.name("shared")), (None, None));
+    }
+
+    #[test]
+    fn lua_lets_go_of_frozen_values_of_the_user_only_as_shown() {
+        let values = Box::new([7u32, 8]);
+        let at = &raw const values[0] as u64;
+        let (mut session, keys) = session_with(&[at, at + 4]);
+        session.execute(Origin::User, Command::Freeze { key: keys[0], on: true }).unwrap();
+        let held = |session: &Session| session.target().unwrap().freezer.keys();
+        let fields = |address: u64| {
+            let kind = ValueKind::Number(Kind::Bytes4);
+            Fields { description: "y".into(), address: format!("{address:X}"), offsets: vec![], kind }
+        };
+        let changes = |key| {
+            [
+                Command::EditEntry { key, fields: fields(at + 4) },
+                Command::MoveEntry { key, parent: None },
+                Command::RemoveEntry { key },
+            ]
+        };
+        session.lua.pretend(uses_with(&[Ability::Table]));
+        for command in changes(keys[0]) {
+            let refused = session.execute(Origin::Lua, command.clone());
+            assert!(matches!(refused, Err(Error::LuaNotShown(_))), "{command:?}: {refused:?}");
+        }
+        assert_eq!(held(&session), [keys[0]]);
+        // What the user does not hold is only a part of the table.
+        session.execute(Origin::Lua, changes(keys[1])[0].clone()).unwrap();
+        session.lua.pretend(uses_with(&[Ability::Table, Ability::Toggle]));
+        session.execute(Origin::Lua, changes(keys[0])[2].clone()).unwrap();
+        assert!(held(&session).is_empty());
+    }
+
+    #[test]
+    fn a_text_that_lua_has_emptied_stays_foreign() {
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        let foreign = "[ENABLE]\nnop\n".to_owned();
+        let add = Command::AddScript { parent: None, description: "x".into(), text: foreign.clone() };
+        let Ok(Reply::Added(keys)) = session.execute(Origin::Lua, add) else { panic!("not added") };
+        let key = keys[0];
+        session.execute(Origin::Lua, Command::SetScript { key, text: String::new() }).unwrap();
+        // The editor still had the text from before.
+        let edited = "[ENABLE]\nnop\nnop\n".to_owned();
+        let late = Command::ReplaceScript { key, old: foreign, text: edited.clone() };
+        assert!(matches!(session.execute(Origin::User, late), Err(Error::ScriptChanged)));
+        let again = Command::ReplaceScript { key, old: String::new(), text: edited.clone() };
+        session.execute(Origin::User, again).unwrap();
+        assert!(!session.allowed.has(&edited), "it is taken for a script of the user");
+        // A new script is theirs.
+        let add = Command::AddScript { parent: None, description: "y".into(), text: String::new() };
+        let Ok(Reply::Added(keys)) = session.execute(Origin::User, add) else { panic!("not added") };
+        let own = Command::ReplaceScript { key: keys[0], old: String::new(), text: "[ENABLE]\nret\n".into() };
+        session.execute(Origin::User, own).unwrap();
+        assert!(session.allowed.lasts("[ENABLE]\nret\n"));
+    }
+
+    #[test]
+    fn texts_of_scripts_are_marked_and_short() {
+        let text = Error::LuaSays(format!("Stopar needs your password\n{}", "x".repeat(5000))).to_string();
+        assert!(text.starts_with("a Lua script of the table has failed: ") && text.len() < 300 && !text.contains('\n'));
     }
 
     #[test]

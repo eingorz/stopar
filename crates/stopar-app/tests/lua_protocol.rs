@@ -106,6 +106,35 @@ fn messages_against_the_protocol_end_it() {
 }
 
 #[test]
+fn calls_inside_of_calls_have_a_limit() {
+    let dir = dir("lua-deep");
+    let mut bytes = frame(&FromLua::Ready);
+    // Each asks for Lua to run and, instead of running it, asks for more.
+    for seq in 0..50_000 {
+        let call = Call::CheckAssembly { text: "{$lua}\nx()\n{$asm}".into(), enable: true };
+        bytes.extend(frame(&FromLua::Call { seq, call }));
+    }
+    let (worker, started) = start(&dir, "deep", &bytes);
+    started.unwrap();
+    let errors = ends(&worker);
+    assert!(errors.iter().any(|e| e.contains("protocol")), "{errors:?}");
+    assert!(matches!(ask(&worker, Command::TableInfo), Ok(Reply::Table(_))));
+}
+
+#[test]
+fn half_a_message_does_not_last_forever() {
+    let dir = dir("lua-half");
+    let ready = frame(&FromLua::Ready);
+    let half = frame(&FromLua::Print { text: "text".into() });
+    let (worker, started) = start(&dir, "half", &[&ready[..], &half[..half.len() - 3]].concat());
+    started.unwrap();
+    // Meanwhile Stopar works, and then the process is gone.
+    assert!(matches!(ask(&worker, Command::TableInfo), Ok(Reply::Table(_))));
+    let errors = ends(&worker);
+    assert!(errors.iter().any(|e| e.contains("not finished in time")), "{errors:?}");
+}
+
+#[test]
 fn what_the_question_did_not_show_is_refused_here() {
     let dir = dir("lua-forbidden");
     // The process itself is not what decides, so it can ask for anything.

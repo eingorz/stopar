@@ -14,6 +14,17 @@ local G = _G
 -- Errors are texts with a place, as those of Lua itself.
 local function fail(text) error(native.where() .. text, 0) end
 
+-- Lua calls `__gc` whenever it likes and without any limit of time, so there is none.
+do
+  local raw = setmetatable
+  function G.setmetatable(object, meta)
+    if type(meta) == "table" and rawget(meta, "__gc") ~= nil then fail("__gc does not work here") end
+    local ok, result = pcall(raw, object, meta)
+    if not ok then fail((result:gsub("^%[Stopar%]:%d+: ", ""))) end
+    return result
+  end
+end
+
 -- Only text can be loaded: bytecode could break Lua itself.
 do
   local raw = load

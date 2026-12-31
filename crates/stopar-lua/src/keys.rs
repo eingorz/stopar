@@ -1,5 +1,7 @@
 //! Keys as Windows numbers them, which is how scripts name them.
 
+use std::{collections::HashMap, sync::LazyLock};
+
 /// Number, the name in Lua without `VK_`, and the name for people.
 const NAMED: [(u8, &str, &str); 63] = [
     (1, "LBUTTON", "Left button"),
@@ -79,7 +81,8 @@ pub fn all() -> impl Iterator<Item = (String, u8)> {
 
 /// The key with this name in Lua.
 pub fn number(name: &str) -> Option<u8> {
-    name.starts_with("VK_").then(|| all().find(|(n, _)| n == name).map(|(_, number)| number))?
+    static NUMBERS: LazyLock<HashMap<String, u8>> = LazyLock::new(|| all().collect());
+    NUMBERS.get(name).copied()
 }
 
 /// What people call the key.

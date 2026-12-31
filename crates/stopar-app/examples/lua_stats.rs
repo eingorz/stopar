@@ -12,7 +12,10 @@ use stopar_app::{
     lua_tokens,
 };
 use stopar_asm::Piece;
-use stopar_lua::names::{self, Known, Missing};
+use stopar_lua::{
+    names::{self, Known, Missing},
+    source::is_alias,
+};
 
 /// What Lua itself has.
 const LUA: &str = "assert collectgarbage error getmetatable ipairs load loadstring next pairs pcall print rawequal rawget \
@@ -74,7 +77,9 @@ fn needs(scripts: &[String], table: &[String], writing: &mut bool) -> (BTreeMap<
             }
             // Parameters, locals, loop variables, functions and assignments.
             let list = before == "," || before == "local" || before == "for" || before == "function";
-            if after == "=" && part(i + 2) != "=" || list || before == "(" && !is_call {
+            if (after == "=" && part(i + 2) != "=" || list) && !(before == "local" && is_alias(script, &tokens, i))
+                || before == "(" && !is_call
+            {
                 defined.insert(name.to_owned());
             }
             if !counts {

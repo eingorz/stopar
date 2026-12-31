@@ -288,9 +288,25 @@ impl Main {
         if text == self.script.saved {
             return;
         }
-        self.script.saved = text.clone();
-        self.run(Command::SetScript { key, text }, window, cx, move |this, _, window, cx| {
-            this.read_script(key, window, cx);
+        let old = std::mem::replace(&mut self.script.saved, text.clone());
+        let command = Command::ReplaceScript { key, old, text };
+        self.attempt(command, window, cx, move |this, reply, window, cx| match reply {
+            Ok(_) => this.read_script(key, window, cx),
+            Err(Error::ScriptChanged) => this.script_changed_elsewhere(key, window, cx),
+            Err(e) => this.fail(&e, cx),
+        });
+    }
+
+    /// Lua has changed the text that is being edited. What the user wrote stays in the editor and is only put into the
+    /// table with the next key, when they know.
+    fn script_changed_elsewhere(&mut self, key: Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.attempt(Command::Script { key }, window, cx, move |this, reply, _, cx| {
+            if let Ok(Reply::Script(info)) = reply
+                && this.script.key == Some(key)
+            {
+                this.script.saved = info.text.clone();
+                this.warn("Lua has changed this script meanwhile. Your text is still here, the next key replaces the other one.", cx);
+            }
         });
     }
 

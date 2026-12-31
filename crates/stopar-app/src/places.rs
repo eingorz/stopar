@@ -113,6 +113,21 @@ impl Places {
         symbols.iter().rev().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.addr)
     }
 
+    /// Why Lua cannot use the name for an address of its own: it belongs to a module, or to a script that the user has
+    /// turned on. Entries of the table and frozen values may count on it.
+    pub fn taken_from_lua(&self, name: &str, addr: Option<u64>) -> Option<String> {
+        let ours = |s: &Symbol| matches!(s.owner, Some(Owner::Lua(_)));
+        let symbols = self.symbols.read().unwrap();
+        // The same name for the same address changes nothing, for example after `globalalloc`.
+        let other = |s: &Symbol| !ours(s) && Some(s.addr) != addr;
+        if symbols.iter().any(|s| s.name.eq_ignore_ascii_case(name) && other(s)) {
+            return Some(format!("{name} is a name of a script in the table, Lua cannot change it"));
+        }
+        let known = self.known.read().unwrap();
+        let module = known.iter().any(|k| k.module.name.eq_ignore_ascii_case(name));
+        (module || name.eq_ignore_ascii_case("$process")).then(|| format!("{name} is a module, Lua cannot change it"))
+    }
+
     /// The name a script gave to the address.
     pub fn symbol_at(&self, addr: u64) -> Option<String> {
         let symbols = self.symbols.read().unwrap();

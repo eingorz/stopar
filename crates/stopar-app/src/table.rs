@@ -163,7 +163,10 @@ impl OpenTable {
         {
             return reasons.clone();
         }
-        let scripts = lua::scripts(&self.table);
+        let mut scripts = lua::scripts(&self.table);
+        if lua::too_large(&scripts) {
+            scripts.clear();
+        }
         let defined = lua::defined(&scripts);
         let one = |s: &lua::LuaText| Some((s.entry?, lua::reason(s, &defined)?));
         let reasons: Reasons = Arc::new(scripts.iter().filter_map(one).collect());

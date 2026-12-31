@@ -292,8 +292,16 @@ fn dangerous_parts_of_lua_are_missing() {
         // The start of bytecode, whatever mode the script asks for.
         ("print(load('\\27Lua', 'x', 'b'))", "nil\tattempt to load a binary chunk (mode is 't')"),
         ("print(load(function() return nil end, 'x', 'b') ~= nil)", "true"),
-        ("print(getmetatable(_G), pcall(setmetatable, _G, {}))", "false\tfalse\tcannot change a protected metatable"),
+        (
+            "print(getmetatable(_G), pcall(setmetatable, _G, {}))",
+            "false\tfalse\tTable script:1: cannot change a protected metatable",
+        ),
         ("print(getmetatable(getAddressList()))", "false"),
+        ("print(pcall(setmetatable, {}, { __gc = function() end }))", "false\tTable script:1: __gc does not work here"),
+        (
+            "local m = {} setmetatable({}, m) m.__gc = function() print('collected') end m = nil collectgarbage() print(1)",
+            "1",
+        ),
     ];
     for (text, expected) in checks {
         assert_eq!(host.prints(text), expected, "{text}");

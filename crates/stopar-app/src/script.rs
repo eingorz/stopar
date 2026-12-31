@@ -16,7 +16,7 @@ use std::{
     ops::Range,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -49,6 +49,8 @@ pub(crate) struct View {
     pub hidden: Vec<Range<u64>>,
     /// Code that the speed control has replaced.
     pub speed: Vec<Range<u64>>,
+    /// Set when nobody waits for the result any more, for example after Lua was stopped.
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl View {
@@ -100,7 +102,7 @@ impl View {
         let search = || {
             let mut buffer = Vec::new();
             while let Some((block, end)) = blocks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                if found.lock().unwrap().len() >= most {
+                if found.lock().unwrap().len() >= most || self.is_cancelled() {
                     return;
                 }
                 // A match may cross into the next block, but starts in this one.
@@ -109,7 +111,13 @@ impl View {
                 let got = self.memory.read_partial(block.start, &mut buffer);
                 let bytes = &buffer[..got];
                 let mut hits = Vec::new();
+                let mut tried = 0u32;
                 let mut check = |start: usize| {
+                    // One block can take long when a long pattern almost fits everywhere.
+                    tried = tried.wrapping_add(1);
+                    if tried.is_multiple_of(4096) && self.is_cancelled() {
+                        return false;
+                    }
                     let window = bytes.get(start..start + pattern.len());
                     let fits = window.is_some_and(|w| w.iter().zip(pattern).all(|(b, (p, mask))| b & mask == *p));
                     if fits && (start as u64) < block.end - block.start {
@@ -140,9 +148,16 @@ impl View {
             }
             search();
         });
+        if self.is_cancelled() {
+            return Err("the search was stopped".into());
+        }
         let mut found = found.into_inner().unwrap();
         found.sort_unstable();
         Ok(found)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
     }
 
     fn mapping(&self, addr: u64) -> Option<&Mapping> {
@@ -431,6 +446,12 @@ impl Scripts {
         let mut changes = Vec::new();
         let fresh: Vec<Range<u64>> = blocks.iter().map(|(r, _)| r.clone()).collect();
         let from_lua = matches!(job.key, Owner::Lua(_));
+        if from_lua
+            && let Some(why) =
+                linked.registered.iter().find_map(|(name, at)| view.places.taken_from_lua(name, Some(*at)))
+        {
+            return Err(Failed::Problems(vec![Problem { line: 1, text: why }]));
+        }
         if from_lua {
             self.take_over(&linked.chunks, &view.places, client)?;
         }
@@ -620,7 +641,30 @@ mod tests {
             threads: 4,
             hidden: Vec::new(),
             speed: Vec::new(),
+            cancel: Arc::default(),
         }
+    }
+
+    #[test]
+    fn a_search_can_be_stopped_inside_of_one_block() {
+        // Everything almost fits, so each place costs thousands of comparisons.
+        let data = vec![0u8; 3 << 20];
+        let start = (data.as_ptr() as u64).next_multiple_of(PAGE);
+        let memory = Arc::new(Memory::open(std::process::id() as i32).unwrap());
+        let places = Arc::new(Places::new(memory.clone(), Bits::B64, &[], ""));
+        let view = View { threads: 1, ..view(&memory, &places, start..start + (2 << 20)) };
+        let mut pattern: Pattern = vec![(0, 0xf0); 4095];
+        pattern.push((1, 0x0f));
+        let cancel = view.cancel.clone();
+        let stop = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel.store(true, Ordering::Relaxed);
+            Instant::now()
+        });
+        let result = view.find(&Area::Everywhere, &pattern, usize::MAX);
+        let ended = Instant::now();
+        let stopped = stop.join().unwrap();
+        assert!(result.is_err() && ended.saturating_duration_since(stopped) < Duration::from_millis(500));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use stopar_table::{AddressError, Key, ValueKind, resolve};
-use stopar_target::{Memory, maps};
+use stopar_target::{Mapping, Memory, maps};
 
 /// How to get to an address: the entry and its parents, the outermost one first.
 pub(crate) type Path = Vec<(String, Vec<String>)>;
@@ -62,16 +62,26 @@ fn merge(kind: ValueKind, value: &[u8], now: &[u8]) -> Vec<u8> {
 }
 
 impl Shared {
-    fn hold(&self, f: &mut Frozen) {
+    /// `maps` are of this round.
+    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>) {
         let Ok(addr) = follow(&f.path, &self.places) else { return };
+        // For a script it is decided each time, because memory at the same address can become code later.
+        if f.strict {
+            let is_code = maps.is_none_or(|maps| holds_code(maps, addr, f.bytes.len(), true));
+            match is_code {
+                false => self.write(f, addr),
+                // Lua may keep values in memory of a script while it is on.
+                true if f.in_scripts => {
+                    self.places.in_script_memory(addr, f.bytes.len(), || self.write(f, addr));
+                }
+                true => {}
+            }
+            return;
+        }
         // A pointer may lead elsewhere each time, also into code, which must not be overwritten.
         if f.checked != Some(addr) {
             let maps = maps::read(self.memory.pid());
-            if maps.map_or(true, |maps| holds_code(&maps, addr, f.bytes.len(), f.strict)) {
-                // Lua may keep values in memory of a script while it is on. That is asked each time.
-                if f.in_scripts {
-                    self.places.in_script_memory(addr, f.bytes.len(), || self.write(f, addr));
-                }
+            if maps.map_or(true, |maps| holds_code(&maps, addr, f.bytes.len(), false)) {
                 return;
             }
             f.checked = Some(addr);
@@ -97,7 +107,9 @@ impl Shared {
                 state = self.wake.wait(state).unwrap();
                 continue;
             }
-            state.frozen.iter_mut().for_each(|f| self.hold(f));
+            let strict = state.frozen.iter().any(|f| f.strict);
+            let maps = strict.then(|| maps::read(self.memory.pid()).ok()).flatten();
+            state.frozen.iter_mut().for_each(|f| self.hold(f, maps.as_deref()));
             let interval = state.interval;
             state = self.wake.wait_timeout(state, interval).unwrap().0;
         }
@@ -134,6 +146,11 @@ impl Freezer {
         let before = state.frozen.len();
         state.frozen.retain(|f| f.key != key);
         state.frozen.len() != before
+    }
+
+    /// Entries that the user has frozen, not a script.
+    pub fn keys_of_the_user(&self) -> Vec<Key> {
+        self.state().frozen.iter().filter(|f| !f.strict).map(|f| f.key).collect()
     }
 
     /// Lets go of everything that scripts have frozen.

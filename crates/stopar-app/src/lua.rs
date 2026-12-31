@@ -14,7 +14,11 @@ use std::{
     fmt::Write as _,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard, mpsc::Sender},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     time::Instant,
 };
 use stopar_asm::Piece;
@@ -26,8 +30,15 @@ use stopar_lua::{
 };
 use stopar_table::{EntryKind, Key, Table};
 
+pub(crate) const NOT_TOGGLE: &str = "the question before the scripts did not say that they turn entries on and off";
+/// Most entries a script can wait for.
+pub(crate) const MAX_WATCHED: usize = 1000;
 /// Lines of the output that are kept.
 const MAX_LINES: usize = 1000;
+/// Most Lua in one table.
+const MAX_LUA: usize = 4 << 20;
+/// Most names of scripts in the question.
+const MAX_NAMED: usize = 20;
 /// Messages for the user that can wait at once.
 const MAX_MESSAGES: usize = 8;
 
@@ -293,12 +304,16 @@ struct Ending {
 
 /// Ends the process whenever it is asked to, also before it has started.
 #[derive(Clone, Default)]
-pub(crate) struct Switch(Arc<Mutex<Ending>>);
+pub(crate) struct Switch {
+    ending: Arc<Mutex<Ending>>,
+    /// Searches for the script end as well.
+    pub cancel: Arc<AtomicBool>,
+}
 
 impl Switch {
     /// Returns whether the process may go on.
     pub fn arm(&self, killer: Killer) -> bool {
-        let mut ending = self.0.lock().unwrap();
+        let mut ending = self.ending.lock().unwrap();
         if ending.stopped {
             killer.kill();
         }
@@ -307,7 +322,8 @@ impl Switch {
     }
 
     fn stop(&self) {
-        let mut ending = self.0.lock().unwrap();
+        self.cancel.store(true, Ordering::Relaxed);
+        let mut ending = self.ending.lock().unwrap();
         ending.stopped = true;
         if let Some(killer) = &ending.killer {
             killer.kill();
@@ -336,8 +352,12 @@ pub(crate) struct Lua {
     pub covered: HashSet<String>,
     /// Lua has set the speed last, so it does not stay without it.
     pub speed: bool,
-    /// Keys in the last question that the user has allowed.
-    pub shown_keys: BTreeSet<u8>,
+    /// What the user has allowed: the last question, and what they have changed in the scripts themselves since.
+    pub shown: Uses,
+    /// Scripts of the table at that time.
+    pub around: TableScripts,
+    /// Scripts whose text Lua has emptied. What is written there next is not trusted like a new script.
+    pub emptied: HashSet<Key>,
     opener: PathBuf,
     keyboard: SharedKeyboard,
 }
@@ -384,7 +404,9 @@ impl Lua {
         self.board = Arc::default();
         self.consented = false;
         self.covered.clear();
-        self.shown_keys.clear();
+        self.shown = Uses::default();
+        self.around = TableScripts::default();
+        self.emptied.clear();
     }
 
     pub fn push(&self, request: Request) {
@@ -466,24 +488,27 @@ pub(crate) fn scripts(table: &Table) -> Vec<LuaText> {
     let own = table.lua().map(|text| LuaText { entry: None, name: "Table script".into(), text });
     let entries =
         table.entries().iter().filter(|e| e.kind == EntryKind::Script { lua: true }).filter_map(|e| {
-            Some(LuaText { entry: Some(e.key), name: e.description.clone(), text: table.script(e.key)? })
+            Some(LuaText { entry: Some(e.key), name: e.description.clone(), text: table.script_of(e)? })
         });
     own.into_iter().chain(entries).collect()
 }
 
+/// Whether there is more Lua than Stopar looks through. The largest known table has less than a tenth of it.
+pub(crate) fn too_large(scripts: &[LuaText]) -> bool {
+    scripts.iter().map(|s| s.text.len()).sum::<usize>() > MAX_LUA
+}
+
 /// Lua in a script of Auto Assembler, with the lines it starts on.
 fn parts(script: &str) -> Vec<(usize, String)> {
-    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut out: BTreeSet<(usize, String)> = BTreeSet::new();
     for enable in [true, false] {
         for piece in stopar_asm::pieces(script, enable) {
-            if let Piece::Block { line, code } | Piece::Call { line, code } = piece
-                && !out.iter().any(|(l, c)| (*l, c) == (line, &code))
-            {
-                out.push((line, code));
+            if let Piece::Block { line, code } | Piece::Call { line, code } = piece {
+                out.insert((line, code));
             }
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// Names the scripts define themselves. All of them share one Lua.
@@ -522,7 +547,7 @@ impl TableScripts {
         for entry in table.entries().iter().filter(|e| matches!(e.kind, EntryKind::Script { .. })) {
             out.any = true;
             // Also in a comment or in a part that Lua makes: rather one warning too many.
-            let text = table.script(entry.key).unwrap_or_default().to_ascii_lowercase();
+            let text = table.script_of(entry).unwrap_or_default().to_ascii_lowercase();
             out.memory |= text.contains("alloc") || stopar_table::contains_lua(&text);
         }
         out
@@ -533,30 +558,17 @@ impl TableScripts {
 pub(crate) fn uses(scripts: &[LuaText], table: TableScripts) -> Uses {
     let defined = defined(scripts);
     let mut all = Uses::default();
+    let mut unnamed = 0;
     for script in scripts {
-        let one = uses_of(script, &defined);
-        for (ability, names) in one.abilities {
-            let known = all.abilities.entry(ability).or_default();
-            names.into_iter().for_each(|name| {
-                if !known.contains(&name) {
-                    known.push(name);
-                }
-            });
-        }
-        one.hidden.into_iter().filter(|n| !all.hidden.contains(n)).collect::<Vec<_>>().into_iter().for_each(|n| {
-            all.hidden.push(n);
-        });
-        all.keys.extend(one.keys);
-        all.other_keys |= one.other_keys;
-        for missing in one.missing {
-            if !all.missing.iter().any(|(name, ..)| *name == missing.0) {
-                all.missing.push(missing);
-            }
-        }
+        all.merge(uses_of(script, &defined));
         // The rest of such an entry is Auto Assembler, and Lua can write any part of it.
         if script.entry.is_some() {
-            all.abilities.entry(Ability::Code).or_default().push(format!("“{}”", script.name));
+            let code = all.abilities.entry(Ability::Code).or_default();
+            if code.len() < MAX_NAMED { code.push(format!("“{}”", script.name)) } else { unnamed += 1 }
         }
+    }
+    if unnamed > 0 {
+        all.abilities.entry(Ability::Code).or_default().push(format!("{unnamed} more scripts"));
     }
     // Turning a script on adds its code, and writing to its memory can change it.
     for (possible, through) in
@@ -576,12 +588,9 @@ pub(crate) fn uses(scripts: &[LuaText], table: TableScripts) -> Uses {
 
 /// Adds what other scripts use.
 pub(crate) fn extend(uses: &mut Uses, more: Uses) {
-    for (ability, names) in more.abilities {
-        uses.abilities.entry(ability).or_default().extend(names);
-    }
-    uses.hidden.extend(more.hidden);
-    uses.keys.extend(more.keys);
-    uses.other_keys |= more.other_keys;
+    let missing = std::mem::take(&mut uses.missing);
+    uses.merge(more);
+    uses.missing = missing;
 }
 
 /// Why an entry with Lua cannot be used: the first function that does not exist here.
@@ -619,8 +628,10 @@ impl Pace {
     pub fn worked(&mut self, time: std::time::Duration) {
         self.debt += time;
         if self.debt >= Self::STEP {
+            // A long command is paid for in parts, so that a request of the user does not wait for all of it.
+            let begin = Instant::now();
             std::thread::sleep(self.debt.min(Self::STEP * 10));
-            self.debt = Default::default();
+            self.debt = self.debt.saturating_sub(begin.elapsed());
         }
     }
 
@@ -683,6 +694,57 @@ mod tests {
         assert_eq!(reason(&entry, &HashSet::new()).as_deref(), Some("Needs createForm, not supported"));
         let own = script(false, "function createForm() end");
         assert_eq!(reason(&entry, &defined(&[own])), None);
+    }
+
+    #[test]
+    fn long_commands_are_paid_for() {
+        let mut pace = Pace::default();
+        let begin = Instant::now();
+        pace.worked(std::time::Duration::from_millis(120));
+        assert!(begin.elapsed().as_millis() < 100 && !pace.debt.is_zero(), "it slept for all of it at once");
+        // Each of the next, short ones pays a part.
+        (0..20).for_each(|_| pace.worked(std::time::Duration::from_micros(1)));
+        assert!(begin.elapsed().as_millis() >= 115, "{:?}", begin.elapsed());
+        assert!(pace.debt < Pace::STEP);
+    }
+
+    #[test]
+    fn work_before_the_question_grows_with_the_table() {
+        let time = |entries: usize| {
+            // Different names of functions that do not exist, and different blocks.
+            let text = |i: usize| {
+                format!(
+                    "[ENABLE]\n{{$lua}}\nmono_{i}() x.vAlUe = isKeyPressed({i}) local a{i} = 1\n{{$asm}}\n[DISABLE]\n"
+                )
+            };
+            let entry = |i| {
+                let script = text(i);
+                format!(
+                    "<CheatEntry><ID>{i}</ID><Description>\"{i}\"</Description><VariableType>Auto Assembler Script</VariableType><AssemblerScript>{script}</AssemblerScript></CheatEntry>"
+                )
+            };
+            let all: String = (0..entries).map(entry).collect();
+            let table =
+                Table::parse(format!("<CheatTable><CheatEntries>{all}</CheatEntries></CheatTable>").into_bytes())
+                    .unwrap();
+            let begin = Instant::now();
+            let scripts = scripts(&table);
+            let found = uses(&scripts, TableScripts::of(&table));
+            assert!(
+                scripts.len() == entries && found.missing.len() <= 200 && found.abilities[&Ability::Code].len() <= 30
+            );
+            begin.elapsed().as_secs_f64()
+        };
+        time(500);
+        let (small, large) = (time(1_500), time(12_000));
+        assert!(large < small * 24. + 0.05, "{small} s and {large} s for eight times more");
+    }
+
+    #[test]
+    fn too_much_lua_is_refused() {
+        let one = script(false, &"x = 1 ".repeat(1 << 20));
+        assert!(too_large(std::slice::from_ref(&one)));
+        assert!(!too_large(&[script(false, "x = 1")]));
     }
 
     #[test]
