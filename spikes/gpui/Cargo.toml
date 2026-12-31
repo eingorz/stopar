@@ -1,0 +1,20 @@
+[package]
+name = "stopar-gpui-spike"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+# In-process ovládání a screenshoty (viz README). Jen pro vývoj.
+driver = ["gpui-kit/driver"]
+
+[dependencies]
+gpui-kit = "=1.2.0"
+
+# Samostatný workspace, aby spike nezasahoval do budoucích crates.
+[workspace]
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
