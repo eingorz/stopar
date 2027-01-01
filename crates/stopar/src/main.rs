@@ -25,6 +25,7 @@ mod script;
 mod sound;
 mod speed;
 mod start;
+mod strip;
 mod table;
 mod theme;
 mod title;

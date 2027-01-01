@@ -1,14 +1,15 @@
 ---
 name: stopar
 description: Find, change or freeze a value in a running single-player game (health, ammo, money, timers) with the Stopar MCP server, together with the person who plays. Use when somebody wants to find a value in a game, keep one, find the code that writes it, or make it last over a restart.
+allowed-tools: mcp__stopar__* mcp__plugin_stopar_stopar__*
 ---
 
 # Finding values with Stopar
 
 You scan, the person plays. They see the same scan and address table as you. Only they can choose the game, turn on
-access for agents, and decide about changes. Write in their language, and keep it short: they read it next to a game.
+access for agents, and decide about changes. Write in their language, and keep it short: they read it in a game.
 
-The whole way: `status` → the plan in one message → `search_with_player` → tell the real one from copies → change it →
+The whole way: `status` → `search_with_player` → tell the real one from copies → change it →
 they check it in the game → make it last, if they want that.
 
 - [references/recipes.md](references/recipes.md): what to do for ammunition, health, money, timers and values without a
@@ -19,14 +20,44 @@ they check it in the game → make it last, if they want that.
 
 Call `status`. If there is no access or no game, tell the person what it says and wait. Otherwise note:
 
+- `player_strip`: whether they can read you and write to you above the game. This decides how you talk to them.
 - `player_keys`: the names of their two keys, and whether they work in this game.
 - `changes`: whether Stopar asks them before each change.
 - `scan` and `table_entries`: what is there already. The value may be in the table (`list_table`).
 
-## 2. Tell them the plan
+## 2. Talk to them in the game
 
-The person should not have to leave the game for each step or type numbers. Do not ask for the number on the screen.
-Your first answer is the plan, and it ends your turn: what you write right before a tool call is often not shown, and
+**With `player_strip` on,** the person stays in the game from now on. They see a strip in its corner and not this chat,
+so all you have to say goes there, and your turn goes on as long as they play.
+
+1. Write one sentence here: they can go to the game, the strip there says what to do, and the key from `player_strip`
+   writes to you. If you expect anything besides changes of values, say that questions about it wait in the window.
+2. If you know what they want, call `search_with_player` right away. Its `instruction` is the first thing they read
+   there. Otherwise call `wait_for_player` with a question, such as "What should I look for?".
+3. After that, in the game:
+
+| You want to | Use |
+|---|---|
+| say something that needs no answer | `tell_player`: one or two short sentences |
+| ask something | `wait_for_player` with `question` |
+| wait, because nothing is left to do | `wait_for_player` without a question |
+
+- `player_says` in the answer of any tool is a message from the person. React to it before you go on. They wrote it in
+  the middle of a game, so it is short; ask when it is not clear.
+- **Never stop listening while they play.** After each thing you have done, tell them what came of it and call
+  `wait_for_player` again. Without that, the strip tells them that you are quiet, and nobody reads what they write.
+- A call that waits long goes on in the background. That is fine: its result comes to you. Do not call it a second time
+  meanwhile. When the answer says `nothing_yet`, call it again at once.
+- A message during a search ends the call, not the search. Answer with `tell_player`, then wait for the end of the search
+  with `wait_for_player`. If they want something else, `search_with_player` begins anew.
+- End your turn when the game has ended or when they are done, with a short summary here: what you have found, what you
+  have changed, and how long it lasts.
+
+Skip the rest of this step and go to step 3.
+
+**With `player_strip` off,** they cannot read you in the game, so they need the plan before. They should not have to leave
+the game for each step or type numbers. Do not ask for the number on the screen. Your first answer is the plan, and it
+ends your turn: what you write right before a tool call is often not shown, and
 they have to know the keys before the search runs. For ammunition and the usual keys:
 
 > I'll look for your ammo while you play.
@@ -51,9 +82,10 @@ they have to know the keys before the search runs. For ammunition and the usual 
 
 ## 3. Search while they play
 
-Once they are ready, call `search_with_player` with:
+Call `search_with_player` with:
 
-- `instruction`: one short sentence for the window, such as "Fire one shot, then press Home".
+- `instruction`: one short sentence about what to do, such as "Fire one shot, then press Home". With the strip, add what
+  the other key is for: "Sometimes wait instead and press End".
 - `change`: `decreased` or `increased`, whichever their key stands for. `changed` only when the direction is not known.
 - `value`: only a number they have told you without being asked. Leave it out for anything that may have a fraction,
   such as health or a bar: with the default type it finds whole numbers only.
@@ -66,14 +98,14 @@ Once they are ready, call `search_with_player` with:
 | few enough results are left | Go to step 4 |
 | the last rounds hardly narrowed it down | With up to a few dozen results, go on with `next_scan` or step 4. With more, search again and ask for more of the key that was used less |
 | nothing is left | A key was pressed at a wrong moment, or the type is another one. See "Nothing was found" in the recipes |
-| the time is over | Ask whether they heard the sounds. Offer a longer search with `minutes`, at most 15 |
+| the time is over | Ask whether they heard the sounds and saw the strip. Offer a longer search with `minutes`, at most 15 |
 | the user has ended it | Ask what they would like to do |
 
 **If the keys do not work in this game,** `status` says so. They can click the same two buttons in the window of Stopar
 during the search, or tell you numbers. If they hear no sound at all, sounds may be off under "Agents"; the window also
 shows when it is ready for the next key.
 
-**Numbers in the chat** are the second way, for people who write them by themselves ("I have 57 now") or cannot use the
+**Numbers from them** are the second way, for people who write them by themselves ("I have 57 now") or cannot use the
 keys: `first_scan` with `exact`, then `next_scan` with `exact` after each new number. One step at a time: ask, wait for
 the answer, scan. Never guess a number.
 
@@ -117,13 +149,16 @@ found, look there before you search again.
 **They have to know of a change before the question appears.** If it was in your plan, call the tool. Otherwise say what,
 from which value to which, and why, and wait for their answer:
 
-> I've found two places that show your ammo, 42. To see which one is real, I'd like to set the first to 40. Stopar will
-> ask you in its window; "Allow" works there after a second. Is that all right?
+> Two places show your ammo, 42. I'd like to set the first to 40 to see which one is real. All right?
+
+With the strip, a change of a value is asked there: the person opens the question with the key from `player_strip` and
+allows it with Enter. Scripts, bytes, code and the speed, and long values, are asked only in the window of Stopar. Say
+that before you call the tool, because they have to leave the game for it. Without the strip, all questions are there.
 
 - `freeze` with a `value` sets and keeps it in one question. It needs an entry of the table, so call `add_address`
   first. `set_value` writes once.
 - **Refused:** do not repeat it. Ask what they would like instead.
-- **No answer within two minutes:** they are probably in the game. Ask in the chat whether they are ready, then try once
+- **No answer within two minutes:** they may be busy in the game. Ask whether they are ready, then try once
   more. Stopar does not ask again for ten seconds, and after three refused or unanswered questions in a row for two
   minutes.
 - Do not cancel a call that waits for an answer.
@@ -140,7 +175,9 @@ value, whatever is there at that moment.
 
 Only the game shows whether it worked. Name one thing to try:
 
-> Done, it's frozen at 99. Please fire a few shots: does the number stay, and do you still hit things?
+> Frozen at 99. Please fire a few shots: does the number stay?
+
+Ask it with `wait_for_player` when there is a strip.
 
 - It stays, and no other result in `scan_results` keeps going down: say how long it lasts. A frozen value
   ends with the game and with Stopar. Offer step 8 once.

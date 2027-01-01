@@ -12,12 +12,15 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cosmic-text.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
 libc.workspace = true
 stopar-app.workspace = true
-x11rb.workspace = true
+x11rb = { workspace = true, features = ["allow-unsafe-code", "randr", "shape"] }
+xkbcommon.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+stopar-agent.workspace = true
 stopar-testprogs.workspace = true

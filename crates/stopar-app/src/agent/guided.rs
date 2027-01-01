@@ -283,7 +283,7 @@ impl super::Agents {
     pub fn end_guided(&mut self, end: End) {
         if let Some(guided) = self.guided.take() {
             self.guided_ended += 1;
-            self.guided_end = Some(end.text());
+            self.guided_end = Some((end.text(), guided.results));
             let _ = guided.answer.send(Ok(Summary { end, rounds: guided.rounds, first: guided.first }));
         }
     }
@@ -428,7 +428,7 @@ impl Session {
             Ok(()) => self.agents.guided = Some(guided),
             Err(e) => {
                 self.agents.guided_ended += 1;
-                self.agents.guided_end = Some("something went wrong");
+                self.agents.guided_end = Some(("something went wrong", None));
                 let _ = guided.answer.send(Err(e));
             }
         }

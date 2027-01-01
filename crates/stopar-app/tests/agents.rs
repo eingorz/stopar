@@ -855,7 +855,8 @@ fn a_message_during_a_search_reaches_the_agent_at_once() {
     }
     let answer = agent.wait(id).unwrap().unwrap();
     assert!(game.is_in(&answer) && answer["ended"].as_str().unwrap().contains("few enough"), "{answer}");
-    assert_eq!(user.info().guided_end, Some("few enough results are left"));
+    let end = user.info().guided_end.unwrap();
+    assert!(end.0 == "few enough results are left" && end.1.unwrap() <= 10, "{end:?}");
     // One that goes on without its call ends with the agent, and when the agent says so.
     for leaves in [false, true] {
         let id = agent.start("search_with_player", json!({"instruction": "Fire", "change": "decreased"}));

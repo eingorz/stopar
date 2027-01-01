@@ -6,6 +6,9 @@
   it on in the window, and Stopar asks you before each change of the game
 - Search without leaving the game: you press `Home` when the value has changed and `End` when nothing has happened, and
   Stopar does a round after each. The keys count only in the game, and a wrong one can be taken back
+- A strip above the game shows what the agent wants, how the search goes, and what the agent says. `Delete` opens a line to
+  write to it and questions about values, which `Enter` allows and `Esc` refuses. While you write, the game gets no key.
+  Questions about scripts, bytes, code and the speed are only in the window
 - You can let one agent change and freeze values by itself. That ends when you take it back, when the agent leaves and
   when the game ends
 - Plugin for Claude Code with the MCP server and a skill, which leads the agent from the first message to a value that

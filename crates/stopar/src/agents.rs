@@ -9,13 +9,14 @@ use crate::{
     memory::count,
     picker::dialog_foot,
     script::script_parts,
+    strip::Strip,
     theme::*,
     widgets::*,
     window::{Main, sentence},
 };
 use gpui_kit::{component::input::InputState, prelude::*, *};
 use std::time::{Duration, Instant};
-use stopar_app::{AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Origin, PlayerKey};
+use stopar_app::{AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Origin, PlayerKey, settings::Corner};
 
 /// Lines about what agents did in the dialog.
 const LINES: usize = 6;
@@ -33,8 +34,19 @@ pub struct AgentPane {
     /// A question whose end has been in sight. Only then can the user agree.
     read: u32,
     pub player: Player,
+    /// Above the game, once it was needed.
+    pub strip: Option<Strip>,
     /// Already answered, until the session has taken it over.
     answered: u32,
+}
+
+/// What a key of the player is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFor {
+    Changed,
+    Same,
+    /// Opens the line above the game.
+    Write,
 }
 
 /// Turning the access on and off.
@@ -44,7 +56,7 @@ pub struct AccessForm {
     /// The agent may change values by itself, chosen before the access is turned on.
     free: bool,
     /// The next key that is pressed becomes this one.
-    choosing: Option<PlayerKey>,
+    choosing: Option<KeyFor>,
     error: Option<SharedString>,
 }
 
@@ -158,7 +170,7 @@ const CODE: &str = "This is code of the game. A wrong change can crash it, so sa
                     bytes back, and so does the end of Stopar.";
 
 /// What the user should know before agreeing, and whether it is a warning.
-fn note(change: &AgentChange) -> (bool, &'static str) {
+pub fn note(change: &AgentChange) -> (bool, &'static str) {
     match change {
         AgentChange::Value { code: true, .. } | AgentChange::Bytes { code: true, .. } => (true, CODE),
         AgentChange::Value { frozen: true, .. } => (false, "The entry is frozen, so the new value will be kept."),
@@ -179,7 +191,7 @@ fn note(change: &AgentChange) -> (bool, &'static str) {
 }
 
 /// The lines of the question: a label, the text, and whether it is what will be new. What will be new comes first.
-fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)> {
+pub fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)> {
     let at = |addr: &u64, place: &Option<String>| {
         let mut out = vec![format!("{addr:X}")];
         out.extend(place.iter().map(|p| shortened(p, WRAP)));
@@ -239,7 +251,7 @@ fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)> {
 }
 
 /// Who asks for what. The name is one that the agent has given itself.
-fn heading(question: &AgentQuestion) -> String {
+pub fn heading(question: &AgentQuestion) -> String {
     format!("Agent “{}” wants to {}", shortened(&question.from, 28), title(&question.change))
 }
 
@@ -366,17 +378,24 @@ impl Main {
         {
             let Some(chosen) = Combination::pressed(pressed) else { return };
             let numbers = chosen.numbers();
-            let other = if key == PlayerKey::Changed { 1 } else { 0 };
+            let [changed, same] = &self.settings.agent_keys;
+            let all =
+                [(KeyFor::Changed, changed), (KeyFor::Same, same), (KeyFor::Write, &self.settings.agent_write_key)];
+            let is_used = all.iter().any(|(which, keys)| *which != key && **keys == numbers);
             form.error = match () {
                 () if chosen.is_writing() => {
                     Some("Keys of writing cannot be used, because Stopar would see what you type.".into())
                 }
-                () if self.settings.agent_keys[other] == numbers => Some("The other one uses this key already.".into()),
+                () if is_used => Some("Another one of them uses this key already.".into()),
                 () => None,
             };
             if form.error.is_none() {
                 form.choosing = None;
-                self.settings.agent_keys[1 - other] = numbers;
+                match key {
+                    KeyFor::Changed => self.settings.agent_keys[0] = numbers,
+                    KeyFor::Same => self.settings.agent_keys[1] = numbers,
+                    KeyFor::Write => self.settings.agent_write_key = numbers,
+                }
                 self.settings_changed(cx);
                 self.player_keys_changed(cx);
             }
@@ -424,6 +443,8 @@ impl Main {
             self.say(format!("Stopar asks again before each change of an agent, because {why}."), cx);
         }
         let question = self.agents.info.question.clone().filter(|q| q.id != self.agents.answered);
+        let above = self.agents.strip.as_ref().map_or(0, Strip::answered);
+        let question = question.filter(|q| q.id != above);
         if let Some(Modal::Change(form)) = &mut self.modal {
             match question {
                 Some(question) if question.id == form.question.id => {
@@ -431,8 +452,9 @@ impl Main {
                     return !same;
                 }
                 _ => {
+                    let here = form.question.id != above;
                     self.close_modal(window, cx);
-                    if self.agents.info.on {
+                    if self.agents.info.on && here {
                         self.say("The agent does not wait for an answer any more. Nothing has changed.", cx);
                     }
                 }
@@ -584,7 +606,13 @@ impl Main {
                     column()
                         .gap(px(4.))
                         .child(small("To add Stopar to Claude Code, run once"))
-                        .child(mono("claude mcp add stopar -- stopar-mcp")),
+                        .child(mono("claude plugin install stopar --marketplace eingorz/stopar").text_size(px(12.)))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(TEXT_3))
+                                .child("For other programs, add the MCP server stopar-mcp."),
+                        ),
                 )
         };
         let on = info.on;
@@ -648,10 +676,15 @@ impl Main {
                  values you have set still ask.",
                 true,
             ));
-        let key_button = |id: &'static str, key: PlayerKey| {
+        let key_button = |id: &'static str, key: KeyFor| {
             let text = match choosing {
                 Some(which) if which == key => "Press a key…".to_owned(),
-                _ => self.player_key(key).map_or("Choose a key".into(), Combination::text),
+                _ => match key {
+                    KeyFor::Changed => self.player_key(PlayerKey::Changed),
+                    KeyFor::Same => self.player_key(PlayerKey::Same),
+                    KeyFor::Write => self.write_key(),
+                }
+                .map_or("Choose a key".into(), Combination::text),
             };
             Button::new(id, text).small().build(cx.listener(move |this, _, _, cx| {
                 if let Some(Modal::Agents(form)) = &mut this.modal {
@@ -665,8 +698,8 @@ impl Main {
         let keys = column()
             .gap(px(6.))
             .child(small("Your keys when an agent searches while you play"))
-            .child(row().child(label("The value has changed")).child(key_button("key-changed", PlayerKey::Changed)))
-            .child(row().child(label("Nothing happened")).child(key_button("key-same", PlayerKey::Same)))
+            .child(row().child(label("The value has changed")).child(key_button("key-changed", KeyFor::Changed)))
+            .child(row().child(label("Nothing happened")).child(key_button("key-same", KeyFor::Same)))
             .child(checkbox(
                 "agent-sound",
                 if has_sound { "Sound after each round" } else { "Sound after each round (no program to play it)" },
@@ -679,6 +712,41 @@ impl Main {
                     cx.notify();
                 }),
             ));
+        let corner = |id: &'static str, label: &'static str, corner: Corner| {
+            let chosen = self.settings.agent_strip_corner == corner;
+            let button = Button::new(id, label).small().build(cx.listener(move |this, _, _, cx| {
+                this.settings.agent_strip_corner = corner;
+                this.settings_changed(cx);
+                this.player_keys_changed(cx);
+                cx.notify();
+            }));
+            button.when(chosen, |this| this.border_color(rgb(ACCENT)).text_color(rgb(ACCENT)))
+        };
+        let strip = self.settings.agent_strip;
+        let keys =
+            keys.child(div().h(px(4.))).child(small("Above the game, so that you need not leave it")).child(checkbox(
+                "agent-strip",
+                "Show what the agent wants in a corner of the game",
+                strip,
+                true,
+                true,
+                cx.listener(|this, _, _, cx| {
+                    this.settings.agent_strip = !this.settings.agent_strip;
+                    this.settings_changed(cx);
+                    this.player_keys_changed(cx);
+                    cx.notify();
+                }),
+            ));
+        let keys = keys.when(strip, |this| {
+            this.child(row().child(label("Write to the agent")).child(key_button("key-write", KeyFor::Write))).child(
+                row()
+                    .gap(px(6.))
+                    .child(corner("strip-top-left", "Top left", Corner::TopLeft))
+                    .child(corner("strip-top-right", "Top right", Corner::TopRight))
+                    .child(corner("strip-bottom-left", "Bottom left", Corner::BottomLeft))
+                    .child(corner("strip-bottom-right", "Bottom right", Corner::BottomRight)),
+            )
+        });
         let foot = dialog_foot().child(space()).child(
             Button::new("close-agents", "Close")
                 .keys("Esc")

@@ -32,6 +32,14 @@ pub const ERROR: u32 = 0xec7a70;
 /// Static addresses and states that are all right.
 pub const OK: u32 = 0x86b88a;
 
+/// Also for the strip above the game, which draws them on its own.
+pub const FONTS: [&[u8]; 5] = [
+    include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf"),
+];
 pub const SANS: &str = "Inter";
 pub const MONO: &str = "JetBrains Mono";
 pub const ROW: f32 = 25.;
@@ -55,16 +63,7 @@ pub fn scrim() -> Rgba {
 }
 
 pub fn apply(cx: &mut App) {
-    let font = |bytes: &'static [u8]| bytes.into();
-    cx.text_system()
-        .add_fonts(vec![
-            font(include_bytes!("../../../assets/fonts/Inter-Regular.ttf")),
-            font(include_bytes!("../../../assets/fonts/Inter-Medium.ttf")),
-            font(include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf")),
-            font(include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.ttf")),
-            font(include_bytes!("../../../assets/fonts/JetBrainsMono-Medium.ttf")),
-        ])
-        .expect("the embedded fonts load");
+    cx.text_system().add_fonts(FONTS.iter().map(|font| (*font).into()).collect()).expect("the embedded fonts load");
     Theme::change(ThemeMode::Dark, None, cx);
     // Only text fields and the frame of the window come from the component library.
     Theme::update(cx, |theme| {

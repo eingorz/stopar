@@ -7,6 +7,7 @@ use crate::{
     keys::Combination,
     picker::dialog_foot,
     sound::Sound,
+    strip::{Strip, Wanted},
     theme::*,
     widgets::*,
     window::Main,
@@ -84,6 +85,8 @@ impl Main {
             () => None,
         };
         let work = if player.problem.is_none() { KeysWork::InGame } else { KeysWork::OnlyButtons };
+        let has_server = std::env::var_os("DISPLAY").is_some();
+        self.follow_strip(game.filter(|_| reached && has_server));
         let text = |key| self.player_key(key).map_or("no key".to_owned(), Combination::text);
         let keys = PlayerKeys { changed: text(PlayerKey::Changed), same: text(PlayerKey::Same), work };
         if self.agents.player.told.as_ref() != Some(&keys) {
@@ -92,11 +95,32 @@ impl Main {
         }
     }
 
+    pub fn write_key(&self) -> Option<Combination> {
+        Combination::of(&self.settings.agent_write_key).filter(|c| !c.is_writing())
+    }
+
+    /// The strip above this game, or none.
+    fn follow_strip(&mut self, game: Option<i32>) {
+        let wanted = game.filter(|_| self.settings.agent_strip).and_then(|pid| {
+            let corner = self.settings.agent_strip_corner;
+            Some(Wanted { pid: pid as u32, key: self.write_key()?, of_lua: self.keys_of_lua(), corner })
+        });
+        if wanted.is_some() && self.agents.strip.is_none() {
+            self.agents.strip = Some(Strip::start(None, self.worker.sender()));
+        }
+        if let Some(strip) = &mut self.agents.strip {
+            strip.set(wanted);
+        }
+    }
+
     /// Whether the key is one of the player's, which Stopar keeps for a search now, with whatever modifiers.
     pub fn player_holds(&self, combination: Combination) -> bool {
         let keys = [PlayerKey::Changed, PlayerKey::Same];
-        self.agents.player.grabber.is_some()
-            && keys.into_iter().any(|key| self.player_key(key).is_some_and(|own| own.key == combination.key))
+        let for_search = self.agents.player.grabber.is_some()
+            && keys.into_iter().any(|key| self.player_key(key).is_some_and(|own| own.key == combination.key));
+        let writes = self.agents.strip.as_ref().is_some_and(Strip::has_key)
+            && self.write_key().is_some_and(|own| own.key == combination.key);
+        for_search || writes
     }
 
     fn lua_has_player_key(&self, of_lua: &[LuaKeys]) -> bool {
@@ -167,6 +191,9 @@ impl Main {
             self.tell_keys(cx);
         } else {
             self.watch_player(false, cx);
+            if self.agents.strip.take().is_some_and(|strip| strip.has_key()) {
+                self.keys_are_free(cx);
+            }
         }
         let sound = self.settings.agent_sound;
         if self.agents.info.guided_ended > ended {

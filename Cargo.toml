@@ -13,6 +13,8 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+# Draws the texts of the strip above the game. GPUI uses it as well.
+cosmic-text = "0.19.0"
 futures = { version = "0.3.34", default-features = false, features = ["std", "async-await"] }
 # The API changes quickly, so the version is exact. It selects GPUI 0.3.0.
 gpui-kit = "=1.2.0"
@@ -43,8 +45,10 @@ stopar-table = { path = "crates/stopar-table" }
 stopar-target = { path = "crates/stopar-target" }
 stopar-testprogs = { path = "crates/stopar-testprogs" }
 tokio = { version = "1.49.0", default-features = false, features = ["macros", "rt", "sync", "time"] }
-# Only for keys that Lua scripts wait for. GPUI uses it as well.
+# Keys outside of the window and the strip above the game. GPUI uses it as well.
 x11rb = "0.13.2"
+# What a key writes on the keyboard of the user. GPUI uses it as well.
+xkbcommon = { version = "0.8.0", default-features = false, features = ["x11"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

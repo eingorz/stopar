@@ -23,6 +23,11 @@ pub struct Settings {
     /// Keys of the player for a search by an agent: the value has changed, and nothing has happened. As Windows numbers
     /// them.
     pub agent_keys: [Vec<u8>; 2],
+    /// Opens the line in the strip above the game, where the player writes to an agent.
+    pub agent_write_key: Vec<u8>,
+    /// The strip is there while agents have access.
+    pub agent_strip: bool,
+    pub agent_strip_corner: Corner,
     /// A sound after each round of such a search.
     pub agent_sound: bool,
     /// Programs with an anti-cheat that the user chose to attach to anyway.
@@ -30,6 +35,16 @@ pub struct Settings {
     pub freeze_interval_ms: u64,
     /// Most space for results and snapshots.
     pub disk_limit_gb: u64,
+}
+
+/// Of the game. Most games show health and ammunition at the bottom, and messages on the left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Corner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -79,6 +94,9 @@ impl Default for Settings {
             recent: Vec::new(),
             // Home and End. Function keys save and load in many games.
             agent_keys: [vec![0x24], vec![0x23]],
+            agent_write_key: vec![0x2e],
+            agent_strip: true,
+            agent_strip_corner: Corner::default(),
             agent_sound: true,
             anti_cheat_accepted: Vec::new(),
             freeze_interval_ms: 50,

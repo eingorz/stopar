@@ -288,8 +288,8 @@ pub struct AgentInfo {
     pub guided: Option<Box<GuidedInfo>>,
     /// Counts finished searches with the player, so that the window can tell when one ends.
     pub guided_ended: u64,
-    /// Why the last one has ended.
-    pub guided_end: Option<&'static str>,
+    /// Why the last one has ended, and how many addresses were left.
+    pub guided_end: Option<(&'static str, Option<u64>)>,
     /// What the player and the agent tell each other.
     pub talk: Talk,
 }
@@ -335,7 +335,7 @@ pub(crate) struct Agents {
     pub keys: PlayerKeys,
     guided: Option<guided::Guided>,
     guided_ended: u64,
-    guided_end: Option<&'static str>,
+    guided_end: Option<(&'static str, Option<u64>)>,
     /// How long a call waits for the player.
     wait: Duration,
     pub talk: talk::Channel,

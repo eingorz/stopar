@@ -42,7 +42,7 @@ pub struct LuaPane {
     shown: FirstLook,
     /// Keys that another program has taken, or that this keyboard does not have.
     taken: Vec<u32>,
-    /// Keys that the player needs for a search by an agent, until it ends.
+    /// Keys that the player needs for a search by an agent, or to write to it.
     waits: Vec<u32>,
     reach: Option<Reach>,
     /// Where it can be seen whether a key is held down.
@@ -455,7 +455,7 @@ impl Main {
         }
         let later = join(&waits);
         if !later.is_empty() {
-            out.push(format!("{later} only in Stopar until the search with the agent ends"));
+            out.push(format!("{later} only in Stopar as long as they are for the agent"));
         }
         if !written.is_empty() {
             out.push(format!("{written} only in Stopar, because it would read what you write elsewhere"));
