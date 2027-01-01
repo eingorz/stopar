@@ -221,8 +221,12 @@ pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
     p.agree("freeze", json!({"entry": entry, "on": false}))?;
     p.hit()?;
     ensure!(p.health()? == 287., "{}", p.health()?);
-    // The user takes the write back.
-    ask(&p.worker, Command::UndoAnyway)?;
+    // The user takes all of it back: the release, the freezing, and the write.
+    ask(&p.worker, Command::Undo)?;
+    wait_until("the value is frozen again", || p.health().is_ok_and(|h| h == 300.))?;
+    ask(&p.worker, Command::Undo)?;
+    ensure!(p.health()? == 251., "{}", p.health()?);
+    ask(&p.worker, Command::Undo)?;
     ensure!(p.health()? == 61., "{}", p.health()?);
     runs(&p.rig)
 }
