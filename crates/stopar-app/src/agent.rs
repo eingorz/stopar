@@ -134,6 +134,7 @@ fn may(command: &Command) -> May {
         | Command::LetAgentChange { .. }
         | Command::AgentKeys(_)
         | Command::PressAgentKey(_)
+        | Command::TakeBackAgentKey
         | Command::EndGuided
         | Command::AgentInfo
         | Command::AnswerAgent { .. }
@@ -271,8 +272,12 @@ pub struct AgentInfo {
     /// The oldest first.
     pub lines: Vec<AgentLine>,
     pub question: Option<AgentQuestion>,
-    /// The user lets the first agent change values without a question.
+    /// The user lets one agent change values without a question.
     pub free: bool,
+    /// The number of that agent, once one has connected.
+    pub free_for: Option<u32>,
+    /// Counts how many times that has ended without the user, with the last reason.
+    pub free_ended: (u32, &'static str),
     /// What agents have changed in the game, the last one at the end.
     pub changes: Vec<String>,
     /// The search an agent does with the player.
@@ -317,8 +322,7 @@ pub(crate) struct Agents {
     last_change: Option<String>,
     /// Who may change values without a question.
     free: Option<Free>,
-    /// Values that agents have frozen, not the user.
-    frozen: HashSet<Key>,
+    free_ended: (u32, &'static str),
     changes: VecDeque<String>,
     pub keys: PlayerKeys,
     guided: Option<guided::Guided>,
@@ -329,6 +333,8 @@ pub(crate) struct Agents {
 struct Free {
     /// `None` until the first agent connects.
     client: Option<u32>,
+    /// No game ran when the user has allowed it, so it is about the next one they open.
+    waits: bool,
     /// When it was used lately.
     used: VecDeque<Instant>,
 }
@@ -356,7 +362,7 @@ impl Agents {
             quiet: None,
             last_change: None,
             free: None,
-            frozen: HashSet::new(),
+            free_ended: (0, ""),
             changes: VecDeque::new(),
             keys: PlayerKeys::default(),
             guided: None,
@@ -403,6 +409,8 @@ impl Agents {
             lines: self.lines.iter().cloned().collect(),
             question: self.question.as_ref().map(|q| q.show(&self.names)),
             free: self.free.is_some(),
+            free_for: self.free.as_ref().and_then(|free| free.client),
+            free_ended: self.free_ended,
             changes: self.changes.iter().cloned().collect(),
             guided: self.guided.as_ref().map(|g| Box::new(g.show())),
             guided_ended: self.guided_ended,
@@ -427,13 +435,29 @@ impl Agents {
         }
     }
 
-    /// The user decides whether the agent may change values by itself. With more agents it is about the first one.
-    pub fn let_change(&mut self, on: bool) -> Result<(), Error> {
+    /// The user decides whether the agent may change values by itself. With more agents it is about the first one, and
+    /// while no game runs about the next one that is opened.
+    pub fn let_change(&mut self, on: bool, game_runs: bool) -> Result<(), Error> {
         if on && self.server.is_none() {
             return Err(Error::Agent("turn on the access for agents first".into()));
         }
-        self.free = on.then(|| Free { client: self.clients.first().map(|c| c.id), used: VecDeque::new() });
+        let client = self.clients.first().map(|c| c.id);
+        self.free = on.then(|| Free { client, waits: !game_runs, used: VecDeque::new() });
         Ok(())
+    }
+
+    /// Ends the permission, other than by the user. They learn it from the window.
+    fn end_free(&mut self, why: &'static str) {
+        if self.free.take().is_some() {
+            self.free_ended = (self.free_ended.0 + 1, why);
+        }
+    }
+
+    /// The game runs no more. What the user has allowed was about that one.
+    pub fn game_ended(&mut self) {
+        if self.free.as_ref().is_some_and(|free| !free.waits) {
+            self.end_free("the game has ended");
+        }
     }
 
     /// What `status` says about changes. An agent cannot change it, and has no way to ask for it in the window.
@@ -468,13 +492,6 @@ impl Agents {
         self.changes.push_back(text);
     }
 
-    /// The user freezes or releases a value, so it is theirs from now on.
-    pub fn user_took(&mut self, command: &Command) {
-        if let Command::Freeze { key, .. } | Command::SetEntryValue { key, .. } = command {
-            self.frozen.remove(key);
-        }
-    }
-
     /// A question was open for nothing. The next one has to wait, so that they cannot take the window from the user.
     fn nobody_answered(&mut self) {
         self.quiet = Some(Instant::now() + self.patience / 12);
@@ -483,8 +500,10 @@ impl Agents {
 
     /// Addresses in a question mean nothing in another game.
     pub fn game_changed(&mut self) {
-        self.free = None;
-        self.frozen.clear();
+        match &mut self.free {
+            Some(free) if free.waits => free.waits = false,
+            _ => self.end_free("another game is open"),
+        }
         self.end_guided(guided::End::Game);
         self.job = None;
         self.watches.clear();
@@ -595,7 +614,9 @@ impl crate::Session {
 
     /// Ends all that runs only for this agent. What the user has agreed to stays, for example frozen values.
     fn stop_agent(&mut self, client: u32) {
-        self.agents.free.take_if(|free| free.client == Some(client));
+        if self.agents.may_change(client) {
+            self.agents.end_free("the agent has left");
+        }
         if self.agents.guided.as_ref().is_some_and(|g| g.client == client) {
             self.end_guided(guided::End::Agent);
         }
@@ -640,6 +661,7 @@ mod tests {
             Command::LetAgentChange { on: true },
             Command::AgentKeys(PlayerKeys::default()),
             Command::PressAgentKey(PlayerKey::Changed),
+            Command::TakeBackAgentKey,
             Command::EndGuided,
             // The choice of the game, with the list of programs and the warning about anti-cheat.
             Command::Attach { pid },

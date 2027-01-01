@@ -131,6 +131,8 @@ impl End {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuidedRound {
+    /// The first one is 1.
+    pub number: u64,
     /// The keys it is about. More of them were pressed too fast to be told apart.
     pub keys: Vec<PlayerKey>,
     /// What was compared, for example `Decreased`.
@@ -155,6 +157,8 @@ pub struct GuidedInfo {
     pub rounds: Vec<GuidedRound>,
     /// Rounds that have ended, for a sound after each.
     pub done: u64,
+    /// The last key can be taken back.
+    pub can_take_back: bool,
     /// Seconds.
     pub left: u64,
 }
@@ -173,6 +177,17 @@ struct Round {
     relation: Relation,
 }
 
+/// How long a search that has lost all addresses waits, so that a key pressed by mistake can be taken back.
+const GRACE: Duration = Duration::from_secs(15);
+
+struct Last {
+    round: Round,
+    ended: Instant,
+    /// How it was before the round.
+    results: Option<u64>,
+    stalled: usize,
+}
+
 pub(crate) struct Guided {
     pub client: u32,
     from: String,
@@ -181,8 +196,12 @@ pub(crate) struct Guided {
     until: Instant,
     /// The scan that runs now. For the first one, there are no keys.
     running: Option<Round>,
-    /// The last round that has ended, and when. The next key may show that it was spoiled.
-    last: Option<(Round, Instant)>,
+    /// The last round that has ended. The next key may show that it was spoiled, and the player can take it back.
+    last: Option<Last>,
+    /// Nothing is left, and the player has pressed another key instead of taking the last one back.
+    given_up: bool,
+    /// Keys from a round that was thrown away, which still count. The next key is joined to them.
+    pending: Option<Round>,
     /// The first values are there.
     begun: bool,
     /// When they were read, for as long as a key can still show that they were read at a wrong time. Only after that the
@@ -191,6 +210,8 @@ pub(crate) struct Guided {
     first: Option<(Duration, u64, u64)>,
     rounds: Vec<GuidedRound>,
     done: u64,
+    /// Of the last round that counts.
+    number: u64,
     results: Option<u64>,
     stalled: usize,
     answer: Sender<Result<Summary, Error>>,
@@ -211,8 +232,42 @@ impl Guided {
             results: self.results.filter(|_| self.first_ended.is_none()),
             rounds: self.rounds.clone(),
             done: self.done,
+            can_take_back: self.last_keys().is_some(),
             left: self.until.saturating_duration_since(Instant::now()).as_secs(),
         }
+    }
+}
+
+impl Guided {
+    /// The round with the key that was pressed last. None of them are for the first values.
+    fn last_keys(&self) -> Option<&Round> {
+        let last = self.last.as_ref().map(|last| &last.round);
+        self.running.as_ref().or(self.pending.as_ref()).or(last).filter(|round| !round.keys.is_empty())
+    }
+
+    /// The round as if the last key had not been pressed.
+    fn without_last(&self, round: &Round) -> Option<Round> {
+        let (_, keys) = round.keys.split_last()?;
+        keys.iter().map(|key| self.round(*key)).reduce(joined)
+    }
+
+    fn round(&self, key: PlayerKey) -> Round {
+        let relation = if key == PlayerKey::Same { Relation::Same } else { self.plan.change };
+        Round { keys: vec![key], relation }
+    }
+
+    /// Throws the last round away.
+    fn drop_last(&mut self, scan: &mut crate::Scan) -> Result<Option<Round>, Error> {
+        if self.last.is_some() {
+            scan.take_back()?;
+        }
+        let Some(last) = self.last.take() else { return Ok(None) };
+        if self.rounds.last().is_some_and(|r| r.number == self.number) {
+            self.rounds.pop();
+        }
+        self.number -= 1;
+        (self.results, self.stalled) = (last.results, last.stalled);
+        Ok(Some(last.round))
     }
 }
 
@@ -254,11 +309,14 @@ impl Session {
             until,
             running: None,
             last: None,
+            pending: None,
+            given_up: false,
             begun: false,
             first_ended: None,
             first: None,
             rounds: Vec::new(),
             done: 0,
+            number: 0,
             results: None,
             stalled: 0,
             answer,
@@ -294,13 +352,41 @@ impl Session {
     pub(crate) fn player_pressed(&mut self, key: PlayerKey) {
         self.guide();
         let Some(mut guided) = self.agents.guided.take() else { return };
-        let relation = if key == PlayerKey::Same { Relation::Same } else { guided.plan.change };
-        let result = self.next_round(&mut guided, key, relation);
+        let result = self.next_round(&mut guided, key);
         self.keep_guided(guided, result);
     }
 
-    fn next_round(&mut self, guided: &mut Guided, key: PlayerKey, relation: Relation) -> Result<(), Error> {
-        let mut round = Round { keys: vec![key], relation };
+    /// The player has pressed the last key by mistake. What it stood for has not happened, so the next key is again
+    /// about everything since the one before.
+    pub(crate) fn take_back_key(&mut self) -> Result<(), Error> {
+        self.guide();
+        let nothing = || Error::Agent("there is no key to take back".into());
+        let mut guided = self.agents.guided.take().ok_or_else(nothing)?;
+        let result = self.without_last_key(&mut guided);
+        // Results that are no longer there cannot come back, and the search goes on without that.
+        self.keep_guided(guided, Ok(()));
+        if result? { Ok(()) } else { Err(nothing()) }
+    }
+
+    fn without_last_key(&mut self, guided: &mut Guided) -> Result<bool, Error> {
+        let Some(round) = guided.last_keys() else { return Ok(false) };
+        let left = guided.without_last(round);
+        if guided.running.take().is_some() {
+            self.scan.cancel();
+        } else if guided.pending.is_none() {
+            guided.drop_last(&mut self.scan)?;
+        }
+        (guided.pending, guided.last) = (left, None);
+        Ok(true)
+    }
+
+    fn next_round(&mut self, guided: &mut Guided, key: PlayerKey) -> Result<(), Error> {
+        if guided.results == Some(0) && guided.last.as_ref().is_some_and(|last| last.ended.elapsed() >= HUMAN) {
+            // The player goes on, so there was no mistake.
+            guided.given_up = true;
+            return Ok(());
+        }
+        let mut round = guided.round(key);
         if let Some(running) = guided.running.take() {
             // The player did something while it was reading, so what it has read is of no use.
             self.scan.cancel();
@@ -311,11 +397,12 @@ impl Session {
         } else if guided.first_ended.is_some() {
             // What the player did for this key may have happened while the first values were read.
             return self.read_first_again(guided);
-        } else if let Some((last, _)) = guided.last.take_if(|(_, ended)| ended.elapsed() < HUMAN) {
-            self.scan.take_back()?;
-            guided.rounds.pop();
-            guided.stalled = guided.stalled.saturating_sub(1);
-            round = joined(last, round);
+        } else if guided.last.as_ref().is_some_and(|last| last.ended.elapsed() < HUMAN) {
+            if let Some(last) = guided.drop_last(&mut self.scan)? {
+                round = joined(last, round);
+            }
+        } else if let Some(pending) = guided.pending.take() {
+            round = joined(pending, round);
         }
         guided.last = None;
         let command = Command::NextScan { compare: round.relation.compare(), float_match: FloatMatch::Rounded };
@@ -344,12 +431,16 @@ impl Session {
         // The last round may still be taken back, so its end waits a moment for a key that would do so.
         let settled = guided.running.is_none()
             && guided.first_ended.is_none()
-            && guided.last.as_ref().is_none_or(|(_, at)| at.elapsed() >= HUMAN);
+            && guided.last.as_ref().is_none_or(|last| last.ended.elapsed() >= HUMAN);
         let after_a_round = settled && !guided.rounds.is_empty();
         let end = match guided.results {
             _ if gone => End::Game,
-            Some(0) if settled => End::Nothing,
-            Some(n) if after_a_round && n <= guided.plan.until => End::Found,
+            Some(0)
+                if settled && (guided.given_up || guided.last.as_ref().is_none_or(|l| l.ended.elapsed() >= GRACE)) =>
+            {
+                End::Nothing
+            }
+            Some(n) if after_a_round && n > 0 && n <= guided.plan.until => End::Found,
             _ if after_a_round && guided.stalled >= STALLED => End::Stalled,
             _ if Instant::now() >= guided.until => End::Time,
             _ => return,
@@ -388,14 +479,17 @@ impl Session {
             return Ok(());
         }
         guided.done += 1;
+        guided.number += 1;
+        let stalled = guided.stalled;
         // Less than a twentieth of the results is gone.
         let hardly = before.is_some_and(|before| summary.results.saturating_mul(20) > before.saturating_mul(19));
         guided.stalled = if hardly { guided.stalled + 1 } else { 0 };
         if guided.rounds.len() < MAX_ROUNDS {
             let what = round.relation.compare().to_string();
-            guided.rounds.push(GuidedRound { keys: round.keys.clone(), what, results: summary.results });
+            let (number, keys) = (guided.number, round.keys.clone());
+            guided.rounds.push(GuidedRound { number, keys, what, results: summary.results });
         }
-        guided.last = Some((round, Instant::now()));
+        guided.last = Some(Last { round, ended: Instant::now(), results: before, stalled });
         Ok(())
     }
 }
@@ -440,6 +534,41 @@ mod tests {
         assert_eq!(answer.recv().unwrap().unwrap().end, End::Time);
         // A scan that still ran has ended with it.
         assert!(session.scan.idle().is_ok());
+    }
+
+    /// A round that is thrown away must not count when the next one is compared with what was there before.
+    #[test]
+    fn a_round_that_is_thrown_away_leaves_no_count() {
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let plan = Plan {
+            instruction: "x".into(),
+            change: Changed,
+            value_type: ValueType::Number(crate::core::Kind::Bytes4),
+            value: None,
+            until: 1,
+            time: Duration::from_secs(60),
+        };
+        session.begin_guided(1, plan, channel().0).unwrap();
+        let wait = |session: &mut Session| {
+            let begin = Instant::now();
+            while session.agents.guided.as_ref().is_some_and(|g| g.running.is_some() || g.first_ended.is_some()) {
+                assert!(begin.elapsed() < Duration::from_secs(20));
+                session.guide();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut session);
+        let first = session.agents.guided.as_ref().unwrap().results.unwrap();
+        session.player_pressed(PlayerKey::Changed);
+        wait(&mut session);
+        // Most of the memory is as before, so this has helped, and a joined round that leaves as much has as well.
+        assert!(session.agents.guided.as_ref().unwrap().results.unwrap() < first / 2);
+        session.player_pressed(PlayerKey::Same);
+        wait(&mut session);
+        let guided = session.agents.guided.as_ref().unwrap();
+        assert_eq!((guided.rounds.len(), guided.rounds[0].keys.len(), guided.stalled), (1, 2, 0));
+        assert_eq!(guided.last.as_ref().unwrap().results, Some(first));
     }
 
     /// All ways of two changes of a small number: what is true after both steps has to be allowed by the joined one.

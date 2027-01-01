@@ -2,7 +2,7 @@
 
 use crate::{
     Error, Origin,
-    freeze::{Path as AddressPath, follow},
+    freeze::{Path as AddressPath, Paused, follow},
     lua,
     places::Places,
 };
@@ -77,6 +77,8 @@ pub struct EntryValue {
     pub address: Option<u64>,
     pub live: Live,
     pub frozen: bool,
+    /// It is frozen, but Stopar does not write there now, and why.
+    pub paused: Option<&'static str>,
 }
 
 struct Seen {
@@ -278,11 +280,13 @@ impl OpenTable {
         keys: &[Key],
         places: &Places,
         read: impl Fn(u64, usize) -> Option<Vec<u8>>,
-        frozen: &[Key],
+        frozen: &[(Key, Option<Paused>)],
     ) -> Vec<EntryValue> {
         let mut out = Vec::new();
         for &key in keys {
-            let mut value = EntryValue { key, address: None, live: Live::Nothing, frozen: frozen.contains(&key) };
+            let held = frozen.iter().find(|(held, _)| *held == key);
+            let paused = held.and_then(|(_, why)| why.map(Paused::text));
+            let mut value = EntryValue { key, address: None, live: Live::Nothing, frozen: held.is_some(), paused };
             if let Some((kind, entry)) = self.kind_of(key) {
                 let style = entry.style;
                 let found = self.path_of(key).ok_or(AddressError::Empty).and_then(|path| follow(&path, places));

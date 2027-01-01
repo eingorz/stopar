@@ -507,6 +507,7 @@ fn table(session: &mut Session, page: &ask::Page) -> Result<Value, Error> {
             "value": if is_script { Value::Null } else { value.clone() },
             "on": is_script.then_some(value),
             "frozen": v.frozen && !is_script,
+            "not_kept": v.paused,
             "problem": problem.map(|p| untrusted(&p, MAX_TEXT)),
         }))
     };

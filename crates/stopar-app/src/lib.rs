@@ -25,6 +25,7 @@ pub use agent::{
     AgentChange, AgentClient, AgentInfo, AgentLine, AgentLineState, AgentQuestion, GuidedInfo, GuidedRound, KeysWork,
     PlayerKey, PlayerKeys,
 };
+pub use freeze::{Held, Holder as FrozenBy, Taken};
 pub use lua::{
     Keyboard, LineKind, LuaInfo, LuaKeys, LuaLine, LuaLink, LuaMenuItem, LuaMessage, LuaQuestion, LuaState, LuaText,
     SharedKeyboard,
@@ -53,7 +54,7 @@ pub use worker::{Remote, Worker};
 
 use agent::{Agents, guided};
 use allowed::Allowed;
-use freeze::Freezer;
+use freeze::{Freezer, Holder};
 use lua::{Lua, host::Request, search::Search};
 use memory::{Mapped, Notes, Seen};
 use places::{Owner, Places, Symbol};
@@ -502,6 +503,8 @@ pub enum Command {
     AgentKeys(PlayerKeys),
     /// The player has pressed one of them, or its button in the window.
     PressAgentKey(PlayerKey),
+    /// The last of these keys was pressed by mistake.
+    TakeBackAgentKey,
     /// Ends the search that an agent does with the player. What was found stays.
     EndGuided,
     /// Who is connected, what agents do, and the change they want.
@@ -553,6 +556,7 @@ impl Command {
             | Command::LetAgentChange { .. }
             | Command::AgentKeys(_)
             | Command::PressAgentKey(_)
+            | Command::TakeBackAgentKey
             | Command::EndGuided
             | Command::AnswerAgent { .. } => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
@@ -613,7 +617,17 @@ pub struct Status {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Undone {
-    Write { addr: u64 },
+    Write {
+        addr: u64,
+    },
+    /// What an agent has done with the frozen entry.
+    Freeze {
+        key: Key,
+    },
+    /// Nothing, because the entry is no longer held as the agent has left it. What came later stays.
+    Nothing {
+        key: Key,
+    },
     Edit,
 }
 
@@ -905,15 +919,17 @@ pub struct HistoryEntry {
     pub patch: Option<u32>,
     /// An agent has frozen or released a value, instead of writing it once.
     pub freeze: Option<Frozen>,
+    /// Frozen values of agents that have changed hands with the write.
+    pub taken: Vec<Taken>,
 }
 
-/// What undo has to do about a frozen value.
+/// An entry that an agent has frozen or released: how it was held before, and how the agent has left it. Undo goes back
+/// only from there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Frozen {
-    /// It was frozen.
-    Release(Key),
-    /// It was released, or kept at another value before.
-    Again { key: Key, path: Vec<(String, Vec<String>)>, kind: ValueKind, bytes: Vec<u8> },
+pub struct Frozen {
+    pub key: Key,
+    pub before: Option<Held>,
+    pub after: Option<Held>,
 }
 
 pub struct Session {
@@ -987,6 +1003,22 @@ impl Target {
 pub(crate) fn holds_code(maps: &[Mapping], addr: u64, len: usize, all: bool) -> bool {
     let end = addr.saturating_add(len as u64);
     maps.iter().any(|m| m.start < end && addr < m.end && m.exec && (all || !m.write))
+}
+
+/// Whether all of the bytes lie in memory that can be written and cannot run.
+pub(crate) fn holds_only_data(maps: &[Mapping], addr: u64, len: usize) -> bool {
+    let Some(end) = addr.checked_add(len as u64).filter(|_| len > 0) else { return false };
+    let mut at = addr;
+    for m in &maps[maps.partition_point(|m| m.end <= addr)..] {
+        if at >= end {
+            break;
+        }
+        if !m.contains(at) || !m.write || m.exec {
+            return false;
+        }
+        at = m.end;
+    }
+    at >= end
 }
 
 /// How many bytes from the address on can be read without a gap.
@@ -1073,6 +1105,9 @@ impl Session {
         }
         self.pointers.settle(self.target.as_ref().map(Target::game).as_ref(), &self.scan);
         self.agents.settle(&mut self.scan);
+        if self.target.as_ref().is_some_and(|t| !t.memory.is_alive()) {
+            self.agents.game_ended();
+        }
         if self.speed.as_ref().is_some_and(Speed::has_returned)
             && let Err(e) = self.restore_time()
             && let Some(speed) = &mut self.speed
@@ -1157,12 +1192,9 @@ impl Session {
         {
             return Err(Error::LuaNotShown(lua::NOT_TOGGLE));
         }
-        if origin == Origin::User {
-            self.agents.user_took(&command);
-            if agent::is_scan(&command) {
-                // The user works with the results themselves, so there is nothing to compare the next key with.
-                self.end_guided(guided::End::User);
-            }
+        if origin == Origin::User && agent::is_scan(&command) {
+            // The user works with the results themselves, so there is nothing to compare the next key with.
+            self.end_guided(guided::End::User);
         }
         if origin != Origin::Lua
             && let Command::RenameEntry { key, .. } | Command::EditEntry { key, .. } = &command
@@ -1368,7 +1400,8 @@ impl Session {
                 let bytes = self.read_value(addr, kind)?;
                 let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                target.freezer.freeze(key, path, kind, bytes, origin == Origin::Lua, in_scripts);
+                let holder = if origin == Origin::Lua { Holder::Lua { in_scripts } } else { Holder::User };
+                target.freezer.freeze(key, path, kind, bytes, holder);
                 Ok(Reply::Done)
             }
             Command::FirstScan { value_type, compare, float_match, step, selection } => {
@@ -1622,11 +1655,15 @@ impl Session {
                 Ok(Reply::Done)
             }
             Command::AllowAgents { on } => done(self.allow_agents(on)),
-            Command::LetAgentChange { on } => done(self.agents.let_change(on)),
+            Command::LetAgentChange { on } => {
+                let runs = self.target.as_ref().is_some_and(|t| t.memory.is_alive());
+                done(self.agents.let_change(on, runs))
+            }
             Command::AgentKeys(keys) => {
                 self.agents.set_keys(keys);
                 Ok(Reply::Done)
             }
+            Command::TakeBackAgentKey => done(self.take_back_key()),
             Command::PressAgentKey(key) => {
                 self.player_pressed(key);
                 Ok(Reply::Done)
@@ -1767,13 +1804,18 @@ impl Session {
     }
 
     fn write(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
+        self.write_as(origin, (origin == Origin::User).then_some(Holder::User), addr, bytes)
+    }
+
+    /// `by` is who frozen values of agents belong to then, if that changes.
+    fn write_as(&mut self, origin: Origin, by: Option<Holder>, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
         let target = self.target()?;
-        let before = target.freezer.change(addr, &bytes, || -> Result<_, Error> {
+        let (before, taken) = target.freezer.change(addr, &bytes, by, || -> Result<_, Error> {
             let before = target.memory.read_vec(addr, bytes.len())?;
             target.memory.write(addr, &bytes)?;
             Ok(before)
         })?;
-        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch: None, freeze: None });
+        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch: None, freeze: None, taken });
         Ok(Reply::Done)
     }
 
@@ -1806,6 +1848,24 @@ impl Session {
         self.history.push(entry);
         let now = self.tick();
         self.written.push(now);
+        self.tell_freezer();
+    }
+
+    /// Takes an entry out of the history.
+    fn forget(&mut self, at: usize) -> HistoryEntry {
+        self.written.remove(at);
+        let entry = self.history.remove(at);
+        self.tell_freezer();
+        entry
+    }
+
+    /// What an agent freezes without a question must not get onto values the user has written.
+    fn tell_freezer(&self) {
+        let of_user = self.history.iter().filter(|h| h.origin == Origin::User);
+        let ranges = of_user.map(|h| h.addr..h.addr.saturating_add(h.after.len() as u64)).collect();
+        if let Some(target) = &self.target {
+            target.freezer.set_of_user(ranges);
+        }
     }
 
     /// Whether the bytes are code. For the user, also when they have agreed to a change of an agent, a value may lie in
@@ -1887,7 +1947,7 @@ impl Session {
         let client = self.helper.as_mut().ok_or(Error::Internal)?;
         let result = when_free(|| client.patch(addr, &before, &bytes, &[]));
         let patch = Some(result.map_err(|e| self.helper_failed(e))?);
-        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch, freeze: None });
+        self.remember(HistoryEntry { origin, addr, before, after: bytes, patch, freeze: None, taken: Vec::new() });
         Ok(Reply::Done)
     }
 
@@ -2141,7 +2201,7 @@ impl Session {
     /// Whether changing the entry could release a value that the user has frozen, in it or in those inside.
     fn lets_go_of_the_user(&self, key: Key) -> bool {
         let Some(target) = &self.target else { return false };
-        let held = target.freezer.keys_of_the_user();
+        let held = target.freezer.keys_but_of_lua();
         !held.is_empty() && self.with_children(key).iter().any(|k| held.contains(k))
     }
 
@@ -2335,7 +2395,7 @@ impl Session {
             return false;
         }
         if let Some(target) = &self.target {
-            target.freezer.release_strict();
+            target.freezer.release_lua();
         }
         // The last one first, because it may build on those before it.
         let owned: Vec<(Owner, String)> =
@@ -2443,49 +2503,48 @@ impl Session {
         if let Some(patch) = entry.patch {
             let client = self.helper.as_mut().ok_or(Error::Internal)?;
             client.revert(patch).map_err(|e| self.helper_failed(e))?;
-            self.history.remove(at);
-            self.written.remove(at);
+            self.forget(at);
             return Ok(Undone::Write { addr });
         }
         if let Some(freeze) = entry.freeze.clone() {
-            self.undo_freeze(at, freeze)?;
-            return Ok(Undone::Write { addr });
+            return self.undo_freeze(at, freeze);
         }
         let target = self.target()?;
-        target.freezer.change(addr, &entry.before, || {
+        target.freezer.change(addr, &entry.before, None, || {
             if !anyway && target.memory.read_vec(addr, entry.after.len())? != entry.after {
                 return Err(Error::Changed { addr });
             }
             Ok(target.memory.write(addr, &entry.before)?)
         })?;
-        self.history.remove(at);
-        self.written.remove(at);
+        target.freezer.give_back(&entry.taken);
+        self.forget(at);
         Ok(Undone::Write { addr })
     }
 
-    /// Undoes what an agent has done with a frozen value.
-    fn undo_freeze(&mut self, at: usize, freeze: Frozen) -> Result<(), Error> {
-        let entry = self.history.remove(at);
-        self.written.remove(at);
+    /// Undoes what an agent has done with a frozen value, if it is still so.
+    fn undo_freeze(&mut self, at: usize, freeze: Frozen) -> Result<Undone, Error> {
+        let entry = self.forget(at);
+        let Frozen { key, before, after } = freeze;
+        let path = self.table.path_of(key);
         let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-        match freeze {
-            Frozen::Release(key) => {
-                // Only if the user has not frozen it at another value since.
-                if target.freezer.held(key).is_some_and(|(.., bytes)| bytes == entry.after) {
-                    target.freezer.release(key);
-                    if target.memory.read_vec(entry.addr, entry.after.len())? == entry.after {
-                        target.memory.write(entry.addr, &entry.before)?;
-                    }
-                }
-            }
-            Frozen::Again { key, path, kind, bytes } => {
-                // The entry may be gone or lead elsewhere.
-                if self.table.path_of(key).as_ref() == Some(&path) {
-                    target.freezer.freeze(key, path, kind, bytes, false, false);
+        if target.freezer.held(key) != after {
+            return Ok(Undone::Nothing { key });
+        }
+        match before {
+            // The entry may be gone or lead elsewhere.
+            Some(held) if path.as_ref() != Some(&held.path) => return Ok(Undone::Nothing { key }),
+            Some(held) => target.freezer.put_back(key, held),
+            None => {
+                target.freezer.release(key);
+                // A pointer may have moved since. The value from before belongs only to where it was.
+                let here = after.and_then(|held| freeze::follow(&held.path, &target.places).ok()) == Some(entry.addr);
+                let same = || target.memory.read_vec(entry.addr, entry.after.len()).is_ok_and(|now| now == entry.after);
+                if here && same() && !self.has_code(entry.addr, entry.before.len(), false) {
+                    self.memory()?.write(entry.addr, &entry.before)?;
                 }
             }
         }
-        Ok(())
+        Ok(Undone::Freeze { key })
     }
 
     fn edit<T>(
@@ -2543,11 +2602,12 @@ impl Session {
 
     fn entry_values(&mut self, keys: &[Key]) -> Vec<EntryValue> {
         let Some(target) = &mut self.target else {
-            let nothing = |key: &Key| EntryValue { key: *key, address: None, live: Live::Nothing, frozen: false };
+            let nothing =
+                |key: &Key| EntryValue { key: *key, address: None, live: Live::Nothing, frozen: false, paused: None };
             return keys.iter().map(nothing).collect();
         };
         let maps = target.maps();
-        let frozen = target.freezer.keys();
+        let frozen = target.freezer.states();
         let mut values =
             self.table.values(keys, &target.places, |addr, len| read(&target.memory, &maps, addr, len), &frozen);
         for value in &mut values {

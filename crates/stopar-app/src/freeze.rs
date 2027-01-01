@@ -1,8 +1,9 @@
 //! Keeps chosen values as they are. A thread of this process writes them again and again, so nothing
 //! has to be undone in the game: when Stopar ends or crashes, the game simply goes on.
 
-use crate::{holds_code, places::Places};
+use crate::{holds_code, holds_only_data, places::Places};
 use std::{
+    ops::Range,
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
     time::Duration,
@@ -11,7 +12,7 @@ use stopar_table::{AddressError, Key, ValueKind, resolve};
 use stopar_target::{Mapping, Memory, maps};
 
 /// How to get to an address: the entry and its parents, the outermost one first.
-pub(crate) type Path = Vec<(String, Vec<String>)>;
+pub type Path = Vec<(String, Vec<String>)>;
 
 pub(crate) fn follow(path: &Path, places: &Places) -> Result<u64, AddressError> {
     let mut at = None;
@@ -21,22 +22,75 @@ pub(crate) fn follow(path: &Path, places: &Places) -> Result<u64, AddressError> 
     at.ok_or(AddressError::Empty)
 }
 
+/// Who has frozen a value. It decides what is checked before each write, and whether an agent may change the value
+/// without a question.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    User,
+    /// Never into memory that can run, not even if it is also for values. With `in_scripts` except for memory of scripts
+    /// that are on, see [`Places::in_script_memory`].
+    Lua {
+        in_scripts: bool,
+    },
+    /// An agent, and the user has agreed to exactly this.
+    AgentAsked,
+    /// An agent that may change values without a question: only into data of the game that the user has not set.
+    AgentAlone,
+}
+
+impl Holder {
+    pub fn is_agent(self) -> bool {
+        matches!(self, Self::AgentAsked | Self::AgentAlone)
+    }
+
+    fn is_lua(self) -> bool {
+        matches!(self, Self::Lua { .. })
+    }
+}
+
+/// A frozen value with all that is needed to freeze it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Held {
+    /// A new one each time something is frozen, so that the same value frozen once more is not mistaken for this one.
+    id: u64,
+    pub path: Path,
+    pub kind: ValueKind,
+    pub bytes: Vec<u8>,
+    pub holder: Holder,
+}
+
+/// Why a frozen value is not being written now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paused {
+    Code,
+    NotWritable,
+    OfTheUser,
+}
+
+impl Paused {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::Code => "Not kept, leads into code now",
+            Self::NotWritable => "Not kept, leads to memory that is not for values now",
+            Self::OfTheUser => "Not kept, leads to a value you have set",
+        }
+    }
+}
+
 struct Frozen {
     key: Key,
-    path: Path,
-    kind: ValueKind,
-    bytes: Vec<u8>,
-    /// Never into memory that can run, not even if it is also for values.
-    strict: bool,
-    /// Except for memory of scripts that are on, see [`Places::in_script_memory`].
-    in_scripts: bool,
+    held: Held,
     /// Where it was found that a value can be written.
     checked: Option<u64>,
+    paused: Option<Paused>,
 }
 
 #[derive(Default)]
 struct State {
     frozen: Vec<Frozen>,
+    /// Where the user has written values.
+    of_user: Vec<Range<u64>>,
+    next: u64,
     interval: Duration,
     stop: bool,
 }
@@ -61,43 +115,79 @@ fn merge(kind: ValueKind, value: &[u8], now: &[u8]) -> Vec<u8> {
     value.iter().zip(now).enumerate().map(|(i, (v, n))| v & mask(i) | n & !mask(i)).collect()
 }
 
+fn range(addr: u64, len: usize) -> Range<u64> {
+    addr..addr.saturating_add(len as u64)
+}
+
+fn overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
 impl Shared {
-    /// `maps` are of this round.
-    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>) {
-        let Ok(addr) = follow(&f.path, &self.places) else { return };
-        // For a script it is decided each time, because memory at the same address can become code later.
-        if f.strict {
-            let is_code = maps.is_none_or(|maps| holds_code(maps, addr, f.bytes.len(), true));
-            match is_code {
-                false => self.write(f, addr),
-                // Lua may keep values in memory of a script while it is on.
-                true if f.in_scripts => {
-                    self.places.in_script_memory(addr, f.bytes.len(), || self.write(f, addr));
-                }
-                true => {}
-            }
+    /// `maps` are of this round, and so is `of_others`: what an agent must leave alone when it was not agreed to.
+    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>, of_others: &[Range<u64>]) {
+        let Ok(addr) = follow(&f.held.path, &self.places) else {
+            f.paused = None;
             return;
-        }
-        // A pointer may lead elsewhere each time, also into code, which must not be overwritten.
-        if f.checked != Some(addr) {
-            let maps = maps::read(self.memory.pid());
-            if maps.map_or(true, |maps| holds_code(&maps, addr, f.bytes.len(), false)) {
-                return;
+        };
+        let len = f.held.bytes.len();
+        // For a script or an agent it is decided each time, because memory at the same address can become code later.
+        f.paused = match f.held.holder {
+            Holder::Lua { in_scripts } => match maps.is_none_or(|maps| holds_code(maps, addr, len, true)) {
+                false => None,
+                // Lua may keep values in memory of a script while it is on.
+                true if in_scripts && self.places.in_script_memory(addr, len, || self.write(f, addr)).is_some() => {
+                    f.paused = None;
+                    return;
+                }
+                true => Some(Paused::Code),
+            },
+            Holder::AgentAlone => match maps {
+                Some(maps) if holds_only_data(maps, addr, len) => {
+                    let here = range(addr, len);
+                    of_others.iter().any(|other| overlap(other, &here)).then_some(Paused::OfTheUser)
+                }
+                Some(maps) if holds_code(maps, addr, len, true) => Some(Paused::Code),
+                _ => Some(Paused::NotWritable),
+            },
+            // A pointer may lead elsewhere each time, also into code, which must not be overwritten.
+            Holder::User | Holder::AgentAsked if f.checked != Some(addr) => {
+                let maps = maps::read(self.memory.pid());
+                let is_code = maps.map_or(true, |maps| holds_code(&maps, addr, len, false));
+                f.checked = (!is_code).then_some(addr);
+                is_code.then_some(Paused::Code)
             }
-            f.checked = Some(addr);
+            Holder::User | Holder::AgentAsked => None,
+        };
+        if f.paused.is_none() {
+            self.write(f, addr);
         }
-        self.write(f, addr);
     }
 
     fn write(&self, f: &Frozen, addr: u64) {
-        let mut now = vec![0; f.bytes.len()];
+        let held = &f.held;
+        let mut now = vec![0; held.bytes.len()];
         if self.memory.read(addr, &mut now).is_ok() {
-            let wanted = merge(f.kind, &f.bytes, &now);
+            let wanted = merge(held.kind, &held.bytes, &now);
             if wanted != now {
                 // A failure shows up in the table, which reads the value as well.
                 let _ = self.memory.write(addr, &wanted);
             }
         }
+    }
+
+    fn round(&self, state: &mut State) {
+        let each_time = |h: Holder| h.is_lua() || h == Holder::AgentAlone;
+        let maps = state.frozen.iter().any(|f| each_time(f.held.holder));
+        let maps = maps.then(|| maps::read(self.memory.pid()).ok()).flatten();
+        let mut of_others = Vec::new();
+        if state.frozen.iter().any(|f| f.held.holder == Holder::AgentAlone) {
+            let others = state.frozen.iter().filter(|f| !f.held.holder.is_agent());
+            let places =
+                others.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len())));
+            of_others = places.chain(state.of_user.iter().cloned()).collect();
+        }
+        state.frozen.iter_mut().for_each(|f| self.hold(f, maps.as_deref(), &of_others));
     }
 
     fn run(&self) {
@@ -107,9 +197,7 @@ impl Shared {
                 state = self.wake.wait(state).unwrap();
                 continue;
             }
-            let strict = state.frozen.iter().any(|f| f.strict);
-            let maps = strict.then(|| maps::read(self.memory.pid()).ok()).flatten();
-            state.frozen.iter_mut().for_each(|f| self.hold(f, maps.as_deref()));
+            self.round(&mut state);
             let interval = state.interval;
             state = self.wake.wait_timeout(state, interval).unwrap().0;
         }
@@ -126,12 +214,24 @@ impl Freezer {
         self.shared.state.lock().unwrap()
     }
 
-    /// `strict` keeps it away from all memory that can run, `in_scripts` makes an exception for that of scripts.
-    pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>, strict: bool, in_scripts: bool) {
+    /// Returns what is held now, so that it can be told later whether that is still so.
+    pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>, holder: Holder) -> Held {
+        let id = {
+            let mut state = self.state();
+            state.next += 1;
+            state.next
+        };
+        let held = Held { id, path, kind, bytes, holder };
+        self.put_back(key, held.clone());
+        held
+    }
+
+    /// Freezes what was held before in the same way, with the one who has frozen it.
+    pub fn put_back(&mut self, key: Key, held: Held) {
         {
             let mut state = self.state();
             state.frozen.retain(|f| f.key != key);
-            state.frozen.push(Frozen { key, path, kind, bytes, strict, in_scripts, checked: None });
+            state.frozen.push(Frozen { key, held, checked: None, paused: None });
         }
         self.shared.wake.notify_all();
         if self.thread.is_none() {
@@ -140,9 +240,13 @@ impl Freezer {
         }
     }
 
-    /// What is needed to freeze the value again: the way to it, its type and bytes.
-    pub fn held(&self, key: Key) -> Option<(Path, ValueKind, Vec<u8>)> {
-        self.state().frozen.iter().find(|f| f.key == key).map(|f| (f.path.clone(), f.kind, f.bytes.clone()))
+    pub fn held(&self, key: Key) -> Option<Held> {
+        self.state().frozen.iter().find(|f| f.key == key).map(|f| f.held.clone())
+    }
+
+    /// Frozen values and why they are not being written, if they are not.
+    pub fn states(&self) -> Vec<(Key, Option<Paused>)> {
+        self.state().frozen.iter().map(|f| (f.key, f.paused)).collect()
     }
 
     /// Whether it was frozen.
@@ -153,40 +257,90 @@ impl Freezer {
         state.frozen.len() != before
     }
 
-    /// Entries that the user has frozen, not a script.
-    pub fn keys_of_the_user(&self) -> Vec<Key> {
-        self.state().frozen.iter().filter(|f| !f.strict).map(|f| f.key).collect()
+    /// Entries that the user has frozen or an agent, not a script.
+    pub fn keys_but_of_lua(&self) -> Vec<Key> {
+        self.state().frozen.iter().filter(|f| !f.held.holder.is_lua()).map(|f| f.key).collect()
+    }
+
+    /// Entries that no agent has frozen.
+    pub fn keys_but_of_agents(&self) -> Vec<Key> {
+        self.state().frozen.iter().filter(|f| !f.held.holder.is_agent()).map(|f| f.key).collect()
     }
 
     /// Lets go of everything that scripts have frozen.
-    pub fn release_strict(&self) {
-        self.state().frozen.retain(|f| !f.strict);
+    pub fn release_lua(&self) {
+        self.state().frozen.retain(|f| !f.held.holder.is_lua());
     }
 
     pub fn has_path(&self, key: Key, path: &Path) -> bool {
-        self.state().frozen.iter().any(|f| f.key == key && f.path == *path)
+        self.state().frozen.iter().any(|f| f.key == key && f.held.path == *path)
     }
 
     pub fn keys(&self) -> Vec<Key> {
         self.state().frozen.iter().map(|f| f.key).collect()
     }
 
+    /// Where the user has written values, all of it.
+    pub fn set_of_user(&self, ranges: Vec<Range<u64>>) {
+        self.state().of_user = ranges;
+    }
+
     /// Runs `write` while nothing is being written, and then keeps the new bytes where they belong to a
     /// frozen value. Otherwise the old value would come back.
-    pub fn change<T, E>(&self, addr: u64, bytes: &[u8], write: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    ///
+    /// A value frozen by an agent belongs to the one who changes it now, as far as `by` tells. Returns what was held
+    /// before by others, for [`Self::give_back`].
+    pub fn change<T, E>(
+        &self,
+        addr: u64,
+        bytes: &[u8],
+        by: Option<Holder>,
+        write: impl FnOnce() -> Result<T, E>,
+    ) -> Result<(T, Vec<Taken>), E> {
         let mut state = self.state();
         let done = write()?;
+        let here = range(addr, bytes.len());
+        let mut taken = Vec::new();
         for f in &mut state.frozen {
-            let Ok(start) = follow(&f.path, &self.shared.places) else { continue };
-            for (i, byte) in f.bytes.iter_mut().enumerate() {
+            let held = &mut f.held;
+            let Ok(start) = follow(&held.path, &self.shared.places) else { continue };
+            if !overlap(&range(start, held.bytes.len()), &here) {
+                continue;
+            }
+            for (i, byte) in held.bytes.iter_mut().enumerate() {
                 let at = start.wrapping_add(i as u64).wrapping_sub(addr);
                 if let Some(new) = usize::try_from(at).ok().and_then(|at| bytes.get(at)) {
                     *byte = *new;
                 }
             }
+            if let Some(by) = by.filter(|by| *by != held.holder && held.holder.is_agent()) {
+                taken.push(Taken { key: f.key, id: held.id, from: held.holder, by });
+                held.holder = by;
+            }
         }
-        Ok(done)
+        if by == Some(Holder::User) {
+            state.of_user.push(here);
+        }
+        Ok((done, taken))
     }
+
+    /// The change was undone, so the values belong to whom they did before, unless they were frozen anew since.
+    pub fn give_back(&self, taken: &[Taken]) {
+        for f in &mut self.state().frozen {
+            if let Some(t) = taken.iter().find(|t| (t.key, t.id, t.by) == (f.key, f.held.id, f.held.holder)) {
+                f.held.holder = t.from;
+            }
+        }
+    }
+}
+
+/// A frozen value that someone else has changed, and who had frozen it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Taken {
+    key: Key,
+    id: u64,
+    from: Holder,
+    by: Holder,
 }
 
 impl Drop for Freezer {

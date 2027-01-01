@@ -367,8 +367,11 @@ impl Main {
                     _ if *changed => CHANGED,
                     _ => TEXT,
                 };
+                let paused = value.and_then(|v| v.paused);
+                let color = if paused.is_some() { TEXT } else { color };
                 shown
-                    .when(frozen, |this| this.child(icon("lock").text_color(rgb(ACCENT))))
+                    .when_some(paused, |this, why| this.child(line(why).text_color(rgb(CHANGED))))
+                    .when(frozen && paused.is_none(), |this| this.child(icon("lock").text_color(rgb(ACCENT))))
                     .child(mono(text.clone()).text_color(rgb(color)))
             }
             _ => shown,

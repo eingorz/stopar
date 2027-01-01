@@ -794,6 +794,12 @@ impl Main {
 
     fn undo_last(&mut self, _: &UndoLast, window: &mut Window, cx: &mut Context<Self>) {
         self.run(Command::UndoLast, window, cx, |this, reply, _, cx| match reply {
+            Reply::Undone(Undone::Freeze { .. }) => {
+                this.say("What the agent did with the frozen value is taken back.", cx)
+            }
+            Reply::Undone(Undone::Nothing { .. }) => {
+                this.say("Nothing was taken back. The value is no longer kept as the agent left it.", cx)
+            }
             Reply::Undone(Undone::Write { addr }) => this.say(format!("The value at {addr:X} is back."), cx),
             _ => this.say("The last change of the table is undone.", cx),
         });
