@@ -122,6 +122,17 @@ pub fn value_type(name: &str) -> ValueType {
     }
 }
 
+/// The name of a type that is searched for, whoever began the search.
+pub fn type_label(value_type: ValueType) -> Option<&'static str> {
+    NUMBERS.into_iter().chain(PATTERNS).find(|name| self::value_type(name) == value_type)
+}
+
+/// What the field with the type shows: that of the running search, which cannot be changed, and otherwise the choice of
+/// the user. Snapshots are always compared as the chosen type.
+pub fn shown_type(mode: Mode, running: Option<ValueType>) -> Option<&'static str> {
+    running.filter(|_| mode != Mode::Snapshots).and_then(type_label)
+}
+
 pub fn kind(name: &str) -> Option<Kind> {
     Kind::ALL.into_iter().find(|k| k.to_string() == name)
 }
@@ -177,6 +188,18 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_type_is_that_of_the_running_search() {
+        for name in NUMBERS.into_iter().chain(PATTERNS) {
+            assert_eq!(type_label(value_type(name)), Some(name));
+        }
+        let running = Some(ValueType::Number(Kind::Bytes4));
+        assert_eq!(shown_type(Mode::Value, running), Some("4 Bytes"));
+        assert_eq!(shown_type(Mode::Value, Some(ValueType::Bytes)), Some("Array of bytes"));
+        // Without one, and for snapshots, the user chooses.
+        assert_eq!((shown_type(Mode::Value, None), shown_type(Mode::Snapshots, running)), (None, None));
+    }
 
     #[test]
     fn the_form_becomes_a_command() {

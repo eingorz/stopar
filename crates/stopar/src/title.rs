@@ -319,6 +319,11 @@ impl Main {
         let named = |all: &[&'static str], now: &str| {
             (all.iter().map(|n| (*n).into()).collect(), all.iter().position(|n| *n == now).unwrap_or(0))
         };
+        // The choice of the user stays as it is and comes back with a new scan.
+        let running = self.info.as_ref().filter(|i| !i.steps.is_empty()).and_then(|i| i.value_type);
+        if let (MenuOf::Type, Some(name)) = (of, crate::form::shown_type(self.mode, running)) {
+            return (vec![name.into()], 0);
+        }
         match of {
             MenuOf::How => {
                 let all = How::all(self.first(), self.mode);
