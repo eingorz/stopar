@@ -85,6 +85,7 @@ fn trials() -> Vec<Trial> {
         each("kill_helper_with_active_hook", &None, checks::kill_worker);
         each("kill_ui_with_active_hook", &None, checks::kill_ui);
         each("kill_helper_and_watchdog", &None, checks::kill_both);
+        each("an_interrupted_sleep_is_noticed", &None, checks::interrupted_sleep);
         each("scan_finds_every_type", &None, scan::finds_every_type);
         each("scan_follows_a_value", &None, scan::follows_a_value);
         each("scan_hides_self_changing_values", &None, scan::hides_self_changing);

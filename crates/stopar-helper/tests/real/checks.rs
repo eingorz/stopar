@@ -62,6 +62,50 @@ pub fn runs(rig: &Rig) -> Outcome {
     Ok(())
 }
 
+/// The check in [`runs`] has to see a wait of the program that was broken off. Here this is done on purpose: the main
+/// thread is stopped in the middle of its wait, and the system call returns as if its time were over.
+pub fn interrupted_sleep(kind: Kind) -> Outcome {
+    const TRIES: u64 = 40;
+    let rig = Rig::start(kind, Via::Test, Options { args: &[], ..Default::default() });
+    let early = || rig.mem.read_u64(rig.addr("early_sleeps"));
+    let none = std::ptr::null_mut::<libc::c_void>();
+    let pid = rig.pid;
+    let call = |request, data: *mut libc::c_void| -> Outcome {
+        // SAFETY: the program is a child of this test, and `data` is null or points to registers that live on.
+        let result = unsafe { libc::ptrace(request, pid, none, data) };
+        ensure!(result != -1, "ptrace {request}: {}", std::io::Error::last_os_error());
+        Ok(())
+    };
+    let before = early()?;
+    let mut broken = 0;
+    for i in 0..TRIES {
+        // At another moment of the wait each time.
+        sleep(Duration::from_micros(20_000 + i * 1_370));
+        call(libc::PTRACE_SEIZE, none.cast())?;
+        call(libc::PTRACE_INTERRUPT, none.cast())?;
+        let mut status = 0;
+        // SAFETY: the thread is being stopped, and `status` outlives the call.
+        let stopped = unsafe { libc::waitpid(pid, &raw mut status, libc::__WALL) };
+        ensure!(stopped == pid && libc::WIFSTOPPED(status), "the thread did not stop: {status:#x}");
+        // SAFETY: zeros are valid registers, and the kernel overwrites them.
+        let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
+        call(libc::PTRACE_GETREGS, (&raw mut regs).cast())?;
+        // The kernel would begin the call again, which is how a wait goes on after a stop.
+        if regs.orig_rax as i64 >= 0 && (-516..=-512).contains(&(regs.rax as i64)) {
+            (regs.orig_rax, regs.rax) = (u64::MAX, 0);
+            call(libc::PTRACE_SETREGS, (&raw mut regs).cast())?;
+            broken += 1;
+        }
+        call(libc::PTRACE_DETACH, none.cast())?;
+    }
+    let noticed = early()? - before;
+    eprintln!("{}: {noticed} of {broken} interrupted waits noticed", kind.name());
+    ensure!(broken >= TRIES / 2, "only {broken} waits were interrupted");
+    // The tolerance hides a fifth of them, when they are interrupted at any moment.
+    ensure!(noticed * 10 >= broken * 6, "{noticed} of {broken} interrupted waits were noticed");
+    Ok(())
+}
+
 fn hp(rig: &Rig) -> Result<i32, Failed> {
     Ok(rig.mem.read_u32(rig.addr("hp"))? as i32)
 }

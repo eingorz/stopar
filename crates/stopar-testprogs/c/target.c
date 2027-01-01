@@ -496,11 +496,12 @@ THREAD(hot_thread) {
 }
 
 /* On a busy computer, Sleep in Proton ends up to 1.9 ms early now and then, in several programs at once and also when
- * nothing of Stopar runs. One that was interrupted ends early by any part of its time, up to 40 ms. */
+ * nothing of Stopar runs. One that was interrupted ends early by any part of its time. So that the tolerance hides no more
+ * of those than the 1 ms in native programs, it is the same part of the time: everything is three times as long. */
 #ifdef _WIN32
-enum { SLEEP_TOLERANCE = 3 };
+enum { SLEEP_TOLERANCE = 3, SHORT_SLEEP = 15, LONG_SLEEP = 120 };
 #else
-enum { SLEEP_TOLERANCE = 1 };
+enum { SLEEP_TOLERANCE = 1, SHORT_SLEEP = 5, LONG_SLEEP = 40 };
 #endif
 static void checked_sleep(int ms) {
     u64 start = now_us();
@@ -511,7 +512,7 @@ static void checked_sleep(int ms) {
 THREAD(sleep_thread) {
     (void)arg;
     for (;;) {
-        checked_sleep(40);
+        checked_sleep(LONG_SLEEP);
         g_sleeps++;
     }
     return 0;
@@ -617,7 +618,7 @@ int main(int argc, char **argv) {
         g_ticks++;
         act();
         /* The helper injects its syscall into the main thread, mostly in the middle of this wait. */
-        checked_sleep(5);
+        checked_sleep(SHORT_SLEEP);
     }
     return 0;
 }
