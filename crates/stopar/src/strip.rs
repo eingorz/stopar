@@ -540,7 +540,10 @@ impl Above {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game_keys::tests::Server;
+    use crate::{
+        game_keys::tests::{DELETE, Server},
+        theme::ACCENT_LINE,
+    };
     use std::{os::unix::net::UnixStream, path::PathBuf};
     use stopar_agent::{FromWindow, ToWindow, Tool, VERSION, connect, receive, send};
     use stopar_app::{AgentChange, Config, Fields, ValueKind, Worker, core::Kind};
@@ -579,6 +582,7 @@ mod tests {
             let key = Combination::of(&[0x2e]).unwrap();
             player.strip.set(Some(Wanted { pid, key, of_lua: Vec::new(), corner: Corner::TopRight }));
             player.until("the strip has its key", |p| p.strip.has_key());
+            player.x.until_taken(DELETE, true);
             Some(player)
         }
 
@@ -650,24 +654,32 @@ mod tests {
         assert!(input.rectangles.is_empty());
         assert_eq!(player.x.x.get_input_focus().unwrap().reply().unwrap().focus, player.game);
 
-        player.x.press(&["key", "Delete"]);
+        player.open_line();
         let (_, pressed, _) = player.x.press(&["type", "--delay", "20", "my ammo"]);
         player.x.press(&["key", "Return"]);
         assert_eq!(pressed, 0);
         let said = answer(&mut agent);
         assert!(said.contains("my ammo"), "{said}");
         // What was typed stays when the game loses the focus, and Escape throws it away.
-        player.until("the keyboard", |p| p.x.press(&["key", "b"]).1 == 1);
-        player.x.press(&["key", "Delete", "x"]);
+        player.free();
+        player.open_line();
+        player.x.press(&["key", "x"]);
         let other = player.x.window(Some(1));
         player.until("the strip goes with the game", |p| p.window().is_none());
+        player.until("the keyboard", |p| !p.x.is_writing());
         assert_eq!(player.x.press(&["key", "y"]).1, 1);
+        player.x.until_taken(DELETE, false);
         player.x.focus(player.game);
-        player.x.press(&["key", "Delete", "z", "Return"]);
+        player.open_line();
+        player.x.press(&["key", "z", "Return"]);
         call(&mut agent, 2, "wait_for_player", "{}");
         assert!(answer(&mut agent).contains("\"xz\""));
-        player.x.press(&["key", "Delete", "q", "Escape"]);
-        player.x.press(&["key", "Delete", "r", "Return"]);
+        player.free();
+        player.open_line();
+        player.x.press(&["key", "q", "Escape"]);
+        player.free();
+        player.open_line();
+        player.x.press(&["key", "r", "Return"]);
         call(&mut agent, 3, "wait_for_player", "{}");
         assert!(answer(&mut agent).contains("\"r\""));
         player.x.x.destroy_window(other).unwrap();
@@ -688,23 +700,61 @@ mod tests {
             self.info().question.is_some()
         }
 
-        /// Opens the question. The strip learns about it a moment after the session has it, and until then the key opens
-        /// the line, which is not as high.
+        /// The color of its edge, which says what the strip is about.
+        fn edge(&self) -> Option<u32> {
+            let window = self.window()?;
+            let height = self.x.x.get_geometry(window).ok()?.reply().ok()?.height;
+            let format = ImageFormat::Z_PIXMAP;
+            let image = self.x.x.get_image(format, window, 0, height as i16 / 2, 1, 1, !0).ok()?.reply().ok()?;
+            Some(u32::from_ne_bytes(image.data.get(..4)?.try_into().ok()?) & 0xff_ffff)
+        }
+
+        /// Calls a tool that asks the user, and waits until the strip knows of the question. It learns of it a moment
+        /// after the session, and of the end of the one before as well.
+        fn ask_user(&self, agent: &mut UnixStream, id: u32, tool: &str, args: &str) {
+            self.until("the question before is over", |p| !p.has_question() && p.edge() != Some(CHANGED));
+            call(agent, id, tool, args);
+            self.until("the question", Self::has_question);
+            self.until("the question in the strip", |p| p.edge() == Some(CHANGED));
+        }
+
+        /// How high the strip is. An open question is higher than everything else.
+        fn height(&self) -> u16 {
+            let height = |w| Some(self.x.x.get_geometry(w).ok()?.reply().ok()?.height);
+            self.window().and_then(height).unwrap_or(0)
+        }
+
+        fn shows_question(&self) -> bool {
+            self.height() > 200
+        }
+
+        /// Opens the question that the strip knows of.
         fn open_question(&self) {
-            self.until("the question in the strip", |p| {
-                p.x.press(&["key", "Delete", "sleep", "0.15"]);
-                let height = |w| p.x.x.get_geometry(w).unwrap().reply().unwrap().height;
-                let is_open = p.window().is_some_and(|w| height(w) > 200);
-                if !is_open {
-                    p.x.press(&["key", "Escape", "sleep", "0.1"]);
-                }
-                is_open
+            self.x.until_taken(DELETE, true);
+            self.x.press(&["key", "Delete"]);
+            self.until("the open question", Self::shows_question);
+        }
+
+        /// Presses Enter again and again, which counts once the question could be read.
+        fn allow(&self) {
+            self.until("the answer", |p| {
+                p.x.press(&["key", "Return"]);
+                !p.has_question()
             });
         }
 
-        /// The keyboard belongs to the game again.
+        /// Opens the line for writing.
+        fn open_line(&self) {
+            self.x.until_taken(DELETE, true);
+            self.x.press(&["key", "Delete"]);
+            self.until("the line", |p| p.edge() == Some(ACCENT_LINE));
+        }
+
+        /// What was open is closed, and the keyboard belongs to the game again.
         fn free(&self) {
-            self.until("the keyboard", |p| p.x.press(&["key", "b"]).1 == 1);
+            self.until("the end of the line", |p| p.edge() != Some(ACCENT_LINE) && !p.shows_question());
+            self.until("the keyboard", |p| !p.x.is_writing());
+            assert_eq!(self.x.press(&["key", "b"]).1, 1);
         }
     }
 
@@ -716,46 +766,69 @@ mod tests {
         // SAFETY: it is never freed.
         let get = || unsafe { value.read_volatile() };
         let mut agent = player.agent();
-        call(&mut agent, 1, "set_value", &format!(r#"{{"entry": {entry}, "value": 99}}"#));
-        player.until("the question", Player::has_question);
-        player.open_question();
-        // It is pressed after the question is open and before it may be allowed.
-        player.x.press(&["keydown", "Return", "sleep", "2.5"]);
-        assert!(player.has_question() && get() == 7, "a held key has allowed it");
-        player.x.press(&["keyup", "Return", "sleep", "0.2"]);
-        assert!(player.has_question() && get() == 7);
-        // A new press does.
-        player.x.press(&["key", "Return"]);
-        assert!(answer(&mut agent).contains("done"));
-        assert_eq!(get(), 99);
+        for id in 1.. {
+            let was = get();
+            player.ask_user(&mut agent, id, "set_value", &format!(r#"{{"entry": {entry}, "value": {}}}"#, 98 + id));
+            // It is pressed after the question is open and before it may be allowed.
+            let begin = Instant::now();
+            player.x.press(&["key", "Delete", "sleep", "0.1", "keydown", "Return"]);
+            let is_early = begin.elapsed() < READ_FIRST;
+            if !is_early {
+                // It took so long that this was a press like any other, so it says nothing.
+                assert!(id < 10, "this computer is too busy for the test");
+                player.x.press(&["keyup", "Return"]);
+                player.allow();
+                answer(&mut agent);
+                player.free();
+                continue;
+            }
+            player.until("the open question", Player::shows_question);
+            player.x.press(&["sleep", "2.5"]);
+            assert!(player.has_question() && get() == was, "a held key has allowed it");
+            player.x.press(&["keyup", "Return", "sleep", "0.2"]);
+            assert!(player.has_question() && get() == was);
+            // A new press does.
+            player.x.press(&["key", "Return"]);
+            assert!(answer(&mut agent).contains("done"));
+            assert_eq!(get(), 98 + id);
+            return;
+        }
     }
 
     /// Without an agent, or when too much waits already, the text is there again.
     #[test]
     fn a_message_that_nobody_gets_stays_in_the_line() {
         let Some(player) = Player::new("strip-unsent") else { return };
-        player.x.press(&["key", "Delete"]);
+        player.open_line();
         player.x.press(&["type", "--delay", "20", "my ammo"]);
         player.x.press(&["key", "Return"]);
         player.free();
+        // The session has refused it by now, because it answers one after another.
+        assert!(player.info().talk.written.is_none());
         let mut agent = player.agent();
         player.until("the agent", |p| p.info().talk.with.is_some());
-        thread::sleep(Duration::from_millis(500));
-        player.x.press(&["key", "Delete", "sleep", "0.2", "key", "Return"]);
+        player.open_line();
+        player.x.press(&["key", "Return"]);
         call(&mut agent, 1, "wait_for_player", "{}");
         assert!(answer(&mut agent).contains("[\"my ammo\"]"));
 
         // One that the agent has not read when it leaves comes back, and another agent gets it only when it is sent again.
         player.free();
-        player.x.press(&["key", "Delete", "a", "Return"]);
+        player.open_line();
+        player.x.press(&["key", "a", "Return"]);
         player.until("the message", |p| p.info().talk.written.is_some_and(|w| !w.read));
         let mut other = player.agent();
         drop(agent);
         player.until("the agent is gone", |p| p.info().clients.len() == 1);
-        thread::sleep(Duration::from_millis(600));
         call(&mut other, 1, "status", "{}");
         assert!(!answer(&mut other).contains("player_says"), "it was for somebody else");
-        player.x.press(&["key", "Delete", "sleep", "0.2", "key", "Return"]);
+        // Until the strip has learned of it, the line is empty, and Enter sends nothing.
+        player.until("the message again", |p| {
+            p.free();
+            p.open_line();
+            p.x.press(&["key", "Return"]);
+            p.info().talk.written.is_some()
+        });
         call(&mut other, 2, "wait_for_player", "{}");
         assert!(answer(&mut other).contains("[\"a\"]"));
     }
@@ -811,21 +884,20 @@ mod tests {
         // The screen is 1280 wide and 800 high.
         let at = ConfigureWindowAux::new().x(600).y(500);
         player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
-        call(&mut agent, 1, "set_value", &format!(r#"{{"entry": {entry}, "value": 99}}"#));
+        player.ask_user(&mut agent, 1, "set_value", &format!(r#"{{"entry": {entry}, "value": 99}}"#));
         player.until("the strip on the screen", |p| {
             strip(p).is_some_and(|(x, y, w, _)| x >= 600 && y >= 500 && i32::from(x) + i32::from(w) <= 1280)
         });
         player.open_question();
-        player.x.press(&["key", "Return"]);
-        assert!(player.has_question());
-        // The question is higher than what is left of the game, so it never counts as read.
+        // It is higher than what is left of the game now, so it does not count as read any more.
         let at = ConfigureWindowAux::new().x(600).y(700);
         player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
+        player.until("the strip has followed", |p| strip(p).is_some_and(|(_, y, ..)| y >= 700));
         player.x.press(&["sleep", "1.6", "key", "Return", "sleep", "0.3"]);
         assert!(player.has_question(), "nobody could read it");
         let at = ConfigureWindowAux::new().x(0).y(0);
         player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
-        player.x.press(&["sleep", "1.6", "key", "Return"]);
+        player.allow();
         assert!(answer(&mut agent).contains("done"));
     }
 
@@ -844,9 +916,7 @@ mod tests {
         let mut agent = player.agent();
         let asked = |p: &Player| p.info().question.is_some();
 
-        call(&mut agent, 1, "set_value", &args);
-        player.until("the question", asked);
-        thread::sleep(Duration::from_millis(600));
+        player.ask_user(&mut agent, 1, "set_value", &args);
         // The keys of the search, and Enter before the question is open, are for the game.
         assert_eq!(player.x.press(&["key", "Home", "End", "Return"]).1, 3);
         assert!(asked(&player));
@@ -855,26 +925,21 @@ mod tests {
         player.x.press(&["key", "Escape"]);
         assert!(answer(&mut agent).contains("refused"));
         assert_eq!(get(), 7);
-        player.until("the keyboard", |p| p.x.press(&["key", "b"]).1 == 1);
+        player.free();
 
         let args = args.replace("99", "98");
-        call(&mut agent, 2, "set_value", &args);
-        player.until("the question", asked);
-        thread::sleep(Duration::from_millis(600));
+        player.ask_user(&mut agent, 2, "set_value", &args);
         player.x.press(&["key", "--delay", "0", "Delete", "Return"]);
         assert!(asked(&player) && get() == 7);
-        thread::sleep(READ_FIRST + Duration::from_millis(300));
         let question = player.info().question.unwrap();
-        player.x.press(&["key", "Return"]);
+        player.allow();
         assert!(answer(&mut agent).contains("done"));
         assert_eq!((get(), player.strip.answered()), (98, question.id));
 
         // One that is over while it is on the screen: Enter does not agree to the next one.
-        player.until("the keyboard", |p| p.x.press(&["key", "b"]).1 == 1);
-        call(&mut agent, 3, "set_value", &args.replace("98", "97"));
-        player.until("the question", asked);
-        thread::sleep(Duration::from_millis(600));
-        player.x.press(&["key", "Delete"]);
+        player.free();
+        player.ask_user(&mut agent, 3, "set_value", &args.replace("98", "97"));
+        player.open_question();
         thread::sleep(READ_FIRST + Duration::from_millis(300));
         let id = player.info().question.unwrap().id;
         player.ask(Command::AnswerAgent { id, allow: true, reason: String::new() });
@@ -889,11 +954,12 @@ mod tests {
         let id = player.info().question.unwrap().id;
         player.ask(Command::AnswerAgent { id, allow: false, reason: String::new() });
         answer(&mut agent);
-        call(&mut agent, 5, "write_bytes", &format!(r#"{{"address": "{address}", "bytes": "05"}}"#));
-        player.until("the question", asked);
+        player.free();
+        player.ask_user(&mut agent, 5, "write_bytes", &format!(r#"{{"address": "{address}", "bytes": "05"}}"#));
         assert!(matches!(player.info().question.unwrap().change, AgentChange::Bytes { .. }));
-        thread::sleep(Duration::from_millis(600));
+        let height = player.height();
         player.x.press(&["key", "Delete"]);
+        player.until("the line", |p| p.height() > height && !p.shows_question());
         thread::sleep(READ_FIRST + Duration::from_millis(300));
         player.x.press(&["key", "Return"]);
         thread::sleep(Duration::from_millis(300));

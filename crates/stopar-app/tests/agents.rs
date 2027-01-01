@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use std::{
     cell::UnsafeCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     os::unix::net::UnixStream,
@@ -14,8 +14,8 @@ use std::{
 };
 use stopar_agent::{FromWindow, ToWindow, Tool, VERSION, connect, receive, send};
 use stopar_app::{
-    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, GuidedInfo, Hears, Key,
-    KeysWork, Origin, PlayerKey, PlayerKeys, Reply, Selection, Session, Talk, ValueKind, Worker,
+    AgentChange, AgentInfo, AgentLine, AgentLineState, AgentQuestion, Command, Config, Error, Fields, GuidedInfo,
+    Hears, Key, KeysWork, Origin, PlayerKey, PlayerKeys, Reply, Selection, Session, Talk, ValueKind, Worker,
     core::{Compare, FloatMatch, Kind, ValueType},
 };
 use stopar_target::Memory;
@@ -145,7 +145,11 @@ impl User {
     }
 
     fn allow(&self, on: bool) {
-        self.ask(Command::AllowAgents { on }).unwrap();
+        // A program that another test starts in this moment holds the lock of the socket for an instant.
+        until("the access", || match self.ask(Command::AllowAgents { on }) {
+            Err(e) if e.to_string().contains("another window") => false,
+            other => other.map(|_| true).unwrap(),
+        });
     }
 
     fn info(&self) -> AgentInfo {
@@ -193,13 +197,17 @@ impl User {
         stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         send(&mut stream, &ToWindow::Hello { version: VERSION, name: name.into() }).unwrap();
         assert_eq!(receive::<FromWindow>(&mut stream).unwrap(), FromWindow::Welcome);
-        Agent { stream, next: 0 }
+        Agent { stream, next: 0, open: HashSet::new(), early: HashMap::new() }
     }
 }
 
 struct Agent {
     stream: UnixStream,
     next: u32,
+    /// Calls without an answer so far.
+    open: HashSet<u32>,
+    /// Answers that came before the test has asked for them. Each call has a thread of its own, so they come in any order.
+    early: HashMap<u32, Result<Value, String>>,
 }
 
 impl Agent {
@@ -207,14 +215,22 @@ impl Agent {
         self.next += 1;
         let tool = Tool::parse(name, args).unwrap();
         send(&mut self.stream, &ToWindow::Call { id: self.next, tool }).unwrap();
+        self.open.insert(self.next);
         self.next
     }
 
     /// `None` when the connection has ended.
     fn wait(&mut self, wanted: u32) -> Option<Result<Value, String>> {
         loop {
+            if let Some(result) = self.early.remove(&wanted) {
+                return Some(result);
+            }
+            assert!(self.open.contains(&wanted), "{wanted} has its answer already");
             match receive(&mut self.stream) {
-                Ok(FromWindow::Answer { id, result }) if id == wanted => return Some(result),
+                Ok(FromWindow::Answer { id, result }) => {
+                    assert!(self.open.remove(&id), "nobody waits for {id}: {result:?}");
+                    self.early.insert(id, result);
+                }
                 Ok(FromWindow::Progress { .. }) => {}
                 Ok(other) => panic!("{other:?}"),
                 Err(_) => return None,
@@ -228,12 +244,59 @@ impl Agent {
     }
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+fn until(what: &str, done: impl FnMut() -> bool) {
+    just_before(what, done);
+}
+
+/// The same, and returns a moment right before it was so, however long this thread had to wait for the processor.
+fn just_before(what: &str, mut done: impl FnMut() -> bool) -> Instant {
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !done() {
-        assert!(Instant::now() < deadline, "{what}");
+    let mut last = Instant::now();
+    loop {
+        let now = Instant::now();
+        if done() {
+            return last;
+        }
+        last = now;
+        assert!(now < deadline, "{what}");
         sleep(Duration::from_millis(5));
     }
+}
+
+/// An agent and the other end of its connection, with two open calls.
+fn two_calls() -> (Agent, UnixStream) {
+    let (stream, window) = UnixStream::pair().unwrap();
+    let mut agent = Agent { stream, next: 0, open: HashSet::new(), early: HashMap::new() };
+    assert_eq!((agent.start("status", json!({})), agent.start("cancel_job", json!({}))), (1, 2));
+    (agent, window)
+}
+
+fn answers(window: &mut UnixStream, id: u32) {
+    send(window, &FromWindow::Answer { id, result: Ok(json!(id)) }).unwrap();
+}
+
+/// What these tests rely on: an answer may come before the test asks for it, and none comes that nobody waits for.
+#[test]
+fn answers_come_in_any_order() {
+    let (mut agent, mut window) = two_calls();
+    [1, 2].into_iter().for_each(|id| answers(&mut window, id));
+    assert_eq!([2, 1].map(|id| agent.wait(id).unwrap().unwrap()), [json!(2), json!(1)]);
+}
+
+#[test]
+#[should_panic = "nobody waits for 3"]
+fn an_answer_that_nobody_waits_for_is_a_mistake() {
+    let (mut agent, mut window) = two_calls();
+    answers(&mut window, 3);
+    agent.wait(1);
+}
+
+#[test]
+#[should_panic = "nobody waits for 2"]
+fn a_second_answer_is_a_mistake() {
+    let (mut agent, mut window) = two_calls();
+    [2, 2].into_iter().for_each(|id| answers(&mut window, id));
+    agent.wait(1);
 }
 
 #[test]
@@ -1060,12 +1123,14 @@ fn number_never_loses_the_value(case: &str) {
     let id = agent.start("search_with_player", begin);
     user.sound();
     sleep(Duration::from_millis(1050));
+    let mut begun = None;
     if case == "a key before" {
         // The number is from after the key, whose round may have read the value too early.
+        begun = Some(Instant::now());
         user.press(PlayerKey::Changed);
         game.set(799_999);
     }
-    user.ask(Command::TellAgent { text: "a number".into(), begun: None }).unwrap();
+    user.ask(Command::TellAgent { text: "a number".into(), begun }).unwrap();
     agent.wait(id).unwrap().unwrap();
     let mut value = json!(game.get());
     match case {
@@ -1121,8 +1186,7 @@ fn a_late_agent_brings_the_value_back(case: &str) {
     let in_first = ["the first values", "a slow writer", "a key after it"].contains(&case);
     game.set(if in_first { first - 1 } else { first });
     let id = agent.start("search_with_player", args(first));
-    until("the first values", || is_read(0));
-    let mut begun = Some(Instant::now());
+    let mut begun = Some(just_before("the first values", || is_read(0)));
     if case == "a slow writer" {
         sleep(Duration::from_millis(1200));
     }
@@ -1131,13 +1195,13 @@ fn a_late_agent_brings_the_value_back(case: &str) {
         sleep(Duration::from_millis(1050));
         // The key comes, but the game takes the round away only after that was read.
         user.press(PlayerKey::Changed);
-        until("the round", || is_read(1));
+        begun = Some(just_before("the round", || is_read(1)));
         game.set(first - 1);
         assert_eq!(user.info().guided.unwrap().results, Some(0));
-        begun = None;
         if case == "nothing left" {
             // Long after the round, so that only what it has left says that it was wrong.
             sleep(Duration::from_millis(1200));
+            begun = None;
         }
     }
     user.ask(Command::TellAgent { text: "a number".into(), begun }).unwrap();
@@ -1194,9 +1258,10 @@ fn a_spoiled_round_with_another_one_after_it_is_forgotten() {
     // Three other values change now and then stay as they are.
     game.units(&[77, 78, 79]);
     user.press(PlayerKey::Changed);
-    until("the round", || user.info().guided.is_some_and(|g| g.rounds.len() == 1 && !g.reading));
+    let round = || user.info().guided.is_some_and(|g| g.rounds.len() == 1 && !g.reading);
+    let begun = Some(just_before("the round", round));
     game.set(899_999);
-    user.ask(Command::TellAgent { text: "its 899999".into(), begun: None }).unwrap();
+    user.ask(Command::TellAgent { text: "its 899999".into(), begun }).unwrap();
     agent.wait(id).unwrap().unwrap();
     sleep(Duration::from_millis(1100));
     user.press(PlayerKey::Same);
@@ -1580,7 +1645,7 @@ fn a_value_an_agent_keeps_alone_never_gets_elsewhere() {
     agent.call("freeze", json!({"entry": key.number(), "on": true, "value": 777})).unwrap();
     until("the first place", || first.get() == 777);
     pointer.set(second.addr());
-    assert_eq!(second.get(), 777, "other data of the game is as before");
+    until("other data of the game is as before", || second.get() == 777);
 
     let (rwx, ro) = (pages(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC), pages(libc::PROT_READ));
     let (written, kept) = (Cell::new(5), Cell::new(6));
@@ -1597,6 +1662,7 @@ fn a_value_an_agent_keeps_alone_never_gets_elsewhere() {
         (kept.addr(), 6, "you have set"),
     ] {
         pointer.set(place);
+        until(why, || user.values(key).paused.is_some_and(|paused| paused.contains(why)));
         assert_eq!(read(place), was, "{why}");
         let value = user.values(key);
         assert!(value.frozen && value.paused.unwrap().contains(why), "{value:?}");
@@ -1606,12 +1672,12 @@ fn a_value_an_agent_keeps_alone_never_gets_elsewhere() {
     // The memory itself can change as well.
     let data = pages(libc::PROT_READ | libc::PROT_WRITE);
     pointer.set(data);
-    assert_eq!((read(data), user.values(key).paused), (777, None));
+    until("the frozen value is back", || (read(data), user.values(key).paused) == (777, None));
     // SAFETY: the mapping from above.
     unsafe {
         let all = libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC;
         assert_eq!(libc::mprotect(data as *mut _, 4096, all), 0);
-        sleep(Duration::from_millis(100));
+        until("it is not written any more", || user.values(key).paused.is_some());
         (data as *mut u32).write_volatile(3);
     }
     sleep(Duration::from_millis(100));
@@ -1696,6 +1762,7 @@ fn undo_never_replaces_what_the_user_did_later() {
     agent.call("freeze", json!({"entry": key.number(), "on": true, "value": 40})).unwrap();
     until("the frozen value", || first.get() == 40);
     pointer.set(second.addr());
+    until("the frozen value there", || second.get() == 40);
     assert_eq!(user.undo(), Undone::Freeze { key });
     assert_eq!((first.get(), second.get(), user.values(key).frozen), (40, 40, false));
 }
@@ -1709,6 +1776,7 @@ fn what_the_user_has_set_is_released_only_with_a_question() {
     let entry = user.number(cell.addr());
     let (on, off) = (json!({"entry": entry, "on": true, "value": 40}), json!({"entry": entry, "on": false}));
     agent.call("freeze", on.clone()).unwrap();
+    until("the frozen value", || cell.get() == 40);
     // Not through the entry, for example in the results.
     let kind = ValueKind::Number(Kind::Bytes4);
     user.ask(Command::WriteValue { addr: cell.addr(), kind, text: "60".into() }).unwrap();
@@ -1718,10 +1786,12 @@ fn what_the_user_has_set_is_released_only_with_a_question() {
     assert!(matches!(user.undo(), stopar_app::Undone::Write { .. }));
     until("the value of the agent", || cell.get() == 40);
     agent.call("freeze", json!({"entry": entry, "on": true, "value": 41})).unwrap();
-    assert_eq!((user.undo(), user.undo()), {
-        let key = Key::from_number(entry);
-        (stopar_app::Undone::Freeze { key }, stopar_app::Undone::Freeze { key })
-    });
+    until("the next value of the agent", || cell.get() == 41);
+    let undone = stopar_app::Undone::Freeze { key: Key::from_number(entry) };
+    assert_eq!(user.undo(), undone);
+    // The thread that keeps values writes it. Undo takes back only what is there, so the user has to see it first.
+    until("the value of the agent again", || cell.get() == 40);
+    assert_eq!(user.undo(), undone);
     assert_eq!(cell.get(), 30);
 
     // Also when they have agreed to freeze what they had written before.
@@ -1738,7 +1808,7 @@ fn what_the_user_has_set_is_released_only_with_a_question() {
     agent.call("freeze", json!({"entry": key.number(), "on": true, "value": 5})).unwrap();
     user.ask(Command::SetEntryValue { key, text: "9".into() }).unwrap();
     pointer.set(second.addr());
-    assert_eq!(second.get(), 9);
+    until("the value of the user there", || second.get() == 9);
     user.answers(&mut agent, "freeze", json!({"entry": key.number(), "on": false}), false).unwrap_err();
 }
 
@@ -1758,7 +1828,7 @@ fn a_release_is_always_in_the_history_and_in_the_list() {
     assert_eq!(user.undo(), stopar_app::Undone::Freeze { key });
     cell.set(2);
     pointer.set(cell.addr());
-    assert!(cell.get() == 5 && user.values(key).frozen);
+    until("the frozen value", || cell.get() == 5 && user.values(key).frozen);
 }
 
 #[test]
@@ -1996,10 +2066,26 @@ fn a_question_without_an_answer_ends_as_refused() {
     all.push(("toggle_script", json!({"entry": script, "on": true}), 0));
     all.push(("set_speed", json!({"speed": 2}), 0));
     for (tool, args, _) in all {
-        let id = agent.start(tool, args);
-        let question = user.question(0);
-        let text = agent.wait(id).unwrap().unwrap_err();
-        assert!(text.contains("has not answered"), "{tool}: {text}");
+        let question = loop {
+            let before = user.info().lines.last().map_or(0, |l| l.id);
+            let id = agent.start(tool, args.clone());
+            let mut question = None;
+            until("the question or its end", || {
+                let info = user.info();
+                question = question.take().or(info.question);
+                let is_over = |l: &AgentLine| l.id > before && l.state != AgentLineState::Running;
+                question.is_some() || info.lines.last().is_some_and(is_over)
+            });
+            let text = agent.wait(id).unwrap().unwrap_err();
+            assert!(text.contains("has not answered"), "{tool}: {text}");
+            if let Some(question) = question {
+                break question;
+            }
+            // This thread had to wait for the processor for longer than the question was open.
+            user.allow(false);
+            user.allow(true);
+            agent = user.agent();
+        };
         assert!(user.answer(question.id, true).is_err(), "{tool}: it is too late");
         assert_eq!((cell.get(), user.info().question), (30, None));
         // Without this, the pause would come sooner than all of them.
@@ -2129,8 +2215,8 @@ fn a_script_is_shown_whole_and_stays_foreign() {
 
 #[test]
 fn two_agents_take_turns() {
-    // The pause after a question nobody has answered is half a second here.
-    let user = User::new("two", Duration::from_secs(6));
+    // The pause after a question nobody has answered is two seconds here.
+    let user = User::new("two", Duration::from_secs(24));
     user.allow(true);
     let (mut one, mut two) = (user.agent_named("One"), user.agent_named("Two"));
     let cell = Cell::new(30);
@@ -2147,7 +2233,7 @@ fn two_agents_take_turns() {
     assert!(user.answer(question.id, true).is_err());
     let _ = id;
     assert!(two.call("set_value", json!({"entry": entry, "value": 42})).unwrap_err().contains("does not ask again"));
-    sleep(Duration::from_millis(600));
+    sleep(Duration::from_millis(2100));
     let id = two.start("set_value", json!({"entry": entry, "value": 42}));
     user.answer(user.question(0).id, true).unwrap();
     two.wait(id).unwrap().unwrap();
@@ -2374,7 +2460,7 @@ fn an_answer_above_the_game_is_only_for_memory_that_holds_just_data() {
     agent.wait(id).unwrap().unwrap();
     until("the frozen value", || read(page) == 5);
     protect(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
-    sleep(Duration::from_millis(50));
+    until("it is not written any more", || user.values(Key::from_number(entry)).paused.is_some());
     // SAFETY: as above.
     unsafe { (page as *mut u32).write_volatile(9) };
     sleep(Duration::from_millis(100));

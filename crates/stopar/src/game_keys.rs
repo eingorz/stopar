@@ -631,6 +631,9 @@ pub mod tests {
     };
 
     const GAME: u32 = 1234;
+    /// Names of keys in X.
+    pub const DELETE: u32 = 0xffff;
+    const END: u32 = 0xff57;
 
     fn key(id: u32, keys: &[u8]) -> LuaKeys {
         LuaKeys { id, keys: keys.to_vec() }
@@ -712,19 +715,77 @@ pub mod tests {
         /// how many were pressed and released.
         pub fn press(&self, args: &[&str]) -> (Vec<u32>, usize, usize) {
             assert!(Command::new("xdotool").env("DISPLAY", &self.display).args(args).status().unwrap().success());
-            thread::sleep(Duration::from_millis(150));
-            self.x.sync().unwrap();
-            let (mut pressed, mut released) = (0, Vec::new());
-            while let Some(event) = self.x.poll_for_event().unwrap() {
-                match event {
-                    Event::KeyPress(_) => pressed += 1,
-                    Event::KeyRelease(key) => released.push(key.detail),
-                    _ => {}
+            let (mut pressed, mut released, mut told) = (0, Vec::new(), Vec::new());
+            // Stopar decides about each key first, so the last ones may come later. It is over once nothing has come for
+            // a while.
+            let mut last = Instant::now();
+            while last.elapsed() < Duration::from_millis(150) {
+                thread::sleep(Duration::from_millis(5));
+                self.x.sync().unwrap();
+                while let Some(event) = self.x.poll_for_event().unwrap() {
+                    match event {
+                        Event::KeyPress(_) => pressed += 1,
+                        Event::KeyRelease(key) => released.push(key.detail),
+                        _ => continue,
+                    }
+                    last = Instant::now();
+                }
+                for id in self.told.1.try_iter() {
+                    told.push(id);
+                    last = Instant::now();
                 }
             }
             let count = released.len();
             *self.released.borrow_mut() = released;
-            (self.told.1.try_iter().collect(), pressed, count)
+            (told, pressed, count)
+        }
+
+        #[track_caller]
+        pub fn until(&self, what: &str, mut done: impl FnMut() -> bool) {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// The server does nothing for others meanwhile, so what is taken here for an instant is missing nobody.
+        fn alone<T>(&self, run: impl FnOnce() -> T) -> T {
+            self.x.grab_server().unwrap().check().unwrap();
+            let result = run();
+            self.x.ungrab_server().unwrap().check().unwrap();
+            result
+        }
+
+        /// Waits until Stopar has taken the key from the game, or has given it back. The server lets nobody else take it
+        /// meanwhile. By its name in X.
+        #[track_caller]
+        pub fn until_taken(&self, keysym: u32, taken: bool) {
+            let code = codes_of(&self.x, &[keysym]).unwrap()[0];
+            let (mode, plain) = (GrabMode::ASYNC, ModMask::from(0u16));
+            self.until(if taken { "the key is taken" } else { "the key is free" }, || {
+                let is_free = self.alone(|| {
+                    let own = self.x.grab_key(false, self.root, plain, code, mode, mode).unwrap().check();
+                    if own.is_ok() {
+                        self.x.ungrab_key(code, self.root, plain).unwrap().check().unwrap();
+                    }
+                    own.is_ok()
+                });
+                is_free != taken
+            });
+        }
+
+        /// Whether the whole keyboard belongs to somebody, as while a line is open.
+        pub fn is_writing(&self) -> bool {
+            let mode = GrabMode::ASYNC;
+            self.alone(|| {
+                let grab = self.x.grab_keyboard(false, self.root, x11rb::CURRENT_TIME, mode, mode).unwrap();
+                let is_free = grab.reply().unwrap().status == GrabStatus::SUCCESS;
+                if is_free {
+                    self.x.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap().check().unwrap();
+                }
+                !is_free
+            })
         }
     }
 
@@ -826,17 +887,19 @@ pub mod tests {
         assert_eq!(x.press(&["key", "Home"]).0, [7]);
         // Once it appears, other programs have their keys back.
         let game = x.window(Some(GAME));
-        thread::sleep(LOOK + Duration::from_millis(300));
-        assert!(!player.is_everywhere());
+        x.until("the window is known", || !player.is_everywhere());
         x.focus(other);
         assert_eq!(x.press(&["key", "Home", "End"]), (vec![], 2, 2));
         x.focus(game);
+        x.until_taken(END, true);
         let (told, pressed, _) = x.press(&["key", "Home", "End"]);
         assert_eq!((told, pressed), (vec![7, 8], 0));
         // A new window of the game, for example for the whole screen.
         x.x.destroy_window(game).unwrap().check().unwrap();
+        x.focus(other);
+        x.until_taken(END, false);
         x.window(Some(GAME));
-        thread::sleep(LOOK + Duration::from_millis(300));
+        x.until_taken(END, true);
         let (told, pressed, _) = x.press(&["key", "End"]);
         assert_eq!((told, pressed), (vec![8], 0));
     }
@@ -906,24 +969,27 @@ pub mod tests {
         assert_eq!(x.press(&["key", "Delete"]).1, 1);
         assert!(told.try_recv().is_err() && keys.place().is_none());
         x.focus(game);
+        x.until_taken(DELETE, true);
         let place = keys.place().unwrap();
         assert_eq!((place.x, place.y, place.width, place.height), (0, 0, 99, 99));
         assert_eq!(x.press(&["key", "Delete"]).1, 0);
         x.focus(other);
-        thread::sleep(Duration::from_millis(100));
+        x.until("the keyboard is free", || !x.is_writing());
         assert_eq!(x.press(&["key", "a"]).1, 1);
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [Told::Pressed(1), Told::Closed]);
         // The game ends in the middle of writing.
         x.focus(game);
+        x.until_taken(DELETE, true);
         assert_eq!(x.press(&["key", "Delete"]).1, 0);
         x.x.destroy_window(game).unwrap().check().unwrap();
         x.focus(other);
-        thread::sleep(LOOK + Duration::from_millis(200));
+        x.until("the keyboard is free", || !x.is_writing());
         assert_eq!(x.press(&["key", "a"]).1, 1);
         // Stopar ends.
+        x.until_taken(DELETE, false);
         let game = x.window(Some(GAME));
-        thread::sleep(LOOK + Duration::from_millis(200));
         x.focus(game);
+        x.until_taken(DELETE, true);
         assert_eq!(x.press(&["key", "Delete"]).1, 0);
         drop(keys);
         assert_eq!(x.press(&["key", "Delete", "a"]).1, 2);

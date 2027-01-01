@@ -79,6 +79,19 @@ fn ask(worker: &Worker, command: Command) -> Result<Reply, Error> {
     receiver.recv_timeout(Duration::from_secs(60)).unwrap_or(Err(Error::Internal))
 }
 
+/// A program that another test starts in this moment holds the lock of the socket for an instant.
+fn allow(worker: &Worker) -> Outcome {
+    let mut failed = None;
+    wait_until("the access", || match ask(worker, Command::AllowAgents { on: true }) {
+        Err(e) if e.to_string().contains("another window") => false,
+        other => {
+            failed = other.err();
+            true
+        }
+    })?;
+    failed.map_or(Ok(()), |e| Err(e.into()))
+}
+
 struct Player {
     rig: Rig,
     worker: Worker,
@@ -112,7 +125,7 @@ impl Player {
         let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
         let worker = Worker::start(Config { agent_question: patience, ..config });
         ask(&worker, Command::Attach { pid: rig.pid })?;
-        ask(&worker, Command::AllowAgents { on: true })?;
+        allow(&worker)?;
         Ok(Self { rig, worker, agent: Agent::start(&folder)? })
     }
 
@@ -229,7 +242,7 @@ pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
     ensure!(agent.call("status", json!({}))?.is_err_and(|e| e.contains("Agents")), "it still has access");
     p.hit()?;
     wait_until("the frozen value without the agent", || p.health().is_ok_and(|h| h == 300.))?;
-    ask(&p.worker, Command::AllowAgents { on: true })?;
+    allow(&p.worker)?;
     p.agree("freeze", json!({"entry": entry, "on": false}))?;
     p.hit()?;
     ensure!(p.health()? == 287., "{}", p.health()?);
@@ -465,7 +478,7 @@ pub fn killed(kind: Kind) -> Outcome {
     // The socket of the killed window is replaced by the next one, and the same agent goes on.
     let worker = Worker::start(config);
     ask(&worker, Command::Attach { pid: rig.pid })?;
-    ask(&worker, Command::AllowAgents { on: true })?;
+    allow(&worker)?;
     let status = agent.get("status", json!({}))?;
     ensure!(status["game"]["running"] == true, "{status}");
     code_unchanged(&rig, &before)?;
@@ -476,7 +489,7 @@ pub fn killed(kind: Kind) -> Outcome {
 pub fn role(args: &[String]) {
     let worker = Worker::start(agent_config(&args[1]).unwrap().0);
     ask(&worker, Command::Attach { pid: args[0].parse().unwrap() }).unwrap();
-    ask(&worker, Command::AllowAgents { on: true }).unwrap();
+    allow(&worker).unwrap();
     println!("ready");
     loop {
         if let Ok(Reply::Agents(AgentInfo { question: Some(question), .. })) = ask(&worker, Command::AgentInfo) {
@@ -599,7 +612,7 @@ pub fn examples_of_scripts(kind: Kind) -> Outcome {
                 p.does(name, false)?;
                 // The same is not asked again for a while, and another game begins without that.
                 ask(&p.worker, Command::AllowAgents { on: false })?;
-                ask(&p.worker, Command::AllowAgents { on: true })?;
+                allow(&p.worker)?;
                 // The server learns only from a call that the connection has ended.
                 wait_until("the agent is back", || {
                     p.agent.call("status", json!({})).is_ok_and(|status| status.is_ok())
@@ -1065,7 +1078,10 @@ pub fn lua_ends_with_the_game(kind: Kind) -> Outcome {
             if let Ok(Ok(Reply::Agents(AgentInfo { question: Some(question), .. }))) = info.recv() {
                 // SAFETY: we started the process.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
-                sleep(Duration::from_millis(100));
+                // Its parent is this process, which has not waited for it, so it stays there as one that has ended.
+                while stopar_target::Memory::open(pid).is_ok_and(|memory| memory.is_alive()) {
+                    sleep(Duration::from_millis(5));
+                }
                 let allow = Command::AnswerAgent { id: question.id, allow: true, reason: String::new() };
                 queue.send(Origin::User, allow, |_| {});
                 return;
@@ -1084,7 +1100,7 @@ pub fn lua_ends_with_the_game(kind: Kind) -> Outcome {
     ask(&p.worker, Command::AllowAgents { on: false })?;
     sleep(Duration::from_millis(100));
     ensure!(p.lua()?.state == LuaState::Running, "it ended with the agent");
-    ask(&p.worker, Command::AllowAgents { on: true })?;
+    allow(&p.worker)?;
     wait_until("the agent is back", || p.agent.call("status", json!({})).is_ok_and(|status| status.is_ok()))?;
     // Another game is opened, and the one before is over.
     p.restart(kind, via, &[])?;
@@ -1274,8 +1290,7 @@ pub fn lua_leaves_the_user_alone(kind: Kind) -> Outcome {
     // They are still held, and the speed is the one of the user.
     p.rig.mem.write(amount(0), &5u32.to_le_bytes())?;
     p.rig.mem.write(health, &5u32.to_le_bytes())?;
-    sleep(Duration::from_millis(200));
-    unchanged("after its end")?;
+    wait_until("the frozen values", || unchanged("after its end").is_ok()).or_else(|_| unchanged("after its end"))?;
     ensure!(p.speed() == 2., "the speed of the user is gone: {}", p.speed());
     // What its `[DISABLE]` would write there is left out, whoever ends it.
     let note = "this belongs to the user";
@@ -1395,7 +1410,7 @@ pub fn lua_ends_with_the_helper(kind: Kind) -> Outcome {
     fs::copy(HELPER, &helper)?;
     let worker = Worker::start(Config { helper: helper.clone(), ..config });
     ask(&worker, Command::Attach { pid: rig.pid })?;
-    ask(&worker, Command::AllowAgents { on: true })?;
+    allow(&worker)?;
     let p = Player { agent: Agent::start(&folder)?, rig, worker };
     let before = code(&p.rig)?;
     let text = "[ENABLE]\naobscanmodule(shot,$process,8B 01 29 D0 89 01 0F 1F 84)\nshot+2:\n  nop 2\n{$lua}\n\

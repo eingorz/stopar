@@ -2,6 +2,7 @@
 
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
@@ -19,6 +20,9 @@ struct Mcp {
     output: BufReader<ChildStdout>,
     next: u32,
     progress: Vec<Value>,
+    /// Requests without an answer so far, and answers that came before the test has asked for them.
+    open: HashSet<u32>,
+    early: HashMap<u32, Value>,
 }
 
 impl Drop for Mcp {
@@ -38,7 +42,7 @@ impl Mcp {
             .spawn()
             .unwrap();
         let (input, output) = (child.stdin.take(), BufReader::new(child.stdout.take().unwrap()));
-        Self { child, input, output, next: 0, progress: Vec::new() }
+        Self { child, input, output, next: 0, progress: Vec::new(), open: HashSet::new(), early: HashMap::new() }
     }
 
     /// As clients did before the version 2026-07-28 of the protocol.
@@ -67,19 +71,33 @@ impl Mcp {
     fn begin(&mut self, method: &str, params: Value) -> u32 {
         self.next += 1;
         self.write(&json!({"jsonrpc": "2.0", "id": self.next, "method": method, "params": params}));
+        self.open.insert(self.next);
         self.next
+    }
+
+    /// Reads one message.
+    fn read(&mut self) {
+        let mut line = String::new();
+        assert!(self.output.read_line(&mut line).unwrap() > 0, "stopar-mcp has ended");
+        let message: Value = serde_json::from_str(&line).expect("only messages on standard output");
+        if message["method"] == "notifications/progress" {
+            self.progress.push(message["params"].clone());
+        } else if message["id"].is_null() && message["error"].is_object() {
+            // About a line that could not be read, so it is not known which request it was.
+        } else {
+            let id = message["id"].as_u64().and_then(|id| u32::try_from(id).ok());
+            let id = id.filter(|id| self.open.remove(id)).unwrap_or_else(|| panic!("nobody waits for {message}"));
+            self.early.insert(id, message);
+        }
     }
 
     fn wait(&mut self, id: u32) -> Value {
         loop {
-            let mut line = String::new();
-            assert!(self.output.read_line(&mut line).unwrap() > 0, "stopar-mcp has ended");
-            let message: Value = serde_json::from_str(&line).expect("only messages on standard output");
-            if message["method"] == "notifications/progress" {
-                self.progress.push(message["params"].clone());
-            } else if message["id"] == id {
+            if let Some(message) = self.early.remove(&id) {
                 return message;
             }
+            assert!(self.open.contains(&id), "{id} has its answer already");
+            self.read();
         }
     }
 
@@ -116,8 +134,20 @@ fn window(runtime: &Path) -> Worker {
     };
     let worker = Worker::start(config);
     ask(&worker, Do::Attach { pid: std::process::id() as i32 });
-    ask(&worker, Do::AllowAgents { on: true });
+    allow(&worker);
     worker
+}
+
+/// A program that another test starts in this moment holds the lock of the socket for an instant.
+fn allow(worker: &Worker) {
+    until("the access", || {
+        let (sender, receiver) = channel();
+        worker.send(Origin::User, Do::AllowAgents { on: true }, move |reply| sender.send(reply).unwrap());
+        match receiver.recv().unwrap() {
+            Err(e) if e.to_string().contains("another window") => false,
+            other => other.map(|_| true).unwrap(),
+        }
+    });
 }
 
 fn ask(worker: &Worker, command: Do) -> Reply {
@@ -213,7 +243,9 @@ fn waiting_shows_progress_and_can_be_cancelled() {
     params["_meta"] = json!({"progressToken": "t"});
     let id = mcp.begin("tools/call", params);
     until("a question", || info(&worker).question.is_some());
-    sleep(Duration::from_millis(2500));
+    while mcp.progress.len() < 2 {
+        mcp.read();
+    }
     mcp.write(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": id}}));
     until("the question is withdrawn", || info(&worker).question.is_none());
     assert!(!mcp.call("status", json!({})).1);
@@ -242,7 +274,7 @@ fn either_side_can_end_at_any_time() {
         until("the question goes away", || info(&worker).question.is_none() && info(&worker).clients.is_empty());
         // Otherwise there is a pause after a question that nobody has answered.
         ask(&worker, Do::AllowAgents { on: false });
-        ask(&worker, Do::AllowAgents { on: true });
+        allow(&worker);
     }
     let mut mcp = Mcp::with_handshake(&runtime);
     let ended = |mcp: &mut Mcp, id| {
@@ -256,7 +288,7 @@ fn either_side_can_end_at_any_time() {
     until("a question", || info(&worker).question.is_some());
     ask(&worker, Do::AllowAgents { on: false });
     ended(&mut mcp, id);
-    ask(&worker, Do::AllowAgents { on: true });
+    allow(&worker);
     // The window is closed, and another one is opened.
     let id = mcp.begin("tools/call", change(&value));
     until("a question", || info(&worker).question.is_some());
