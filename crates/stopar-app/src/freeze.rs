@@ -131,10 +131,12 @@ fn overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
 impl Shared {
     /// `maps` are of this round, and so are `of_others`, what an agent must leave alone when it was not agreed to, and
     /// `of_user`, what the user has frozen.
-    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>, of_others: &[Range<u64>], of_user: &[Range<u64>]) {
+    ///
+    /// Returns whether the value is in the game now.
+    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>, of_others: &[Range<u64>], of_user: &[Range<u64>]) -> bool {
         let Ok(addr) = follow(&f.held.path, &self.places) else {
             f.paused = None;
-            return;
+            return false;
         };
         let len = f.held.bytes.len();
         // For a script or an agent it is decided each time, because memory at the same address can become code later.
@@ -144,14 +146,16 @@ impl Shared {
             }
             Holder::Lua { in_scripts, of_agent } => match maps.is_none_or(|maps| holds_code(maps, addr, len, true)) {
                 false => None,
-                // Lua may keep values in memory of a script while it is on.
-                true if in_scripts
-                    && self.places.in_script_memory(addr, len, of_agent, || self.write(f, addr)).is_some() =>
-                {
-                    f.paused = None;
-                    return;
+                true => {
+                    // Lua may keep values in memory of a script while it is on.
+                    let write = || self.write(f, addr);
+                    let written = in_scripts.then(|| self.places.in_script_memory(addr, len, of_agent, write));
+                    if let Some(written) = written.flatten() {
+                        f.paused = None;
+                        return written;
+                    }
+                    Some(Paused::Code)
                 }
-                true => Some(Paused::Code),
             },
             Holder::AgentAlone => match maps {
                 Some(maps) if holds_only_data(maps, addr, len) => {
@@ -175,21 +179,21 @@ impl Shared {
             }
             Holder::User | Holder::AgentAsked { .. } => None,
         };
-        if f.paused.is_none() {
-            self.write(f, addr);
-        }
+        f.paused.is_none() && self.write(f, addr)
     }
 
-    fn write(&self, f: &Frozen, addr: u64) {
-        let held = &f.held;
-        let mut now = vec![0; held.bytes.len()];
-        if self.memory.read(addr, &mut now).is_ok() {
-            let wanted = merge(held.kind, &held.bytes, &now);
-            if wanted != now {
-                // A failure shows up in the table, which reads the value as well.
-                let _ = self.memory.write(addr, &wanted);
-            }
+    fn write(&self, f: &Frozen, addr: u64) -> bool {
+        self.put(f.held.kind, &f.held.bytes, addr)
+    }
+
+    /// A failure shows up in the table, which reads the value as well.
+    fn put(&self, kind: ValueKind, bytes: &[u8], addr: u64) -> bool {
+        let mut now = vec![0; bytes.len()];
+        if self.memory.read(addr, &mut now).is_err() {
+            return false;
         }
+        let wanted = merge(kind, bytes, &now);
+        wanted == now || self.memory.write(addr, &wanted).is_ok()
     }
 
     /// Where the values are that the user has frozen.
@@ -198,20 +202,27 @@ impl Shared {
         frozen.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len()))).collect()
     }
 
-    fn round(&self, state: &mut State) {
-        let each_time = |h: Holder| h.is_lua() || matches!(h, Holder::AgentAlone | Holder::AgentAsked { data: true });
-        let maps = state.frozen.iter().any(|f| each_time(f.held.holder));
+    /// Writes the values that `which` chooses, as far as their holders may. Everything that keeps a value comes through
+    /// here: the thread does it again and again, and whoever freezes something or takes it back does it at once.
+    /// Returns whether all of them are in the game now.
+    fn round(&self, state: &mut State, which: impl Fn(&Frozen) -> bool) -> bool {
+        let any = |is: &dyn Fn(Holder) -> bool| state.frozen.iter().any(|f| is(f.held.holder) && which(f));
+        let maps = any(&|h| h.is_lua() || matches!(h, Holder::AgentAlone | Holder::AgentAsked { data: true }));
         let maps = maps.then(|| maps::read(self.memory.pid()).ok()).flatten();
         let mut of_others = Vec::new();
-        if state.frozen.iter().any(|f| f.held.holder == Holder::AgentAlone) {
+        if any(&|h| h == Holder::AgentAlone) {
             let others = state.frozen.iter().filter(|f| !f.held.holder.is_agent());
             let places =
                 others.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len())));
             of_others = places.chain(state.of_user.iter().cloned()).collect();
         }
-        let of_agent = |f: &Frozen| matches!(f.held.holder, Holder::Lua { of_agent: true, .. });
-        let of_user = if state.frozen.iter().any(of_agent) { self.of_user(state) } else { Vec::new() };
-        state.frozen.iter_mut().for_each(|f| self.hold(f, maps.as_deref(), &of_others, &of_user));
+        let of_user =
+            if any(&|h| matches!(h, Holder::Lua { of_agent: true, .. })) { self.of_user(state) } else { Vec::new() };
+        let mut all = true;
+        for f in state.frozen.iter_mut().filter(|f| which(f)) {
+            all &= self.hold(f, maps.as_deref(), &of_others, &of_user);
+        }
+        all
     }
 
     fn run(&self) {
@@ -221,7 +232,7 @@ impl Shared {
                 state = self.wake.wait(state).unwrap();
                 continue;
             }
-            self.round(&mut state);
+            self.round(&mut state, |_| true);
             let interval = state.interval;
             state = self.wake.wait_timeout(state, interval).unwrap().0;
         }
@@ -238,7 +249,7 @@ impl Freezer {
         self.shared.state.lock().unwrap()
     }
 
-    /// Returns what is held now, so that it can be told later whether that is still so.
+    /// The value is in the game when this returns, if its holder may write there. Returns what is held now, so that it can be told later whether that is still so.
     pub fn freeze(&mut self, key: Key, path: Path, kind: ValueKind, bytes: Vec<u8>, holder: Holder) -> Held {
         let id = {
             let mut state = self.state();
@@ -250,18 +261,39 @@ impl Freezer {
         held
     }
 
-    /// Freezes what was held before in the same way, with the one who has frozen it.
-    pub fn put_back(&mut self, key: Key, held: Held) {
-        {
+    /// Freezes what was held before in the same way, with the one who has frozen it. Returns whether the value is in the
+    /// game now.
+    pub fn put_back(&mut self, key: Key, held: Held) -> bool {
+        let written = {
             let mut state = self.state();
             state.frozen.retain(|f| f.key != key);
             state.frozen.push(Frozen { key, held, checked: None, paused: None });
-        }
+            self.shared.round(&mut state, |f| f.key == key)
+        };
         self.shared.wake.notify_all();
         if self.thread.is_none() {
             let shared = self.shared.clone();
             self.thread = thread::Builder::new().name("freeze".into()).spawn(move || shared.run()).ok();
         }
+        written
+    }
+
+    /// Lets go of an entry and writes the value from before it was frozen, if it still leads to `addr`. Returns whether
+    /// that is in the game now. What the game has made of the frozen value since the last round does not matter: it would
+    /// not have lasted.
+    pub fn take_back(&self, key: Key, addr: u64, before: &[u8]) -> bool {
+        let mut state = self.state();
+        let is_there = self.shared.round(&mut state, |f| f.key == key);
+        let Some(at) = state.frozen.iter().position(|f| f.key == key) else { return false };
+        let held = state.frozen.remove(at).held;
+        let here = follow(&held.path, &self.shared.places) == Ok(addr);
+        is_there && here && self.shared.put(held.kind, before, addr)
+    }
+
+    /// Without its thread, as when that does not get to the processor.
+    #[cfg(test)]
+    pub fn without_thread(&mut self) {
+        self.thread = Some(thread::spawn(|| {}));
     }
 
     pub fn held(&self, key: Key) -> Option<Held> {
@@ -327,8 +359,14 @@ impl Freezer {
         write: impl FnOnce() -> Result<T, E>,
     ) -> Result<(T, Vec<Taken>), E> {
         let mut state = self.state();
-        let done = write()?;
         let here = range(addr, bytes.len());
+        // The game may have changed a frozen value since the last round. What `write` finds there is what was kept.
+        let is_here = |f: &Frozen| {
+            let start = follow(&f.held.path, &self.shared.places);
+            start.is_ok_and(|start| overlap(&range(start, f.held.bytes.len()), &here))
+        };
+        self.shared.round(&mut state, is_here);
+        let done = write()?;
         let mut taken = Vec::new();
         for f in &mut state.frozen {
             let held = &mut f.held;

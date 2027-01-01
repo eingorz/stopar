@@ -945,3 +945,148 @@ fn with_lua() -> Error {
         "this is tied to Lua of the user, which only they can turn on and off. Ask them to do it in Stopar".into(),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Fields, Undone, core::Kind};
+    use std::{cell::UnsafeCell, sync::mpsc::channel};
+
+    const INT: ValueKind = ValueKind::Number(Kind::Bytes4);
+
+    /// The user with a number of this process in the table. The thread that keeps values never gets to the processor, so
+    /// only what the commands write themselves is in the game.
+    struct User {
+        session: Session,
+        value: &'static UnsafeCell<u32>,
+        key: Key,
+    }
+
+    impl User {
+        fn new(value: u32) -> Self {
+            let value: &'static UnsafeCell<u32> = Box::leak(Box::new(UnsafeCell::new(value)));
+            let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+            session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+            session.target.as_mut().unwrap().freezer.without_thread();
+            let address = format!("{:X}", value.get() as u64);
+            let fields = Fields { description: "Ammo".into(), address, offsets: vec![], kind: INT };
+            let add = Command::AddEntry { parent: None, fields };
+            let Ok(Reply::Added(keys)) = session.execute(Origin::User, add) else { panic!("not added") };
+            Self { session, value, key: keys[0] }
+        }
+
+        fn get(&self) -> u32 {
+            // SAFETY: it is never freed, and only this thread writes to it, here and below.
+            unsafe { self.value.get().read_volatile() }
+        }
+
+        /// The game changes it.
+        fn set(&self, value: u32) {
+            // SAFETY: as above.
+            unsafe { self.value.get().write_volatile(value) };
+        }
+
+        fn write(&mut self, value: u32) {
+            let addr = self.value.get() as u64;
+            let write = Command::WriteValue { addr, kind: INT, text: value.to_string() };
+            self.session.execute(Origin::User, write).unwrap();
+        }
+
+        /// An agent freezes or releases it, and the user agrees.
+        fn freeze(&mut self, value: Option<u32>) {
+            let (on, value) = (value.is_some(), value.map(|v| v.to_string()));
+            let (sender, answer) = channel();
+            self.session.ask_user(1, Wish::Freeze(Freeze { entry: self.key.number(), on, value }), sender);
+            let id = self.session.agents.question.as_ref().expect("a question").id;
+            self.session.answer_agent(id, true, "", false).unwrap();
+            assert!(matches!(answer.recv().unwrap(), Outcome::Done(_)));
+        }
+
+        fn undo(&mut self) -> Undone {
+            match self.session.execute(Origin::User, Command::UndoLast) {
+                Ok(Reply::Undone(undone)) => undone,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn paused(&self) -> Option<freeze::Paused> {
+            self.session.target.as_ref().unwrap().freezer.states()[0].1
+        }
+    }
+
+    #[test]
+    fn a_frozen_value_is_in_the_game_at_once_and_so_is_each_undo() {
+        let mut user = User::new(30);
+        let undone = Undone::Freeze { key: user.key };
+        user.freeze(Some(40));
+        assert_eq!(user.get(), 40);
+        user.freeze(Some(41));
+        assert_eq!(user.get(), 41);
+        assert_eq!((user.undo(), user.get()), (undone, 40));
+        assert_eq!((user.undo(), user.get()), (undone, 30));
+        // The same with a release, and without looking in between.
+        user.freeze(Some(40));
+        user.freeze(None);
+        assert_eq!((user.undo(), user.undo(), user.get()), (undone, undone, 30));
+    }
+
+    #[test]
+    fn what_the_user_writes_right_after_it_goes_back_to_the_frozen_value() {
+        let mut user = User::new(30);
+        user.freeze(Some(40));
+        user.write(60);
+        assert!(matches!(user.undo(), Undone::Write { .. }));
+        assert_eq!(user.get(), 40);
+        // The game takes one away in the same moment.
+        user.set(39);
+        user.write(60);
+        user.set(59);
+        assert!(matches!(user.undo(), Undone::Write { .. }));
+        assert_eq!(user.get(), 40);
+        user.set(39);
+        assert_eq!((user.undo(), user.get()), (Undone::Freeze { key: user.key }, 30));
+    }
+
+    #[test]
+    fn nothing_is_written_at_once_where_it_may_not_be_kept() {
+        // SAFETY: a new mapping, which nothing runs and which stays for the rest of the test.
+        let page = unsafe {
+            let (data, kind) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
+            libc::mmap(std::ptr::null_mut(), 4096, data, kind, -1, 0)
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let protect = |how| {
+            // SAFETY: the mapping from above.
+            assert_eq!(unsafe { libc::mprotect(page, 4096, how) }, 0);
+        };
+        let mut user = User::new(0);
+        // SAFETY: as above, and aligned.
+        user.value = unsafe { &*page.cast::<UnsafeCell<u32>>() };
+        let fields =
+            Fields { description: "x".into(), address: format!("{:X}", page as u64), offsets: vec![], kind: INT };
+        user.session.execute(Origin::User, Command::EditEntry { key: user.key, fields }).unwrap();
+        user.set(30);
+        user.freeze(Some(40));
+        user.freeze(Some(41));
+        protect(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
+        // The user has agreed to it in memory for data. That is over, and they learn that nothing was written.
+        assert_eq!(user.undo(), Undone::NotWritten { key: user.key, frozen: true });
+        assert_eq!((user.get(), user.paused()), (41, Some(freeze::Paused::Code)));
+        assert_eq!(user.undo(), Undone::NotWritten { key: user.key, frozen: false });
+        assert_eq!(user.get(), 41);
+        // A value of the user lies in the way of an agent that was not asked, and of Lua of an agent.
+        protect(libc::PROT_READ | libc::PROT_WRITE);
+        let user_writes = page as u64..page as u64 + 4;
+        let target = user.session.target.as_mut().unwrap();
+        target.freezer.set_of_user(vec![user_writes]);
+        let path = vec![(format!("{:X}", page as u64), Vec::new())];
+        target.freezer.freeze(user.key, path.clone(), INT, vec![9, 0, 0, 0], Holder::AgentAlone);
+        assert_eq!((user.get(), user.paused()), (41, Some(freeze::Paused::OfTheUser)));
+        let target = user.session.target.as_mut().unwrap();
+        target.freezer.freeze(Key::from_number(900), path.clone(), INT, vec![41, 0, 0, 0], Holder::User);
+        let lua = Holder::Lua { in_scripts: false, of_agent: true };
+        target.freezer.freeze(Key::from_number(901), path, INT, vec![9, 0, 0, 0], lua);
+        let states = target.freezer.states();
+        assert_eq!((user.get(), states[2].1), (41, Some(freeze::Paused::OfTheUser)));
+    }
+}

@@ -1763,7 +1763,7 @@ fn undo_never_replaces_what_the_user_did_later() {
     until("the frozen value", || first.get() == 40);
     pointer.set(second.addr());
     until("the frozen value there", || second.get() == 40);
-    assert_eq!(user.undo(), Undone::Freeze { key });
+    assert_eq!(user.undo(), Undone::NotWritten { key, frozen: false }, "the value from before is not back");
     assert_eq!((first.get(), second.get(), user.values(key).frozen), (40, 40, false));
 }
 
@@ -1776,7 +1776,6 @@ fn what_the_user_has_set_is_released_only_with_a_question() {
     let entry = user.number(cell.addr());
     let (on, off) = (json!({"entry": entry, "on": true, "value": 40}), json!({"entry": entry, "on": false}));
     agent.call("freeze", on.clone()).unwrap();
-    until("the frozen value", || cell.get() == 40);
     // Not through the entry, for example in the results.
     let kind = ValueKind::Number(Kind::Bytes4);
     user.ask(Command::WriteValue { addr: cell.addr(), kind, text: "60".into() }).unwrap();
@@ -1784,14 +1783,12 @@ fn what_the_user_has_set_is_released_only_with_a_question() {
     assert!(cell.get() == 60 && user.values(Key::from_number(entry)).frozen);
     // Once the user takes it back, it is the value of the agent again.
     assert!(matches!(user.undo(), stopar_app::Undone::Write { .. }));
-    until("the value of the agent", || cell.get() == 40);
+    assert_eq!(cell.get(), 40, "the value of the agent");
     agent.call("freeze", json!({"entry": entry, "on": true, "value": 41})).unwrap();
-    until("the next value of the agent", || cell.get() == 41);
-    let undone = stopar_app::Undone::Freeze { key: Key::from_number(entry) };
-    assert_eq!(user.undo(), undone);
-    // The thread that keeps values writes it. Undo takes back only what is there, so the user has to see it first.
-    until("the value of the agent again", || cell.get() == 40);
-    assert_eq!(user.undo(), undone);
+    assert_eq!((user.undo(), user.undo()), {
+        let key = Key::from_number(entry);
+        (stopar_app::Undone::Freeze { key }, stopar_app::Undone::Freeze { key })
+    });
     assert_eq!(cell.get(), 30);
 
     // Also when they have agreed to freeze what they had written before.
@@ -1825,7 +1822,7 @@ fn a_release_is_always_in_the_history_and_in_the_list() {
     // Whose value it would be is not known now, so it asks.
     user.answers(&mut agent, "freeze", json!({"entry": key.number(), "on": false}), true).unwrap();
     assert_eq!(user.info().changes, ["Ammo: frozen at 5", "Ammo: released"]);
-    assert_eq!(user.undo(), stopar_app::Undone::Freeze { key });
+    assert_eq!(user.undo(), stopar_app::Undone::NotWritten { key, frozen: true }, "it leads nowhere");
     cell.set(2);
     pointer.set(cell.addr());
     until("the frozen value", || cell.get() == 5 && user.values(key).frozen);

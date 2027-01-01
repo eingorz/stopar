@@ -800,6 +800,15 @@ impl Main {
             Reply::Undone(Undone::Nothing { .. }) => {
                 this.say("Nothing was taken back. The value is no longer kept as the agent left it.", cx)
             }
+            Reply::Undone(Undone::NotWritten { frozen: true, .. }) => this.warn(
+                "The value from before is frozen again, but it cannot be written to the game now. The table says why.",
+                cx,
+            ),
+            Reply::Undone(Undone::NotWritten { frozen: false, .. }) => this.warn(
+                "The value is no longer frozen, but the one from before is not back, because the entry leads elsewhere \
+                 now or nothing can be written there.",
+                cx,
+            ),
             Reply::Undone(Undone::Write { addr }) => this.say(format!("The value at {addr:X} is back."), cx),
             _ => this.say("The last change of the table is undone.", cx),
         });

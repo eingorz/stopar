@@ -640,6 +640,12 @@ pub enum Undone {
     Freeze {
         key: Key,
     },
+    /// The same, but the value from before is not in the game, for example because the entry leads elsewhere now.
+    /// `frozen` tells whether it is kept again, and so written as soon as that is possible.
+    NotWritten {
+        key: Key,
+        frozen: bool,
+    },
     /// Nothing, because the entry is no longer held as the agent has left it. What came later stays.
     Nothing {
         key: Key,
@@ -2778,25 +2784,24 @@ impl Session {
         let entry = self.forget(at);
         let Frozen { key, before, after } = freeze;
         let path = self.table.path_of(key);
+        let is_code = before.is_none() && self.has_code(entry.addr, entry.before.len(), false);
         let target = self.target.as_mut().ok_or(Error::NotAttached)?;
         if target.freezer.held(key) != after {
             return Ok(Undone::Nothing { key });
         }
-        match before {
+        let frozen = before.is_some();
+        let written = match before {
             // The entry may be gone or lead elsewhere.
             Some(held) if path.as_ref() != Some(&held.path) => return Ok(Undone::Nothing { key }),
             Some(held) => target.freezer.put_back(key, held),
-            None => {
+            None if is_code => {
                 target.freezer.release(key);
-                // A pointer may have moved since. The value from before belongs only to where it was.
-                let here = after.and_then(|held| freeze::follow(&held.path, &target.places).ok()) == Some(entry.addr);
-                let same = || target.memory.read_vec(entry.addr, entry.after.len()).is_ok_and(|now| now == entry.after);
-                if here && same() && !self.has_code(entry.addr, entry.before.len(), false) {
-                    self.memory()?.write(entry.addr, &entry.before)?;
-                }
+                false
             }
-        }
-        Ok(Undone::Freeze { key })
+            // A pointer may have moved since. The value from before belongs only to where it was.
+            None => target.freezer.take_back(key, entry.addr, &entry.before),
+        };
+        Ok(if written { Undone::Freeze { key } } else { Undone::NotWritten { key, frozen } })
     }
 
     fn edit<T>(
