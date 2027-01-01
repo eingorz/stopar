@@ -82,8 +82,13 @@ struct Player {
     agent: Agent,
 }
 
-fn start_game(kind: Kind, args: &[&str]) -> Rig {
-    let via = if kind.platform == Platform::Proton { Via::Test } else { Via::Namespace };
+/// For tests in which the helper changes code: it is not an ancestor of the game, so it may do that only when the game
+/// has a user namespace of its own. Reading and writing values needs none, because the game is a child of the test.
+fn for_the_helper(kind: Kind) -> Via {
+    if kind.platform == Platform::Proton { Via::Test } else { Via::Namespace }
+}
+
+fn start_game(kind: Kind, via: Via, args: &[&str]) -> Rig {
     Rig::start(kind, via, Options { args, ..Default::default() })
 }
 
@@ -94,8 +99,8 @@ fn agent_config(id: &str) -> Result<(Config, PathBuf), Failed> {
 }
 
 impl Player {
-    fn start(kind: Kind, args: &[&str]) -> Result<Self, Failed> {
-        let rig = start_game(kind, args);
+    fn start(kind: Kind, via: Via, args: &[&str]) -> Result<Self, Failed> {
+        let rig = start_game(kind, via, args);
         // Its folder stays when the game starts anew.
         let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
         let worker = Worker::start(config);
@@ -173,7 +178,7 @@ impl Player {
 }
 
 pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
-    let p = Player::start(kind, &[])?;
+    let p = Player::start(kind, Via::Test, &[])?;
     let agent = &p.agent;
     let status = agent.get("status", json!({}))?;
     ensure!(status["game"]["bits"] == kind.bits && status["game"]["running"] == true, "{status}");
@@ -233,7 +238,7 @@ pub fn finds_and_changes_a_value(kind: Kind) -> Outcome {
 
 /// The player leads the search with two keys, and lets the agent change the value by itself.
 pub fn searches_with_the_player(kind: Kind) -> Outcome {
-    let p = Player::start(kind, &[])?;
+    let p = Player::start(kind, Via::Test, &[])?;
     ask(&p.worker, Command::LetAgentChange { on: true })?;
     let queue = p.worker.sender();
     let (actions, action) = (p.addr("actions"), p.addr("action"));
@@ -284,7 +289,7 @@ pub fn searches_with_the_player(kind: Kind) -> Outcome {
 }
 
 pub fn changes_code(kind: Kind) -> Outcome {
-    let p = Player::start(kind, &["--hot"])?;
+    let p = Player::start(kind, for_the_helper(kind), &["--hot"])?;
     let before = code(&p.rig)?;
     let site = p.addr("hook_site");
     // `sub eax, edx` becomes nothing.
@@ -345,7 +350,7 @@ pub fn changes_code(kind: Kind) -> Outcome {
 }
 
 pub fn finds_code(kind: Kind) -> Outcome {
-    let p = Player::start(kind, &[])?;
+    let p = Player::start(kind, Via::Test, &[])?;
     let (hp, site) = (p.addr("hp"), p.addr("hook_site"));
     let args = json!({"address": format!("{hp:X}"), "type": "4 bytes", "access": "writes", "seconds": 20});
     let found = p.agent.get("find_access", args)?;
@@ -373,7 +378,7 @@ pub fn finds_code(kind: Kind) -> Outcome {
 }
 
 pub fn keeps_pointers(kind: Kind) -> Outcome {
-    let mut p = Player::start(kind, &["--world"])?;
+    let mut p = Player::start(kind, Via::Test, &["--world"])?;
     let health = format!("{:X}", p.addr("player_health"));
     let args = json!({"address": health, "type": "float", "name": "Health"});
     // Paths of the user stay until they delete them, also when no restart has checked them.
@@ -407,7 +412,7 @@ pub fn keeps_pointers(kind: Kind) -> Outcome {
     let e = p.agent.call("first_scan", json!({"type": "float", "compare": "exact", "value": 100}))?;
     ensure!(e.as_ref().is_err_and(|e| e.contains("has ended")), "{e:?}");
     drop(std::mem::replace(&mut p.rig, placeholder()));
-    p.rig = start_game(kind, &["--world"]);
+    p.rig = start_game(kind, Via::Test, &["--world"]);
     ask(&p.worker, Command::Attach { pid: p.rig.pid })?;
     let row = p.find_health(p.addr("player_health"), 100)?;
     let rows = p.agent.get("scan_results", json!({}))?;
@@ -433,7 +438,7 @@ pub fn keeps_pointers(kind: Kind) -> Outcome {
 }
 
 pub fn killed(kind: Kind) -> Outcome {
-    let rig = start_game(kind, &["--hot"]);
+    let rig = start_game(kind, for_the_helper(kind), &["--hot"]);
     let before = code(&rig)?;
     let id = format!("agent-{}", rig.id);
     let (config, folder) = agent_config(&id)?;
