@@ -42,6 +42,8 @@ pub struct LuaPane {
     shown: FirstLook,
     /// Keys that another program has taken, or that this keyboard does not have.
     taken: Vec<u32>,
+    /// Keys that the player needs for a search by an agent, until it ends.
+    waits: Vec<u32>,
     reach: Option<Reach>,
     /// Where it can be seen whether a key is held down.
     held: Option<Reach>,
@@ -358,6 +360,9 @@ impl Main {
 
     fn watch_keys(&mut self, keys: &[LuaKeys], cx: &mut Context<Self>) {
         self.lua.taken.clear();
+        let (waits, keys): (Vec<LuaKeys>, Vec<LuaKeys>) =
+            keys.iter().cloned().partition(|k| Combination::of(&k.keys).is_some_and(|c| self.player_holds(c)));
+        self.lua.waits = waits.iter().map(|k| k.id).collect();
         if keys.is_empty() {
             self.lua.grabber = None;
             return;
@@ -366,7 +371,7 @@ impl Main {
         if self.lua.grabber.is_none() {
             let worker = self.worker.sender();
             let press = move |id| worker.send(Origin::User, Command::PressHotkey { id }, |_| {});
-            self.lua.grabber = Grabber::start(false, Box::new(press));
+            self.lua.grabber = Grabber::start(Box::new(press));
         }
         self.lua.reach = Some(match &self.lua.grabber {
             Some(_) if native => Reach::Everywhere,
@@ -374,8 +379,25 @@ impl Main {
             None => Reach::OnlyHere,
         });
         if let Some(grabber) = &self.lua.grabber {
-            self.lua.taken = grabber.set(keys);
+            self.lua.taken = grabber.set(&keys);
         }
+    }
+
+    /// A search by an agent has ended, or the player has chosen other keys. Scripts get what they have asked for.
+    pub fn keys_are_free(&mut self, cx: &mut Context<Self>) {
+        if !self.lua.waits.is_empty() {
+            self.watch_keys(&self.lua.info.keys.clone(), cx);
+        }
+    }
+
+    /// Keys that scripts have in all windows now.
+    pub fn keys_of_lua(&self) -> Vec<LuaKeys> {
+        let has = |k: &&LuaKeys| {
+            let writes = Combination::of(&k.keys).is_none_or(Combination::is_writing);
+            !writes && !self.lua.taken.contains(&k.id) && !self.lua.waits.contains(&k.id)
+        };
+        let keys = self.lua.grabber.is_some().then_some(&self.lua.info.keys);
+        keys.into_iter().flatten().filter(has).cloned().collect()
     }
 
     /// A key pressed in the window of Stopar.
@@ -387,7 +409,8 @@ impl Main {
         }
         for wanted in &self.lua.info.keys {
             // The X server has told about it already.
-            let told = self.lua.reach == Some(Reach::Everywhere) && !self.lua.taken.contains(&wanted.id);
+            let missing = self.lua.taken.contains(&wanted.id) || self.lua.waits.contains(&wanted.id);
+            let told = self.lua.reach == Some(Reach::Everywhere) && !missing;
             let Some(combination) = Combination::of(&wanted.keys) else { continue };
             // What is typed into a text field or a dialog is not for the script.
             if combination.is_writing() && !free {
@@ -413,8 +436,9 @@ impl Main {
             all.join(", ")
         };
         let taken = |k: &LuaKeys| self.lua.taken.contains(&k.id);
+        let waits = |k: &LuaKeys| self.lua.waits.contains(&k.id);
         let writes = |k: &LuaKeys| of(k).is_some_and(Combination::is_writing);
-        let free = join(&|k| !taken(k) && !writes(k));
+        let free = join(&|k| !taken(k) && !writes(k) && !waits(k));
         let (blocked, written) = (join(&|k| taken(k)), join(&|k| !taken(k) && writes(k)));
         let mut out = Vec::new();
         if !free.is_empty() {
@@ -428,6 +452,10 @@ impl Main {
         }
         if !blocked.is_empty() {
             out.push(format!("{blocked} only in Stopar, because another program uses the same"));
+        }
+        let later = join(&waits);
+        if !later.is_empty() {
+            out.push(format!("{later} only in Stopar until the search with the agent ends"));
         }
         if !written.is_empty() {
             out.push(format!("{written} only in Stopar, because it would read what you write elsewhere"));

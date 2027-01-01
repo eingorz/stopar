@@ -1212,6 +1212,13 @@ fn what_the_user_has_set_is_released_only_with_a_question() {
     });
     assert_eq!(cell.get(), 30);
 
+    // Also when they have agreed to freeze what they had written before.
+    let cell = Cell::new(1);
+    let entry = user.number(cell.addr());
+    user.ask(Command::WriteValue { addr: cell.addr(), kind, text: "3".into() }).unwrap();
+    user.answers(&mut agent, "freeze", json!({"entry": entry, "on": true, "value": 4}), true).unwrap();
+    user.answers(&mut agent, "freeze", json!({"entry": entry, "on": false}), false).unwrap_err();
+
     // Where the pointer leads does not matter for whom the value belongs to.
     let (first, second) = (Cell::new(1), Cell::new(2));
     let pointer = Pointer::new(first.addr());

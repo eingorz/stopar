@@ -7,6 +7,7 @@ mod code;
 mod detail;
 mod dialogs;
 mod form;
+mod game_keys;
 mod gpu;
 mod guided;
 mod hex;

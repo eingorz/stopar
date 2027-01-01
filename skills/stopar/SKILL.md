@@ -28,6 +28,8 @@ Use the names of the keys from `status`, not these. When they are ready, call `s
   which takes a second or so and some hundred megabytes on the disk in a large game.
 - Leave the type out. `4 bytes` finds whole numbers and most floats as well.
 
+If they press the wrong key, they can take it back in the window of Stopar.
+
 It returns when at most `until_results` are left, when the time is over, when the last rounds did not help, or when they
 stop it. Then say what you have and what comes next.
 
@@ -66,8 +68,9 @@ in Stopar. If the questions get in their way, you may tell them once that this c
   - Refused: do not repeat it. Ask what they would like instead.
   - No answer: ask in the chat whether they are ready, then try once more.
   - Do not cancel a question. After one that nobody has answered, Stopar waits before it asks again.
-- **You may change values by yourself:** this covers `set_value` and `freeze` in data of the game. Still say what you have
-  changed. Values the person has set or frozen, scripts, bytes, code and the speed ask as always, and so does everything
+- **You may change values by yourself:** this covers `set_value` and `freeze` in data of the game. It is for one agent and
+  ends with the game. Still say what you have changed. If `list_table` gives a reason in `not_kept`, a frozen pointer leads
+  elsewhere now and nothing is written there. Values the person has set or frozen, scripts, bytes, code and the speed ask as always, and so does everything
   after 20 changes in a minute.
 
 A value that changes all the time, such as a timer, is no problem: the person agrees to the new value, whatever is there at

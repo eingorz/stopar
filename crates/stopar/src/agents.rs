@@ -333,21 +333,30 @@ impl Main {
 
     /// For the status bar, as long as an agent may change values by itself.
     pub fn agents_free(&self, cx: &mut Context<Self>) -> Option<Div> {
-        self.agents.info.free.then(|| {
-            row()
-                .flex_shrink_0()
-                .gap(px(4.))
-                .text_color(rgb(CHANGED))
-                .child("The agent changes values by itself")
-                .child(
-                    Button::new("ask-again", "Ask me again")
-                        .ghost()
-                        .small()
-                        .tab(self.tab())
-                        .build(cx.listener(|this, _, window, cx| this.let_agent_change(false, window, cx)))
-                        .h(px(20.)),
-                )
+        let info = &self.agents.info;
+        let who = match info.free_for {
+            Some(client) => format!("“{}” changes values by itself", self.name_of_agent(client)),
+            None => "The next agent changes values by itself".to_owned(),
+        };
+        info.free.then(|| {
+            row().flex_shrink_0().gap(px(4.)).text_color(rgb(CHANGED)).child(line(who).max_w(px(300.))).child(
+                Button::new("ask-again", "Ask me again")
+                    .ghost()
+                    .small()
+                    .tab(self.tab())
+                    .build(cx.listener(|this, _, window, cx| this.let_agent_change(false, window, cx)))
+                    .h(px(20.)),
+            )
         })
+    }
+
+    /// With the number of the process if another one calls itself the same.
+    fn name_of_agent(&self, client: u32) -> String {
+        let clients = &self.agents.info.clients;
+        let Some(this) = clients.iter().find(|c| c.id == client) else { return String::new() };
+        let name = shortened(&this.name, 28);
+        let same = clients.iter().filter(|c| c.name == this.name).count() > 1;
+        if same { format!("{name} ({})", this.pid) } else { name }
     }
 
     /// A key in the window: a new one for the player, or one that the X server cannot tell about.
@@ -369,6 +378,7 @@ impl Main {
                 form.choosing = None;
                 self.settings.agent_keys[1 - other] = numbers;
                 self.settings_changed(cx);
+                self.player_keys_changed(cx);
             }
             cx.notify();
         } else if self.agents.info.guided.is_some() && self.agents.player.problem.is_some() {
@@ -409,6 +419,10 @@ impl Main {
         let same = self.agents.info == info;
         let before = std::mem::replace(&mut self.agents.info, info);
         self.accept_guided(before.guided.as_deref(), before.guided_ended, window, cx);
+        let (count, why) = self.agents.info.free_ended;
+        if count > before.free_ended.0 {
+            self.say(format!("Stopar asks again before each change of an agent, because {why}."), cx);
+        }
         let question = self.agents.info.question.clone().filter(|q| q.id != self.agents.answered);
         if let Some(Modal::Change(form)) = &mut self.modal {
             match question {
@@ -521,6 +535,9 @@ impl Main {
                     .child(div().size(px(6.)).rounded(px(3.)).flex_shrink_0().bg(rgb(OK)))
                     .child(line(c.name.clone()))
                     .child(div().text_color(rgb(TEXT_3)).child(c.pid.to_string()))
+                    .when(info.free_for == Some(c.id), |this| {
+                        this.child(div().flex_shrink_0().text_color(rgb(CHANGED)).child("changes values by itself"))
+                    })
             });
             let skip = info.lines.len().saturating_sub(LINES);
             let lines = info.lines[skip..].iter().map(|l| {
@@ -572,11 +589,19 @@ impl Main {
         };
         let on = info.on;
         let free = if on { info.free } else { wants_free };
-        let option = |id: &'static str, label: &'static str, more: &'static str, value: bool| {
+        // With more agents, it has to be clear whom it is about.
+        let whom = match info.clients.as_slice() {
+            [_, _, ..] => {
+                let client = info.free_for.unwrap_or(info.clients[0].id);
+                format!("Let “{}” change and freeze values", self.name_of_agent(client))
+            }
+            _ => "Let it change and freeze values".to_owned(),
+        };
+        let option = |id: &'static str, label: String, more: &'static str, value: bool| {
             row()
                 .id(id)
                 .role(Role::RadioButton)
-                .aria_label(label)
+                .aria_label(label.clone())
                 .items_start()
                 .gap(px(8.))
                 .rounded(px(3.))
@@ -610,11 +635,17 @@ impl Main {
         let permission = column()
             .gap(px(6.))
             .child(small("May the agent change values by itself?"))
-            .child(option("ask-each-time", "Ask me each time", "Before each change, Stopar shows it and waits.", false))
+            .child(option(
+                "ask-each-time",
+                "Ask me each time".into(),
+                "Before each change, Stopar shows it and waits.",
+                false,
+            ))
             .child(option(
                 "let-it-change",
-                "Let it change and freeze values",
-                "Until you turn the access off. Scripts, bytes, code, the speed and values you have set still ask.",
+                whom,
+                "Until you take it back, or the agent leaves, or the game ends. Scripts, bytes, code, the speed and \
+                 values you have set still ask.",
                 true,
             ));
         let key_button = |id: &'static str, key: PlayerKey| {

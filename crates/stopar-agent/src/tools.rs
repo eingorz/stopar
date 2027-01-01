@@ -15,7 +15,7 @@ pub enum Does {
     Reads,
     /// Changes the scan or the address table that the user sees, but not the game.
     Shares,
-    /// Changes the game, so the user is asked each time.
+    /// Changes the game, so the user is asked, unless they have allowed it for values in advance.
     Asks,
 }
 
@@ -136,16 +136,16 @@ tools! {
         "Adds a script that replaces the instruction at the address by a jump to its copy, as a start for changes. It \
          stays off. The address is that of an instruction, for example from find_access.";
 
-    "set_value" SetValue(SetValue) Asks "Writes a value once, at an entry of the table or at an address. The user is asked.";
+    "set_value" SetValue(SetValue) Asks "Writes a value once, at an entry of the table or at an address. The user is asked first, unless `status` says that you may do it by yourself.";
     "freeze" Freeze(Freeze) Asks
-        "Keeps an entry of the table at a value, or lets it change again. The user is asked.";
+        "Keeps an entry of the table at a value, or lets it change again. The user is asked first, unless `status` says that you may do it by yourself.";
     "toggle_script" ToggleScript(ToggleScript) Asks
-        "Turns a script of the table on or off. The user sees its whole text and is asked.";
+        "Turns a script of the table on or off. The user sees its whole text and is asked each time.";
     "write_bytes" WriteBytes(WriteBytes) Asks
-        "Changes bytes, also code, at most 32 of it. The user is asked, and can take it back.";
-    "set_speed" SetSpeed(SetSpeed) Asks "Sets the speed of time in the game from 0.1 to 10. The user is asked.";
+        "Changes bytes, also code, at most 32 of it. The user is asked each time, and can take it back.";
+    "set_speed" SetSpeed(SetSpeed) Asks "Sets the speed of time in the game from 0.1 to 10. The user is asked each time.";
     "turn_off_speed" TurnOffSpeed(Nothing) Asks
-        "Lets time in the game return to the real one and puts the original code back. The user is asked.";
+        "Lets time in the game return to the real one and puts the original code back. The user is asked each time.";
 }
 
 /// An address as text: hexadecimal such as `7F3A10C0`, `game.exe+1A2B`, or `[game.exe+1A2B]+38` through a pointer.

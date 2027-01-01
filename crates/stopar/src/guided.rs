@@ -3,7 +3,8 @@
 
 use crate::{
     dialogs::Modal,
-    keys::{Combination, Grabber, has_x_window},
+    game_keys::{GameKeys, has_x_window},
+    keys::Combination,
     picker::dialog_foot,
     sound::Sound,
     theme::*,
@@ -26,9 +27,13 @@ pub struct GuidedForm {
 /// The keys of the player and whether they work.
 #[derive(Default)]
 pub struct Player {
-    grabber: Option<Grabber>,
+    grabber: Option<GameKeys>,
+    /// What the keys were taken for. As soon as something is different, they are taken anew.
+    asked: Option<Asked>,
     /// Another program has one of the keys, or the keyboard does not have it.
     taken: bool,
+    /// The keys are taken from all windows.
+    everywhere: bool,
     /// On Wayland: whether the game can be reached, and when it was looked up.
     reached: Option<(i32, Instant, bool)>,
     told: Option<PlayerKeys>,
@@ -36,6 +41,14 @@ pub struct Player {
     pub hidden: bool,
     /// Why the keys do not work in the game.
     pub problem: Option<&'static str>,
+}
+
+/// The process of the game, the keys of the player, and those that Lua has already.
+#[derive(PartialEq)]
+struct Asked {
+    pid: i32,
+    keys: Vec<LuaKeys>,
+    of_lua: Vec<LuaKeys>,
 }
 
 fn index(key: PlayerKey) -> usize {
@@ -55,6 +68,7 @@ impl Main {
     fn tell_keys(&mut self, cx: &mut Context<Self>) {
         let wayland = cx.compositor_name().eq_ignore_ascii_case("wayland");
         let game = self.status.as_ref().filter(|s| s.running).map(|s| s.process.pid);
+        let by_lua = self.lua_has_player_key(&self.keys_of_lua());
         let player = &mut self.agents.player;
         if let Some(pid) = game.filter(|_| wayland)
             && player.reached.is_none_or(|(of, at, _)| of != pid || at.elapsed() > LOOK)
@@ -65,6 +79,7 @@ impl Main {
         player.problem = match () {
             () if std::env::var_os("DISPLAY").is_none() => Some("there is no X server"),
             () if !reached => Some("the game has a Wayland window, whose keys Stopar cannot see"),
+            () if by_lua => Some("Lua of the table uses one of them"),
             () if player.taken => Some("another program uses one of them"),
             () => None,
         };
@@ -77,30 +92,65 @@ impl Main {
         }
     }
 
+    /// Whether the key is one of the player's, which Stopar keeps for a search now, with whatever modifiers.
+    pub fn player_holds(&self, combination: Combination) -> bool {
+        let keys = [PlayerKey::Changed, PlayerKey::Same];
+        self.agents.player.grabber.is_some()
+            && keys.into_iter().any(|key| self.player_key(key).is_some_and(|own| own.key == combination.key))
+    }
+
+    fn lua_has_player_key(&self, of_lua: &[LuaKeys]) -> bool {
+        let has = |own: Combination| of_lua.iter().any(|k| Combination::of(&k.keys) == Some(own));
+        [PlayerKey::Changed, PlayerKey::Same].into_iter().filter_map(|key| self.player_key(key)).any(has)
+    }
+
     /// Takes the two keys while a search runs, and gives them back with its end.
-    fn watch_player(&mut self, runs: bool) {
-        if !runs {
-            self.agents.player.grabber = None;
-            self.agents.player.taken = false;
+    fn watch_player(&mut self, runs: bool, cx: &mut Context<Self>) {
+        let game = self.status.as_ref().filter(|s| s.running && runs).map(|s| s.process.pid);
+        let Some(pid) = game else {
+            let had = self.agents.player.grabber.take().is_some();
+            self.agents.player.asked = None;
+            (self.agents.player.taken, self.agents.player.everywhere) = (false, false);
+            if had {
+                self.keys_are_free(cx);
+            }
             return;
-        }
-        if self.agents.player.grabber.is_some() || self.agents.player.taken {
-            return;
-        }
-        let worker = self.worker.sender();
-        let press = move |id| {
-            let key = if id == 0 { PlayerKey::Changed } else { PlayerKey::Same };
-            worker.send(Origin::User, Command::PressAgentKey(key), |_| {});
         };
         let keys: Vec<LuaKeys> = [PlayerKey::Changed, PlayerKey::Same]
             .into_iter()
             .filter_map(|key| Some(LuaKeys { id: index(key) as u32, keys: self.player_key(key)?.numbers() }))
             .collect();
-        let grabber = Grabber::start(true, Box::new(press));
-        let taken = grabber.as_ref().is_none_or(|g| !g.set(&keys).is_empty()) || keys.len() < 2;
-        self.agents.player.taken = taken;
+        let asked = Asked { pid, keys, of_lua: self.keys_of_lua() };
+        if let Some(grabber) = &self.agents.player.grabber {
+            self.agents.player.everywhere = grabber.is_everywhere();
+        }
+        if self.agents.player.asked.as_ref() == Some(&asked) {
+            return;
+        }
+        let same_game = self.agents.player.asked.as_ref().is_some_and(|a| a.pid == pid);
+        let worker = self.worker.sender();
+        let press = move |id| {
+            let key = if id == 0 { PlayerKey::Changed } else { PlayerKey::Same };
+            worker.send(Origin::User, Command::PressAgentKey(key), |_| {});
+        };
+        let known = self.agents.player.grabber.take().filter(|_| same_game);
         // Both or none, so that it is clear what works.
-        self.agents.player.grabber = grabber.filter(|_| !taken);
+        let free = asked.keys.len() == 2 && !self.lua_has_player_key(&asked.of_lua);
+        let grabber = if free { known.or_else(|| GameKeys::start(None, pid as u32, press)) } else { None };
+        let grabber = grabber.filter(|g| g.set(&asked.keys, &asked.of_lua));
+        let player = &mut self.agents.player;
+        player.taken = grabber.is_none();
+        player.everywhere = grabber.as_ref().is_some_and(GameKeys::is_everywhere);
+        (player.grabber, player.asked) = (grabber, Some(asked));
+        self.keys_are_free(cx);
+    }
+
+    /// The user has chosen another key, which counts at once.
+    pub fn player_keys_changed(&mut self, cx: &mut Context<Self>) {
+        if self.agents.info.on {
+            self.watch_player(self.agents.info.guided.is_some(), cx);
+            self.tell_keys(cx);
+        }
     }
 
     /// Called with each state of the session: keys, sounds and the overview.
@@ -113,10 +163,10 @@ impl Main {
     ) {
         let now = self.agents.info.guided.clone();
         if self.agents.info.on {
-            self.watch_player(now.is_some());
+            self.watch_player(now.is_some(), cx);
             self.tell_keys(cx);
         } else {
-            self.watch_player(false);
+            self.watch_player(false, cx);
         }
         let sound = self.settings.agent_sound;
         if self.agents.info.guided_ended > ended {
@@ -157,6 +207,7 @@ impl Main {
             Some(n) => thousands(n),
         };
         let state = match (info.reading, info.results) {
+            (false, Some(0)) => "Nothing is left. If the last key was a mistake, take it back.",
             (true, None) => "Reading the first values. Wait for the sound.",
             (true, _) => "Comparing. Wait for the sound.",
             (false, _) => "Ready for the next key.",
@@ -182,8 +233,14 @@ impl Main {
                 .on_click(cx.listener(move |this, _, window, cx| this.press_player_key(key, window, cx)))
         };
         let note = match self.agents.player.problem {
+            _ if work && self.agents.player.everywhere => {
+                "Stopar cannot tell which window belongs to the game, so until the search ends, the keys count in all \
+                 windows and no program gets them."
+                    .into()
+            }
             _ if work => {
-                "The keys work in the game, which does not get them itself. They are free again after the search."
+                "The keys work in the game, also with Shift, Ctrl or Alt held, and the game does not get them. In other \
+                 windows they are as always."
                     .into()
             }
             Some(why) => format!("The keys do not work in the game, because {why}. Click them here instead."),
@@ -232,6 +289,16 @@ impl Main {
                             .gap(px(10.))
                             .child(key("player-changed", PlayerKey::Changed, &info.keys.changed, info.change))
                             .child(key("player-same", PlayerKey::Same, &info.keys.same, "Nothing happened")),
+                    )
+                    .child(
+                        row().justify_center().child(
+                            Button::new("take-key-back", "I pressed the last key by mistake")
+                                .small()
+                                .enabled(info.can_take_back)
+                                .build(cx.listener(|this, _, window, cx| {
+                                    this.run(Command::TakeBackAgentKey, window, cx, |_, _, _, _| {});
+                                })),
+                        ),
                     )
                     .child(div().text_size(px(12.)).text_color(rgb(if work { TEXT_3 } else { CHANGED })).child(note))
                     .when(!info.rounds.is_empty(), |this| this.child(column().child(small("Rounds")).children(rounds))),
