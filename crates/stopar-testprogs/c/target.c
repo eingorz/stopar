@@ -92,6 +92,31 @@ __asm__(
 extern void apply_damage(volatile int *hp, int amount);
 extern char hook_site[];
 
+/* What the examples in the skill for agents change, with the same bytes in all variants, pointer in cx and amount in dx:
+ *   01 51 08  add [rcx+8], edx  in earn     29 51 08  sub [rcx+8], edx  in hurt, for the player and for enemies
+ *   8b 41 08  mov eax, [rcx+8]
+ *   c3        ret */
+#if defined(__i386__)
+#define ARGUMENTS "movl 4(%esp), %ecx\n movl 8(%esp), %edx\n"
+#elif !defined(_WIN32)
+#define ARGUMENTS "movq %rdi, %rcx\n movl %esi, %edx\n"
+#else
+#define ARGUMENTS ""
+#endif
+__asm__(
+    ".text\n"
+    ".globl " SYM(earn) "\n"
+    ".globl " SYM(hurt) "\n"
+    SYM(earn) ":\n" ARGUMENTS
+    ".byte 0x01, 0x51, 0x08, 0x8b, 0x41, 0x08, 0xc3\n"
+    SYM(hurt) ":\n" ARGUMENTS
+    ".byte 0x29, 0x51, 0x08, 0x8b, 0x41, 0x08, 0xc3\n");
+struct unit { int id, team, amount; };
+extern int earn(volatile struct unit *wallet, int amount);
+extern int hurt(volatile struct unit *who, int amount);
+/* Money, then the player with team 1 and an enemy with team 2. */
+static volatile struct unit g_units[3] = {{1, 0, 100}, {2, 1, 1000}, {3, 2, 1000}};
+
 /* Known accesses for watchpoints. Each instruction has a name, and each thread runs it a known number of
  * times and then ends at once. */
 enum { WRITES = 30, READS = 20, ADDS = 10, COPIES = 3, POKERS = 3 };
@@ -311,7 +336,7 @@ static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' 
 static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
 static volatile int g_action;
 static volatile int g_actions;
-enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6, CHECK_WAITS = 7 };
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6, CHECK_WAITS = 7, FIGHT = 8 };
 static char **g_argv;
 
 /* Four pages, the last one read-only. An int crosses the border of the first two pages and
@@ -445,6 +470,10 @@ static void act(void) {
 #endif
         );
         for (i = 0; i < POKERS; i++) SPAWN(poke_thread);
+    } else if (action == FIGHT) {
+        earn(&g_units[0], 10);
+        hurt(&g_units[1], 7);
+        hurt(&g_units[2], 7);
     } else if (action == CHECK_WAITS) {
         check_waits();
     } else if (action == USE_UP_MEMORY) {
@@ -598,7 +627,7 @@ int main(int argc, char **argv) {
            "poke_copy=%llx poke_call=%llx ",
            addr(&g_hot_hp), addr(&g_hot_every), addr(&g_poked[4]), addr(&g_pokers), addr(&g_call), addr(poke_write), addr(poke_read),
            addr(poke_add), addr(poke_copy), addr(poke_call));
-    fprintf(report, "checked=%llx ", addr(g_checked));
+    fprintf(report, "checked=%llx units=%llx ", addr(g_checked), addr(g_units));
     fprintf(report, "time=%llx backwards=%llx waits=%llx longest_wait=%llx ", addr(g_time), addr(&g_backwards),
            addr(&g_waits), addr(&g_longest_wait));
     fprintf(report, "player_health=%llx shown_health=%llx world=%llx engine=%llx object=%llx .\n",

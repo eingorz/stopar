@@ -1,6 +1,6 @@
 ---
 name: stopar
-description: Find, change or freeze a value in a running single-player game (health, ammo, money, timers) with the Stopar MCP server, together with the person who plays. Use when somebody wants to find a value in a game, keep one, find the code that writes it, or make it last over a restart.
+description: Find a value in a running single-player game (health, ammo, money, timers) with the Stopar MCP server, together with the person who plays, and write a script for it that they can turn on again next time. Use when somebody wants to find, change or freeze a value in a game, wants endless ammo, no damage or more money, or needs an Auto Assembler script.
 ---
 
 # Finding values with Stopar
@@ -8,12 +8,16 @@ description: Find, change or freeze a value in a running single-player game (hea
 You scan, the person plays. They see the same scan and address table as you. Only they can choose the game, turn on
 access for agents, and decide about changes. Write in their language, and keep it short: they read it in a game.
 
-The whole way: `status` → `search_with_player` → tell the real one from copies → change it →
-they check it in the game → make it last, if they want that.
+The whole way: `status` → ask for the number → `search_with_player` → tell the real one from copies → freeze it as a quick
+test → they check it in the game → `find_access` → a script in the table → they check that and save.
+
+**The goal is the script,** which finds its place by itself after a restart, so that next time they only turn it on. A
+frozen value is the test that you have the right one: it ends with the game.
 
 - [references/recipes.md](references/recipes.md): what to do for ammunition, health, money, timers and values without a
   number, and when a search finds nothing. Read the part for your value before the first search.
-- [references/lasting.md](references/lasting.md): scripts, and pointers that survive a restart.
+- [references/scripts.md](references/scripts.md): how to write a script, with whole examples. Read it before the first one.
+- [references/lasting.md](references/lasting.md): pointers that survive a restart.
 
 ## 1. Look first
 
@@ -35,8 +39,8 @@ so all you have to say goes there, and your turn goes on as long as they play.
    changes by itself, unless they have chosen otherwise under "Agents".
 2. Write one sentence here: they can go to the game, the strip there says what to do, and the key from `player_strip`
    writes to you. If you expect anything besides changes of values, say that questions about it wait in the window.
-3. If you know what they want, call `search_with_player` right away. Its `instruction` is the first thing they read
-   there. Otherwise call `wait_for_player` with a question, such as "What should I look for?".
+3. Ask with `wait_for_player` for what you do not know yet: what they want, or the number it has now, see step 3. If you
+   know both, call `search_with_player` right away. Its `instruction` is the first thing they read there.
 4. After that, in the game:
 
 | You want to | Use |
@@ -51,33 +55,39 @@ so all you have to say goes there, and your turn goes on as long as they play.
   `wait_for_player` again. Without that, the strip tells them that you are quiet, and nobody reads what they write.
 - A call that waits long goes on in the background. That is fine: its result comes to you. Do not call it a second time
   meanwhile. When the answer says `nothing_yet`, call it again at once.
-- A message during a search ends the call, not the search. Answer with `tell_player`, then wait for the end of the search
-  with `wait_for_player`. If they want something else, `search_with_player` begins anew.
+- A message during a search ends the call, not the search. If it is the number they have now, call `search_with_player`
+  again with the same `change` and that number as `value`: it is compared at once, in the same search. Otherwise answer
+  with `tell_player` and wait with `wait_for_player`. Neither begins anew. Only when they want something else, call
+  `cancel_job` and then search.
+- When `search_with_player` says that nothing has begun, they had written before it. Read that first, then call it once.
 - End your turn when the game has ended or when they are done, with a short summary here: what you have found, what you
   have changed, and how long it lasts.
 
 Skip the rest of this step and go to step 3.
 
 **With `player_strip` off,** they cannot read you in the game, so they need the plan before. They should not have to leave
-the game for each step or type numbers. Do not ask for the number on the screen. Your first answer is the plan, and it
+the game for each step. Your first answer is the plan, and it
 ends your turn: what you write right before a tool call is often not shown, and
 they have to know the keys before the search runs. For ammunition and the usual keys:
 
 > I'll look for your ammo while you play.
 >
-> 1. Write **ready** here, go back to the game, to a safe place, and wait for a sound. It means that I've started.
+> 1. Go to a safe place, write me here **how many rounds you have now**, go back to the game and wait for a sound. It means
+>    that I've started. Don't shoot before that.
 > 2. Fire one shot and press **Home**. Wait for the sound.
 > 3. Do that again. Once or twice in between, don't shoot, wait a few seconds and press **End**: that tells me that
 >    nothing has happened.
 > 4. Don't reload or pick up ammo meanwhile. After a few rounds you'll hear a different sound. Then come to the window
 >    of Stopar.
 >
-> Once I have it, I'll freeze it at the number it has then. Stopar shows you each change in its window and waits until
+> Once I have it, I'll freeze it as a test, and then I'll write a script that you can turn on each time you play. Stopar
+> shows you each change in its window and waits until
 > you click "Allow". If you'd rather let me change and freeze values by myself, you can choose that there under "Agents".
 >
 > If you press a wrong key, you can take it back in the window of Stopar.
 
-- Use the names of the keys from `status`, and the action from the recipe.
+- Use the names of the keys from `status`, and the action from the recipe. Leave the question for the number out if they
+  have told it already or if there is none; then they write "ready".
 - Say what you will change at the end only if they have asked for a change.
 - The sentence about "Agents" belongs there once, and only if `changes` says that Stopar asks. It is their choice: do
   not recommend it, and do not bring it up again when a question is refused or late.
@@ -86,14 +96,28 @@ they have to know the keys before the search runs. For ammunition and the usual 
 
 ## 3. Search while they play
 
-Call `search_with_player` with:
+**First the number.** When what they want has a number on the screen, such as ammunition, health or money, ask for it,
+unless they have told you already. It saves most of the work: a search from "8" begins with thousands of addresses, one
+without a number with a hundred million.
+
+> How many rounds do you have right now? Write me the number, and don't shoot until you hear the sound.
+
+Search without a number only when there is none (a bar, a door) or when they do not know it. Never guess one.
+
+Then call `search_with_player` with:
 
 - `instruction`: one short sentence about what to do, such as "Fire one shot, then press Home". With the strip, add what
   the other key is for: "Sometimes wait instead and press End".
 - `change`: `decreased` or `increased`, whichever their key stands for. `changed` only when the direction is not known.
-- `value`: only a number they have told you without being asked. Leave it out for anything that may have a fraction,
-  such as health or a bar: with the default type it finds whole numbers only.
-- Leave the type out. `4 bytes` finds whole numbers and most fractions as well.
+- `value`: the number they have told you.
+- `type`: leave it out for what the game counts in whole pieces, such as rounds: it then looks for whole numbers of four
+  bytes. For health, armour and everything that may have a fraction, take `all` together with the number: 57 then finds
+  whole numbers that are 57 and fractions that round to it, 56.5 to 57.5. `float` finds only the fractions.
+- Without a `value`, leave the type out in any case: whole numbers and most fractions go up and down alike.
+
+**A number in the middle of the search** ("its 7 now") is worth more than a key. Call `search_with_player` again with it, as
+in step 2. Stopar uses it only if they have not pressed the key for a change since, and only if it fits an address that is
+left; otherwise `number_not_used` at the end says why, and nothing is lost. Do not tell them that numbers are not needed.
 
 `ended` in the answer says why it is over, `rounds` what each key did:
 
@@ -101,7 +125,7 @@ Call `search_with_player` with:
 |---|---|
 | few enough results are left | Go to step 4 |
 | the last rounds hardly narrowed it down | With up to a few dozen results, go on with `next_scan` or step 4. With more, search again and ask for more of the key that was used less |
-| nothing is left | A key was pressed at a wrong moment, or the type is another one. See "Nothing was found" in the recipes |
+| nothing is left | The number is kept another way, or a key was pressed at a wrong moment. See "Nothing was found" in the recipes |
 | the time is over | Ask whether they heard the sounds and saw the strip. Offer a longer search with `minutes`, at most 15 |
 | the user has ended it | Ask what they would like to do |
 
@@ -109,9 +133,8 @@ Call `search_with_player` with:
 during the search, or tell you numbers. If they hear no sound at all, sounds may be off under "Agents"; the window also
 shows when it is ready for the next key.
 
-**Numbers from them** are the second way, for people who write them by themselves ("I have 57 now") or cannot use the
-keys: `first_scan` with `exact`, then `next_scan` with `exact` after each new number. One step at a time: ask, wait for
-the answer, scan. Never guess a number.
+**Only numbers, without the keys,** are for people who cannot use the keys or the buttons: `first_scan` with `exact`, then
+`next_scan` with `exact` after each new number. One step at a time: ask, wait for the answer, scan.
 
 If Stopar says that something would delete results of the person, ask them to press "New scan" themselves.
 
@@ -129,6 +152,7 @@ A few results are often one value and its copies for the screen. All of them sho
 - `find_access` shows what writes to each of them. A copy is often written all the time, the real one only when it
   changes.
 - After a restart, the result with the most `leading_paths` is the right one.
+- If none of them is, the search has lost the value. Ask for the number they have now and search again from it.
 
 Add the right one with `add_address` and a clear description, such as "Ammo, shotgun".
 
@@ -183,23 +207,35 @@ Only the game shows whether it worked. Name one thing to try:
 
 Ask it with `wait_for_player` when there is a strip.
 
-- It stays, and no other result in `scan_results` keeps going down: say how long it lasts. A frozen value
-  ends with the game and with Stopar. Offer step 8 once.
+- It stays, and no other result in `scan_results` keeps going down: it is the right one. Go on with step 8.
 - The number jumps back, or the other results went on without it: it was a copy. Say so,
   release it with `freeze` and `on: false`, and try the next result.
 - Something else went wrong: release it. `Ctrl Z` in Stopar takes back the last change; you cannot undo it yourself.
 - `not_kept` in `list_table` says why nothing is written: the pointer leads elsewhere now.
 
-## 8. Make it last
+## 8. Write the script
+
+The value is found and tested. Now make what they can use next time:
+
+1. Say in one sentence what comes: "It works, but only until you quit. I'll write a script that you can turn on each time."
+   **If they have asked only to freeze it,** it is frozen now. Offer the script once, and write it only if they say yes.
+2. Release the value with `freeze` and `on: false`. Otherwise you cannot see whether the script works.
+3. `find_access` with `writes`, and ask them to use the value once. That is the instruction to change.
+4. `create_script` at it → change a copy of the text → `check_script` → `add_script`. Read
+   [references/scripts.md](references/scripts.md) first: it has whole examples for endless ammo, a fixed number, more money,
+   and the player without the enemies.
+5. Tell them to save their game and to go to the window of Stopar. `toggle_script` asks there and shows the whole text.
+6. Let them check it in the game, as in step 7. Look also whether enemies or other weapons are affected.
+7. Ask them to press `Ctrl S` in Stopar. You cannot save the table. Next time they open it and turn the script on.
+
+It is finished when it finds its place by itself: with `aobscanmodule`, never with a fixed address. `check_script` and
+`add_script` warn about those with `will_not_last`.
 
 | | Lasts | Good for |
 |---|---|---|
-| Freeze (`freeze`) | Until the game or Stopar ends | Trying it now |
-| Pointer | The address is found again after each restart | Changing or freezing the number in every session |
-| Script | Each time it is turned on, also after a restart | "It should never go down". It changes the code |
-
-Both others take more steps and are in [references/lasting.md](references/lasting.md). The person saves the table with
-`Ctrl S`; you cannot.
+| Freeze (`freeze`) | Until the game or Stopar ends | The quick test |
+| Script | Each time it is turned on, also after a restart and most updates | "It should never go down", "twice as much" |
+| Pointer | The address is found again after each restart | Setting the number by hand, or when no code can be changed. See [references/lasting.md](references/lasting.md) |
 
 ## When to stop
 

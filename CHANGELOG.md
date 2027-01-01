@@ -11,8 +11,9 @@
   Questions about scripts, bytes, code and the speed are only in the window
 - You can let one agent change and freeze values by itself. That ends when you take it back, when the agent leaves and
   when the game ends
-- Plugin for Claude Code with the MCP server and a skill, which leads the agent from the first message to a value that
-  lasts
+- A number you write to the agent in the middle of a search is used in that search
+- Plugin for Claude Code with the MCP server and a skill. The agent asks for the number you see, finds the value with you,
+  and ends with a script in the table that you turn on again next time
 
 ## 0.1.0
 

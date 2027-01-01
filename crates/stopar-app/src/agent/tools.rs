@@ -16,7 +16,7 @@ use crate::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    sync::mpsc::{RecvTimeoutError, channel},
+    sync::mpsc::{Receiver, RecvTimeoutError, channel},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -42,8 +42,11 @@ const MAX_SNAPSHOTS: usize = 6;
 const HOURS: Duration = Duration::from_secs(2 * 3600);
 /// How often a call that only waits tells that it is alive.
 const ALIVE: Duration = Duration::from_secs(20);
-const GOES_ON: &str = "The search goes on. Answer with tell_player, then wait for its end with wait_for_player. To look \
-                       for something else, call search_with_player again, which ends this one.";
+const GOES_ON: &str = "The search goes on, with all it has narrowed down. If the player has told you the number they have \
+                       now, call search_with_player again with it as `value`; otherwise wait with wait_for_player. \
+                       Neither begins anew. To look for something else, end it with cancel_job first.";
+const NOT_BEGUN: &str = "The player has written something before this call, so nothing has begun or changed yet. React to \
+                         it, then call search_with_player again if that is still what they want.";
 
 pub(super) enum Fail {
     Failed(String),
@@ -378,12 +381,13 @@ fn status(session: &mut Session, client: u32) -> Result<Value, Error> {
     let next = match session.agents.keys.work {
         _ if !status.running => Some("The game has ended. Ask the user to start it again and to choose it."),
         KeysWork::InGame if no_results && session.agents.guided.is_none() && session.agents.talk.key.is_some() => Some(
-            "The player can stay in the game from now on. If you know which value they want, call search_with_player; \
-             otherwise ask with wait_for_player. They need not tell you a number.",
+            "The player can stay in the game from now on. If you do not know which value they want, ask with \
+             wait_for_player. If it has a number on the screen and they have not told you, ask for the number in the same \
+             way. Then call search_with_player with it as `value`.",
         ),
         KeysWork::InGame if no_results && session.agents.guided.is_none() => Some(
             "To find a value, answer with the plan for the player, with `player_keys` in it, and call search_with_player \
-             once they are ready. They need not tell you a number.",
+             once they are ready. If the value has a number on the screen, ask for it in the plan, and give it as `value`.",
         ),
         _ => None,
     };
@@ -510,7 +514,9 @@ fn watches(session: &mut Session, id: u32) -> Result<WatchInfo, Error> {
 fn guided_summary(session: &mut Session, summary: &guided::Summary, keys: Value) -> Result<Value, Error> {
     let round = |r: &GuidedRound| {
         let pressed: Vec<String> = r.keys.iter().map(|key| key_name(session, *key)).collect();
-        json!({ "keys": pressed.join(" "), "compared": r.what, "results": r.results })
+        // A number from the player needs no key.
+        let keys = (!pressed.is_empty()).then(|| pressed.join(" "));
+        object(json!({ "keys": keys, "compared": r.what, "results": r.results }))
     };
     let rounds: Vec<Value> = summary.rounds.iter().map(round).collect();
     let mut out = if session.target.is_some() { scan_state(session)? } else { json!({}) };
@@ -521,6 +527,9 @@ fn guided_summary(session: &mut Session, summary: &guided::Summary, keys: Value)
     out["ended"] = format!("Because {}.", summary.end.text()).into();
     out["rounds"] = rounds.into();
     out["player_keys"] = keys;
+    if let Some(why) = summary.unused {
+        out["number_not_used"] = format!("Because {why}.").into();
+    }
     if let Some((time, read, disk)) = summary.first {
         let megabytes = |bytes: u64| bytes / 1_000_000;
         out["first_scan"] = json!({
@@ -599,6 +608,26 @@ fn script(session: &mut Session, wish: &ask::ShowScript) -> Result<Value, Error>
         "on": info.on,
         "problems": (!info.problems.is_empty()).then(|| problems(&info.problems)),
     })))
+}
+
+/// Places a script changes that are somewhere else after a restart or an update of the game, for the agent to put right
+/// before the user ever sees the script.
+fn will_not_last(text: &str) -> Option<String> {
+    let changed = stopar_asm::Script::parse(text).map(|script| script.uses().changed).unwrap_or_default();
+    let is_fixed = |place: &String| {
+        let first =
+            place.trim_start_matches(['0', '"', '[']).split(['+', '-', '*', ']', '"']).next().unwrap_or_default();
+        let is_address = first.len() > 4 && first.chars().all(|c| c.is_ascii_hexdigit());
+        is_address || first.contains('.') || first.starts_with('$')
+    };
+    let fixed: Vec<String> = changed.iter().filter(|place| is_fixed(place)).take(5).map(|p| plain(p, 60)).collect();
+    (!fixed.is_empty()).then(|| {
+        format!(
+            "Fixed addresses: {}. They are others after a restart or an update of the game. Find the place with \
+             aobscanmodule(name,$process,bytes) instead, as create_script does.",
+            fixed.join(", ")
+        )
+    })
 }
 
 fn check_text(text: &str) -> Result<(), Error> {
@@ -753,6 +782,14 @@ fn can_wait_long(name: &str) -> bool {
     name.to_lowercase().replace('-', " ").starts_with("claude code")
 }
 
+/// What has come of a call for a search with the player.
+enum Search {
+    /// It runs, now or since before, and its end comes through the channel.
+    Runs(Value, Receiver<Result<guided::Summary, Error>>),
+    /// The call is over at once.
+    Told(Value),
+}
+
 /// What a call that waits for the player has found.
 enum Heard {
     Nothing,
@@ -858,7 +895,8 @@ impl Tools<'_> {
             Tool::CancelJob(_) => {
                 let client = self.caller.client();
                 self.with(move |session| {
-                    if session.agents.talk.left.take_if(|left| left.client == client).is_some() {
+                    session.agents.talk.left.take_if(|left| left.client == client);
+                    if session.agents.guided.as_ref().is_some_and(|guided| guided.client == client) {
                         session.end_guided(guided::End::Agent);
                         return Ok(json!({ "done": true }));
                     }
@@ -941,18 +979,24 @@ impl Tools<'_> {
             }
             Tool::ShowScript(wish) => self.with(move |session| script(session, &wish)),
             Tool::CheckScript(wish) => self.with(move |session| {
+                let warning = will_not_last(&wish.text);
                 let found = get!(session, Command::CheckScript { text: wish.text }, Reply::Problems(all) => all);
-                Ok(json!({ "mistakes": found.len(), "problems": problems(&found) }))
+                Ok(object(json!({
+                    "mistakes": found.len(),
+                    "problems": problems(&found),
+                    "will_not_last": warning,
+                })))
             }),
             Tool::AddScript(wish) => self.with(move |session| {
                 check_text(&wish.text)?;
                 let found =
                     get!(session, Command::CheckScript { text: wish.text.clone() }, Reply::Problems(all) => all);
-                let description = plain(&wish.description, 200);
+                let (description, warning) = (plain(&wish.description, 200), will_not_last(&wish.text));
                 let command = Command::AddScript { parent: None, description, text: wish.text };
                 let mut out = added(session.execute(Origin::Agent, command)?)?;
                 out["problems"] = problems(&found).into();
-                Ok(out)
+                out["will_not_last"] = warning.into();
+                Ok(object(out))
             }),
             Tool::CreateScript(wish) => self.with(move |session| {
                 let (addr, description) = (resolve(session, &wish.address)?, plain(&wish.description, 200));
@@ -1138,12 +1182,42 @@ impl Tools<'_> {
             time: Duration::from_secs(60 * u64::from(wish.minutes.clamp(1, 15))),
         };
         let client = self.caller.client();
-        let (sender, answer) = channel();
-        let begin = move |session: &mut Session| -> Result<Value, Error> {
+        let begin = move |session: &mut Session| -> Result<Search, Error> {
+            let results = |session: &Session| session.agents.guided.as_ref().and_then(|g| g.show().results);
+            session.settle();
+            session.guide();
+            let is_mine = session.agents.guided.as_ref().is_some_and(|guided| guided.client == client);
+            if session.agents.talk.has_message(client) {
+                let runs = is_mine.then(|| results(session));
+                return Ok(Search::Told(object(json!({
+                    "search_with_player_runs": runs.is_some(),
+                    "results": runs,
+                    "next": NOT_BEGUN,
+                }))));
+            }
+            if is_mine {
+                session.go_on_guided(plan.clone())?;
+            }
+            // One that has ended meanwhile has not been told yet, and its end is what the agent has to know first.
+            if let Some(Left { keys, answer, .. }) = session.agents.talk.left.take_if(|left| left.client == client) {
+                return Ok(Search::Runs(keys, answer));
+            }
+            if is_mine {
+                let next = "Your earlier call of search_with_player still waits, and its result comes to you.";
+                return Ok(Search::Told(object(json!({
+                    "search_with_player_runs": true,
+                    "results": results(session),
+                    "next": next,
+                }))));
+            }
+            let (sender, answer) = channel();
             session.begin_guided(client, plan, sender)?;
-            Ok(player_keys(session))
+            Ok(Search::Runs(player_keys(session), answer))
         };
-        let keys = self.caller.with(begin)??;
+        let (keys, answer) = match self.caller.with(begin)?? {
+            Search::Runs(keys, answer) => (keys, answer),
+            Search::Told(answer) => return Ok(answer),
+        };
         let mut told = Instant::now() - TELL;
         let until = Instant::now() + self.longest()?;
         loop {

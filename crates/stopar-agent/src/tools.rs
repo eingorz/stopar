@@ -78,9 +78,8 @@ tools! {
         "The game the user has opened, the keys the player has for search_with_player, whether you may change values by \
          yourself, the state of the scan, the running job and the open question. Start here.";
     "first_scan" FirstScan(FirstScan) Shares
-        "Starts a new scan of the game's memory and waits up to 20 s for it. Made for numbers that the user writes in the \
-         chat; to find a value while they play, search_with_player is better, also when no number is known. It replaces \
-         the current results, which the user sees too. `unknown` is for a value whose number is not shown.";
+        "Starts a new scan of the game's memory and waits up to 20 s for it. To find a value while they play, \
+         search_with_player is better, with the number as `value` if there is one. This replaces the current results, which the user sees too. `unknown` is for a value whose number is not shown.";
     "next_scan" NextScan(NextScan) Shares
         "Narrows the results down by the values they have now. The player has to change the value in the game first and \
          tell you, or do something that does not change it. With search_with_player they press a key instead and stay \
@@ -89,10 +88,12 @@ tools! {
     "search_with_player" SearchWithPlayer(SearchWithPlayer) Shares
         "The first choice to find a value, such as ammunition, health or money. The player stays in the game and presses \
          one key after the value has changed and another one when nothing has happened; Stopar does a round after each \
-         and plays a sound. First write them the whole plan with the keys from `status` and end your turn. Call this \
-         once they are ready: it begins a new scan and waits for them. It returns when few results are left, when the \
-         time is over or when the player ends it. It also returns when the player writes something; the search goes on \
-         then, and wait_for_player waits for its end. Calling it again begins anew.";
+         and plays a sound. If the value has a number on the screen, ask for it first and give it as `value`. Without \
+         the strip, write them the whole plan with the keys from `status` and end your turn before you call this. It \
+         returns when few results are left, when the time is over or when the player ends it, and also when the player \
+         writes something. The search goes on then: call it again with the same `change` to go on waiting, with a new \
+         `value` if they have told you the number they have now, which is compared at once. It never begins anew while \
+         one runs; cancel_job ends that.";
     "tell_player" TellPlayer(TellPlayer) Shares
         "Shows the player one short text above the game, as your words. For what they should know while they play. It does \
          not wait.";
@@ -142,11 +143,13 @@ tools! {
     "rename_entry" RenameEntry(RenameEntry) Shares "Changes the description of an entry that you have added.";
     "show_script" ShowScript(ShowScript) Reads "Text of an Auto Assembler script from the table, up to 200 lines at once.";
     "check_script" CheckScript(ScriptText) Reads
-        "Looks for mistakes in an Auto Assembler script. It is not run and nothing changes.";
+        "Looks for mistakes in an Auto Assembler script. It is not run and nothing changes. `will_not_last` names fixed \
+         addresses, which are others after a restart.";
     "add_script" AddScript(AddScript) Shares "Adds an Auto Assembler script to the table. It stays off. Lua is not possible.";
     "create_script" CreateScript(CreateScript) Shares
         "Adds a script that replaces the instruction at the address by a jump to its copy, as a start for changes. It \
-         stays off. The address is that of an instruction, for example from find_access.";
+         stays off, and finds its place again after a restart. The address is that of an instruction, for example from \
+         find_access. Change a copy of the text, then check_script, add_script and toggle_script.";
 
     "set_value" SetValue(SetValue) Asks "Writes a value once, at an entry of the table or at an address. The user is asked first, unless `status` says that you may do it by yourself.";
     "freeze" Freeze(Freeze) Asks
@@ -344,8 +347,9 @@ args! {
         /// The default finds whole numbers and most floats too. `all` takes several times more time and disk space.
         #[serde(rename = "type", default = "four_byte_scan")]
         value_type: ScanType,
-        /// The number the game shows now, only if the user has told you. Otherwise leave it out and do not ask. With the
-        /// default type it finds whole numbers only.
+        /// The number the game shows now, as the user has told you. The default type finds only whole numbers with it. For
+        /// what may have a fraction, such as health, take `all`, which also finds floats that round to it. Without a
+        /// number, leave it and the type out.
         #[serde(default, deserialize_with = "typed_or_none")]
         value: Option<String>,
         /// Ends when so few results are left, 1 to 100.

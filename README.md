@@ -86,7 +86,7 @@ ask again" in a prompt covers only what it names. Otherwise Claude waits for you
 You do not have to leave the game for it: fire a shot, press `Home`, and Stopar compares the memory right away and plays a
 sound; `End` means that nothing has happened. A strip in a corner of the game shows what the agent says, and `Delete` opens a
 line to write to it. Stopar asks you before each change, unless you let the agent change values by
-itself.
+itself. The agent also writes scripts, so that next time you only turn one on.
 
 ![The question of Stopar: an agent wants to change the health from 61 to 500, and Refuse is the default](docs/screens/13-agent-2-question.png)
 

@@ -834,9 +834,10 @@ fn a_message_during_a_search_reaches_the_agent_at_once() {
     let answer = agent.wait(id).unwrap().unwrap();
     assert_eq!(answer["player_says"], json!(["it is health, not ammo"]), "{answer}");
     assert!(answer["search_with_player_runs"] == true && user.info().guided.is_some(), "{answer}");
-    // Another one ends it and begins anew.
+    // Another one begins only after the agent has ended it.
+    agent.call("cancel_job", json!({})).unwrap();
+    assert_eq!(user.info().guided_ended, 1);
     let id = agent.start("search_with_player", search);
-    until("the end of the first one", || user.info().guided_ended == 1);
     user.sound();
     user.ask(Command::TellAgent { text: "ok".into() }).unwrap();
     assert_eq!(agent.wait(id).unwrap().unwrap()["player_says"], json!(["ok"]));
@@ -870,6 +871,244 @@ fn a_message_during_a_search_reaches_the_agent_at_once() {
         }
         until("the end", || user.info().guided.is_none());
     }
+}
+
+/// The player uses up one and says so with the key.
+fn fire(user: &User, game: &Game) {
+    game.set(game.get() - 1);
+    user.press(PlayerKey::Changed);
+}
+
+/// Until the player can be sure that the last round counts.
+fn settled(user: &User) -> Option<Box<GuidedInfo>> {
+    until("the end of a round", || user.info().guided.is_none_or(|g| !g.reading));
+    sleep(Duration::from_millis(1050));
+    user.info().guided
+}
+
+/// The player writes while the agent is busy. That must not make the search begin again and again.
+#[test]
+fn a_message_that_waits_begins_no_search_and_ends_none() {
+    let user = User::with_agents("talk-before");
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let game = Game::start("talk-before");
+    game.set(1_000_000);
+    user.open(&game);
+    let mut agent = user.agent();
+    let search = json!({"instruction": "Fire", "change": "decreased"});
+    let write = |text: &str| user.ask(Command::TellAgent { text: text.into() }).unwrap();
+    write("the shotgun");
+    write("please");
+    let answer = agent.call("search_with_player", search.clone()).unwrap();
+    assert_eq!(answer["player_says"], json!(["the shotgun", "please"]), "{answer}");
+    assert!(answer["next"].as_str().unwrap().contains("nothing has begun") && user.info().guided.is_none());
+    assert!(answer.get("search_with_player_runs").is_none(), "{answer}");
+
+    let id = agent.start("search_with_player", search.clone());
+    user.sound();
+    sleep(Duration::from_millis(1050));
+    fire(&user, &game);
+    let left = settled(&user).unwrap();
+    // Each message brings the agent back, and it calls again with the same words. The search stays the one it was.
+    write("ok");
+    assert!(agent.wait(id).unwrap().unwrap()["search_with_player_runs"] == true);
+    write("still here");
+    let answer = agent.call("search_with_player", search.clone()).unwrap();
+    assert!(answer["search_with_player_runs"] == true && answer["player_says"] == json!(["still here"]), "{answer}");
+    let mut again = search.clone();
+    again["instruction"] = "Fire once".into();
+    let id = agent.start("search_with_player", again);
+    until("the new words", || user.info().guided.is_some_and(|g| g.instruction == "Fire once"));
+    let now = user.info().guided.unwrap();
+    assert_eq!((now.rounds, now.results, user.info().guided_ended), (left.rounds, left.results, 0));
+    // A second call beside the first one learns that the first one still waits.
+    let beside = agent.call("search_with_player", search.clone()).unwrap();
+    assert!(beside["next"].as_str().unwrap().contains("earlier call"), "{beside}");
+    // What was asked for cannot become something else under the keys of the player.
+    let other = json!({"instruction": "Fire", "change": "increased"});
+    assert!(agent.call("search_with_player", other).unwrap_err().contains("cancel_job"));
+    agent.call("cancel_job", json!({})).unwrap();
+    assert!(agent.wait(id).unwrap().unwrap()["ended"].is_string());
+
+    // One that has ended while the agent was busy is told, instead of beginning another.
+    let id = agent.start("search_with_player", search.clone());
+    user.sound();
+    write("wait");
+    agent.wait(id).unwrap().unwrap();
+    user.ask(Command::EndGuided).unwrap();
+    let answer = agent.call("search_with_player", search).unwrap();
+    assert!(answer["ended"].as_str().unwrap().contains("the user has ended it"), "{answer}");
+    assert!(user.info().guided.is_none());
+}
+
+/// "its 7 now" in the middle of a search is used in that search.
+#[test]
+fn a_number_from_the_player_is_a_round_of_the_same_search() {
+    let user = User::with_agents("number");
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let game = Game::start("number");
+    user.open(&game);
+    let mut agent = user.agent();
+    let search = |value: Option<u32>| {
+        let mut args = json!({"instruction": "Fire", "change": "decreased", "until_results": 3});
+        if let Some(value) = value {
+            args["value"] = value.into();
+        }
+        args
+    };
+    // The player has told a number, and the agent goes on with it.
+    let tell = |agent: &mut Agent, id: u32, value: u32| {
+        user.ask(Command::TellAgent { text: format!("its {value} now") }).unwrap();
+        assert_eq!(agent.wait(id).unwrap().unwrap()["player_says"], json!([format!("its {value} now")]));
+    };
+    for first in [None, Some(700_000)] {
+        game.set(700_000);
+        let ended = user.info().guided_ended;
+        let id = agent.start("search_with_player", search(first));
+        let begun = user.sound().results.unwrap();
+        sleep(Duration::from_millis(1050));
+        // They have fired without a key.
+        game.set(699_990);
+        tell(&mut agent, id, 699_990);
+        // Without a number, or with one from before, nothing is compared.
+        for old in [None, first] {
+            let id = agent.start("search_with_player", search(old));
+            until("the agent waits", || user.info().talk.hears == Hears::AtOnce);
+            assert!(user.info().guided.unwrap().rounds.is_empty());
+            user.ask(Command::TellAgent { text: "hm".into() }).unwrap();
+            agent.wait(id).unwrap().unwrap();
+        }
+        let id = agent.start("search_with_player", search(Some(699_990)));
+        until("the round", || user.info().guided.is_some_and(|g| !g.rounds.is_empty() && !g.reading));
+        let info = user.info().guided.unwrap();
+        assert!(info.rounds[0].what == "Exact 699990" && info.rounds[0].keys.is_empty(), "{info:?}");
+        assert!(info.results.unwrap() < begun || first.is_some(), "{info:?}");
+        sleep(Duration::from_millis(1050));
+        while user.info().guided.is_some() {
+            fire(&user, &game);
+            settled(&user);
+        }
+        let answer = agent.wait(id).unwrap().unwrap();
+        assert!(game.is_in(&answer) && answer.get("number_not_used").is_none(), "{answer}");
+        assert_eq!((&answer["rounds"][0]["compared"], user.info().guided_ended), (&json!("Exact 699990"), ended + 1));
+    }
+}
+
+/// What the skill says about numbers of things that may have a fraction.
+#[test]
+fn a_number_finds_fractions_only_with_a_type_that_has_them() {
+    let user = User::with_agents("fraction");
+    let game = Game::start("fraction");
+    user.open(&game);
+    let mut agent = user.agent();
+    // The float right before the whole number in the same program.
+    let health = run::dir().join("fraction.report");
+    let text = fs::read_to_string(health).unwrap();
+    let at = text.split(' ').find_map(|pair| pair.strip_prefix("health=")).unwrap();
+    let at = u64::from_str_radix(at, 16).unwrap();
+    let address = json!(format!("{at:X}"));
+    let set = |value: f32| game.memory.write(at, &value.to_le_bytes()).unwrap();
+    game.set(4321);
+    for (real, kind, whole, fraction) in [
+        (4320.8f32, "4 bytes", true, false),
+        (4320.8, "float", false, true),
+        (4320.8, "all", true, true),
+        (4321.9, "all", true, false),
+    ] {
+        set(real);
+        let args =
+            json!({"instruction": "Fire", "change": "decreased", "type": kind, "value": 4321, "until_results": 1});
+        let id = agent.start("search_with_player", args);
+        user.sound();
+        let results = agent.call("scan_results", json!({"limit": 100})).unwrap();
+        let rows = results["rows"].as_array().unwrap();
+        assert!(results["results"].as_u64().unwrap() <= 100, "{results}");
+        let has_fraction = rows.iter().any(|r| r["address"] == address);
+        assert_eq!((game.is_in(&results), has_fraction), (whole, fraction), "{real} as {kind}: {results}");
+        if user.info().guided.is_some() {
+            agent.call("cancel_job", json!({})).unwrap();
+        }
+        agent.wait(id).unwrap().unwrap();
+    }
+}
+
+/// A number that came too late or does not fit costs nothing.
+fn number_never_loses_the_value(case: &str) {
+    let name = case.replace(' ', "-");
+    let user = User::with_agents(&name);
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let game = Game::start(&name);
+    user.open(&game);
+    let mut agent = user.agent();
+    let args = |value: Value| json!({"instruction": "Fire", "change": "decreased", "until_results": 5, "value": value});
+    game.set(800_000);
+    let begin = json!({"instruction": "Fire", "change": "decreased", "until_results": 5});
+    let id = agent.start("search_with_player", begin);
+    user.sound();
+    sleep(Duration::from_millis(1050));
+    if case == "a key before" {
+        // The number is from after the key, whose round may have read the value too early.
+        user.press(PlayerKey::Changed);
+        game.set(799_999);
+    }
+    user.ask(Command::TellAgent { text: "a number".into() }).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    let mut value = json!(game.get());
+    match case {
+        "a key since" => fire(&user, &game),
+        "another number" => value = json!(0x5eed_1234),
+        "no number" => value = json!("many"),
+        "a key before" => drop(settled(&user)),
+        _ => {}
+    }
+    if case == "no number" {
+        assert!(agent.call("search_with_player", args(value)).is_err());
+        assert!(user.info().guided.is_some(), "a mistake of the agent ends nothing");
+        agent.call("cancel_job", json!({})).unwrap();
+        return;
+    }
+    let id = agent.start("search_with_player", args(value));
+    if case == "fired right after" {
+        until("the round of the number", || {
+            user.info().guided.is_some_and(|g| g.rounds.iter().any(|r| r.what.starts_with("Exact")) || g.reading)
+        });
+        fire(&user, &game);
+    }
+    while settled(&user).is_some() {
+        fire(&user, &game);
+    }
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert!(game.is_in(&answer), "{case}: {answer}");
+    assert_eq!(
+        answer["number_not_used"].is_string(),
+        ["a key since", "another number"].contains(&case),
+        "{case}: {answer}"
+    );
+}
+
+#[test]
+fn a_number_from_before_a_key_is_left_out() {
+    number_never_loses_the_value("a key since");
+}
+
+#[test]
+fn a_number_counts_no_more_after_a_shot_right_behind_it() {
+    number_never_loses_the_value("fired right after");
+}
+
+#[test]
+fn a_number_no_address_has_is_left_out() {
+    number_never_loses_the_value("another number");
+}
+
+#[test]
+fn a_number_right_after_a_key_takes_its_round_back() {
+    number_never_loses_the_value("a key before");
+}
+
+#[test]
+fn a_text_that_is_no_number_ends_nothing() {
+    number_never_loses_the_value("no number");
 }
 
 /// The player fires while the first values are read and presses the key right after. So these values are from after the

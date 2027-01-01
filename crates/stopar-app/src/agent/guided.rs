@@ -7,10 +7,13 @@
 //! player did for it may have happened while the scan was reading. Such a round is thrown away, and both keys are joined
 //! into one comparison with the values from before it, for example "decreased" twice is still "decreased". So no key is
 //! lost, and no value is compared that was read in the middle of a change.
+//!
+//! **A number from the player** is a round of its own in the same search, as if it were a key pressed when they wrote it.
+//! It is used only while it is sure to be the one in the game: not once they have pressed the key for a change since.
 
 use crate::{
     Command, Error, JobState, Origin, Rule, Selection, Session,
-    core::{Compare, FloatMatch, ValueType},
+    core::{Compare, FloatMatch, Query, ValueType},
 };
 use std::{
     sync::mpsc::Sender,
@@ -135,7 +138,7 @@ pub struct GuidedRound {
     pub number: u64,
     /// The keys it is about. More of them were pressed too fast to be told apart.
     pub keys: Vec<PlayerKey>,
-    /// What was compared, for example `Decreased`.
+    /// What was compared, for example `Decreased`, or `Exact 7` for a number from the player.
     pub what: String,
     pub results: u64,
 }
@@ -168,6 +171,8 @@ pub struct GuidedInfo {
 pub(super) struct Summary {
     pub end: End,
     pub rounds: Vec<GuidedRound>,
+    /// Why a number from the player was not used.
+    pub unused: Option<&'static str>,
     /// How long the first scan took, and what it takes on the disk.
     pub first: Option<(Duration, u64, u64)>,
 }
@@ -175,6 +180,20 @@ pub(super) struct Summary {
 struct Round {
     keys: Vec<PlayerKey>,
     relation: Relation,
+    /// The value now, as the player has written it. What it was before the round does not matter then.
+    number: Option<String>,
+    /// There was a number, also one that no longer counts. The player may have changed the value before they wrote it.
+    had_number: bool,
+}
+
+impl Round {
+    fn compare(&self) -> Compare {
+        self.number.clone().map_or_else(|| self.relation.compare(), Compare::Exact)
+    }
+
+    fn of_number(number: String) -> Self {
+        Self { keys: Vec::new(), relation: Relation::Any, number: Some(number), had_number: true }
+    }
 }
 
 /// How long a search that has lost all addresses waits, so that a key pressed by mistake can be taken back.
@@ -200,6 +219,12 @@ pub(crate) struct Guided {
     last: Option<Last>,
     /// Nothing is left, and the player has pressed another key instead of taking the last one back.
     given_up: bool,
+    /// When the player has last said that the value has changed. A number from before that is an old one.
+    changed: Option<Instant>,
+    /// The last number that was used, so that the same one is not used again by mistake.
+    number: Option<String>,
+    /// Why a number from the player was not used, for the answer at the end.
+    unused: Option<&'static str>,
     /// Keys from a round that was thrown away, which still count. The next key is joined to them.
     pending: Option<Round>,
     /// The first values are there.
@@ -210,8 +235,8 @@ pub(crate) struct Guided {
     first: Option<(Duration, u64, u64)>,
     rounds: Vec<GuidedRound>,
     done: u64,
-    /// Of the last round that counts.
-    number: u64,
+    /// The number of the last round that counts.
+    last_round: u64,
     results: Option<u64>,
     stalled: usize,
     answer: Sender<Result<Summary, Error>>,
@@ -248,12 +273,17 @@ impl Guided {
     /// The round as if the last key had not been pressed.
     fn without_last(&self, round: &Round) -> Option<Round> {
         let (_, keys) = round.keys.split_last()?;
+        if round.had_number {
+            // What was before the number is not known, so the next key cannot be compared with it.
+            let (keys, number) = (keys.to_vec(), round.number.clone());
+            return Some(Round { keys, relation: Relation::Any, number, had_number: true });
+        }
         keys.iter().map(|key| self.round(*key)).reduce(joined)
     }
 
     fn round(&self, key: PlayerKey) -> Round {
         let relation = if key == PlayerKey::Same { Relation::Same } else { self.plan.change };
-        Round { keys: vec![key], relation }
+        Round { keys: vec![key], relation, number: None, had_number: false }
     }
 
     /// Throws the last round away.
@@ -262,10 +292,10 @@ impl Guided {
             scan.take_back()?;
         }
         let Some(last) = self.last.take() else { return Ok(None) };
-        if self.rounds.last().is_some_and(|r| r.number == self.number) {
+        if self.rounds.last().is_some_and(|r| r.number == self.last_round) {
             self.rounds.pop();
         }
-        self.number -= 1;
+        self.last_round -= 1;
         (self.results, self.stalled) = (last.results, last.stalled);
         Ok(Some(last.round))
     }
@@ -284,7 +314,12 @@ impl super::Agents {
         if let Some(guided) = self.guided.take() {
             self.guided_ended += 1;
             self.guided_end = Some((end.text(), guided.results));
-            let _ = guided.answer.send(Ok(Summary { end, rounds: guided.rounds, first: guided.first }));
+            let _ = guided.answer.send(Ok(Summary {
+                end,
+                rounds: guided.rounds,
+                unused: guided.unused,
+                first: guided.first,
+            }));
         }
     }
 }
@@ -296,15 +331,11 @@ impl Session {
         plan: Plan,
         answer: Sender<Result<Summary, Error>>,
     ) -> Result<(), Error> {
-        // The agent wants another one, for example because the player has told it something.
-        if self.agents.talk.left.take_if(|left| left.client == client).is_some() {
-            self.end_guided(End::Agent);
-        }
         if self.agents.guided.is_some() {
             return Err(Error::Agent("a search with the player is running already".into()));
         }
         self.scan.idle()?;
-        let (from, keys) = (self.agents.name(client), self.agents.keys.clone());
+        let (from, keys, number) = (self.agents.name(client), self.agents.keys.clone(), plan.value.clone());
         let until = Instant::now() + plan.time;
         let mut guided = Guided {
             client,
@@ -316,12 +347,15 @@ impl Session {
             last: None,
             pending: None,
             given_up: false,
+            changed: None,
+            number,
+            unused: None,
             begun: false,
             first_ended: None,
             first: None,
             rounds: Vec::new(),
             done: 0,
-            number: 0,
+            last_round: 0,
             results: None,
             stalled: 0,
             answer,
@@ -341,14 +375,14 @@ impl Session {
             selection: Selection { writable: Rule::Only, ..Selection::default() },
         };
         self.execute(Origin::Agent, command)?;
-        guided.running = Some(Round { keys: Vec::new(), relation: Relation::Same });
+        guided.running = Some(Round { keys: Vec::new(), relation: Relation::Same, number: None, had_number: false });
         Ok(())
     }
 
-    /// There is nothing to compare with yet, so the first values are read again, now from after the key. The number that
-    /// the agent knows is no longer the one in the game.
-    fn read_first_again(&mut self, guided: &mut Guided) -> Result<(), Error> {
-        guided.plan.value = None;
+    /// There is nothing to compare with yet, so the first values are read again, now from after the key. After one, the
+    /// number that the agent knows is no longer the one in the game.
+    fn read_first_again(&mut self, guided: &mut Guided, number: Option<String>) -> Result<(), Error> {
+        guided.plan.value = number;
         (guided.begun, guided.first_ended, guided.results) = (false, None, None);
         self.first_guided_scan(guided)
     }
@@ -357,8 +391,56 @@ impl Session {
     pub(crate) fn player_pressed(&mut self, key: PlayerKey) {
         self.guide();
         let Some(mut guided) = self.agents.guided.take() else { return };
-        let result = self.next_round(&mut guided, key);
+        let now = Instant::now();
+        if key == PlayerKey::Changed {
+            guided.changed = Some(now);
+        }
+        let result =
+            if guided.results == Some(0) && guided.last.as_ref().is_some_and(|last| last.ended.elapsed() >= HUMAN) {
+                // The player goes on, so there was no mistake.
+                guided.given_up = true;
+                Ok(())
+            } else {
+                let round = guided.round(key);
+                self.next_round(&mut guided, round, now)
+            };
         self.keep_guided(guided, result);
+    }
+
+    /// The agent calls for a search while one of its own goes on. That one stays, with all it has narrowed down, and a
+    /// new number from the player is its next round.
+    pub(super) fn go_on_guided(&mut self, plan: Plan) -> Result<(), Error> {
+        self.guide();
+        let heard = self.agents.talk.heard;
+        let Some(guided) = &mut self.agents.guided else { return Ok(()) };
+        if (plan.change, &plan.value_type) != (guided.plan.change, &guided.plan.value_type) {
+            return Err(Error::Agent(
+                "your search with the player goes on, and `change` and `type` cannot be changed in it. Call again with \
+                 the same ones, or end it with cancel_job and begin another"
+                    .into(),
+            ));
+        }
+        let number = plan.value.filter(|number| guided.number.as_ref() != Some(number));
+        if let Some(number) = &number {
+            Query::first(guided.plan.value_type, None, &Compare::Exact(number.clone()), FloatMatch::Rounded)
+                .map_err(|e| Error::Agent(e.to_string()))?;
+        }
+        (guided.plan.instruction, guided.plan.until) = (plan.instruction, plan.until);
+        let Some(number) = number else { return Ok(()) };
+        guided.unused = None;
+        if guided.results == Some(0) {
+            guided.unused = Some("nothing was left any more when it came");
+            return Ok(());
+        }
+        if guided.changed.is_some_and(|changed| heard.is_some_and(|heard| changed >= heard)) {
+            guided.unused = Some("the player has said since then that the value has changed");
+            return Ok(());
+        }
+        let Some(mut guided) = self.agents.guided.take() else { return Ok(()) };
+        guided.number = Some(number.clone());
+        let result = self.next_round(&mut guided, Round::of_number(number), heard.unwrap_or_else(Instant::now));
+        self.keep_guided(guided, result);
+        Ok(())
     }
 
     /// The player has pressed the last key by mistake. What it stood for has not happened, so the next key is again
@@ -385,24 +467,19 @@ impl Session {
         Ok(true)
     }
 
-    fn next_round(&mut self, guided: &mut Guided, key: PlayerKey) -> Result<(), Error> {
-        if guided.results == Some(0) && guided.last.as_ref().is_some_and(|last| last.ended.elapsed() >= HUMAN) {
-            // The player goes on, so there was no mistake.
-            guided.given_up = true;
-            return Ok(());
-        }
-        let mut round = guided.round(key);
+    /// `at` is when the player pressed the key or wrote the number.
+    fn next_round(&mut self, guided: &mut Guided, mut round: Round, at: Instant) -> Result<(), Error> {
         if let Some(running) = guided.running.take() {
             // The player did something while it was reading, so what it has read is of no use.
             self.scan.cancel();
             if !guided.begun {
-                return self.read_first_again(guided);
+                return self.read_first_again(guided, round.number);
             }
             round = joined(running, round);
         } else if guided.first_ended.is_some() {
-            // What the player did for this key may have happened while the first values were read.
-            return self.read_first_again(guided);
-        } else if guided.last.as_ref().is_some_and(|last| last.ended.elapsed() < HUMAN) {
+            // What the player did for this may have happened while the first values were read.
+            return self.read_first_again(guided, round.number);
+        } else if guided.last.as_ref().is_some_and(|last| at < last.ended + HUMAN) {
             if let Some(last) = guided.drop_last(&mut self.scan)? {
                 round = joined(last, round);
             }
@@ -410,7 +487,7 @@ impl Session {
             round = joined(pending, round);
         }
         guided.last = None;
-        let command = Command::NextScan { compare: round.relation.compare(), float_match: FloatMatch::Rounded };
+        let command = Command::NextScan { compare: round.compare(), float_match: FloatMatch::Rounded };
         self.execute(Origin::Agent, command)?;
         guided.running = Some(round);
         Ok(())
@@ -485,14 +562,22 @@ impl Session {
             return Ok(());
         }
         guided.done += 1;
-        guided.number += 1;
+        if round.number.is_some() && summary.results == 0 && before != Some(0) {
+            // The value is no longer what the player wrote, or not of this type. That must not cost the whole search.
+            self.scan.take_back()?;
+            guided.results = before;
+            guided.unused = Some("no address that was left had it");
+            guided.pending = Some(Round { relation: Relation::Any, number: None, ..round });
+            return Ok(());
+        }
+        guided.last_round += 1;
         let stalled = guided.stalled;
         // Less than a twentieth of the results is gone.
         let hardly = before.is_some_and(|before| summary.results.saturating_mul(20) > before.saturating_mul(19));
         guided.stalled = if hardly { guided.stalled + 1 } else { 0 };
         if guided.rounds.len() < MAX_ROUNDS {
-            let what = round.relation.compare().to_string();
-            let (number, keys) = (guided.number, round.keys.clone());
+            let what = round.compare().to_string();
+            let (number, keys) = (guided.last_round, round.keys.clone());
             guided.rounds.push(GuidedRound { number, keys, what, results: summary.results });
         }
         guided.last = Some(Last { round, ended: Instant::now(), results: before, stalled });
@@ -502,7 +587,10 @@ impl Session {
 
 fn joined(first: Round, second: Round) -> Round {
     let keys = [first.keys, second.keys].concat();
-    Round { keys, relation: first.relation.then(second.relation) }
+    // A number says all, and it still holds when nothing has happened after it.
+    let number = second.number.or(first.number.filter(|_| second.relation == Relation::Same));
+    let had_number = first.had_number || second.had_number;
+    Round { keys, relation: first.relation.then(second.relation), number, had_number }
 }
 
 #[cfg(test)]
@@ -597,5 +685,40 @@ mod tests {
             }
         }
         assert_eq!((Decreased.then(Same), Same.then(Same)), (Decreased, Same));
+    }
+
+    /// The same with a number that the player has written before, between or after the keys, and without having told of
+    /// every change before they wrote it.
+    #[test]
+    fn a_number_among_the_keys_never_excludes_the_value() {
+        let key = |relation| Round { keys: Vec::new(), relation, number: None, had_number: false };
+        let step = |relation: Relation, was: i32, now: i32| match relation {
+            Same => was == now,
+            Decreased => now < was,
+            _ => true,
+        };
+        // Any stands for the number: whatever happened before it, it is the value then.
+        for steps in (0..27).map(|n| [n / 9, n / 3 % 3, n % 3].map(|i| [Same, Decreased, Any][i])) {
+            for values in (0..81).map(|n| [n / 27, n / 9 % 3, n / 3 % 3, n % 3]) {
+                if !steps.iter().enumerate().all(|(i, s)| step(*s, values[i], values[i + 1])) {
+                    continue;
+                }
+                let round = |(i, s): (usize, &Relation)| match s {
+                    Any => Round::of_number(values[i + 1].to_string()),
+                    s => key(*s),
+                };
+                let all = steps.iter().enumerate().map(round).reduce(joined).unwrap();
+                let (first, last) = (values[0], values[3]);
+                let kept = match all.compare() {
+                    Compare::Exact(number) => number == last.to_string(),
+                    Compare::Unchanged => first == last,
+                    Compare::Decreased => last < first,
+                    other => other == Compare::Now,
+                };
+                assert!(kept, "{steps:?} {values:?}: {}", all.compare());
+            }
+        }
+        let after = |relation| joined(Round::of_number("7".into()), key(relation)).compare();
+        assert_eq!((after(Same), after(Decreased)), (Compare::Exact("7".into()), Compare::Now));
     }
 }

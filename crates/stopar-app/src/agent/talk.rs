@@ -86,7 +86,10 @@ pub(crate) struct Channel {
     pub key: Option<String>,
     /// The agent that has spoken to the player last, or else the first one.
     with: Option<u32>,
-    waiting: VecDeque<String>,
+    /// With the time when the player has sent them.
+    waiting: VecDeque<(String, Instant)>,
+    /// When the first of the messages was sent that an agent has got last. A number in them was true then.
+    pub(super) heard: Option<Instant>,
     said: Option<Said>,
     written: Option<Written>,
     number: u64,
@@ -120,6 +123,7 @@ impl Channel {
     /// What was said about another game does not belong to this one. The agents stay.
     pub fn game_changed(&mut self) {
         self.waiting.clear();
+        self.heard = None;
         (self.said, self.written) = (None, None);
     }
 
@@ -168,7 +172,7 @@ impl Channel {
             return Err(Error::Agent("the agent has not read the earlier messages yet".into()));
         }
         self.number += 1;
-        self.waiting.push_back(text.clone());
+        self.waiting.push_back((text.clone(), Instant::now()));
         self.written = Some(Written { number: self.number, text, read: false });
         Ok(())
     }
@@ -185,7 +189,8 @@ impl Channel {
         if let Some(written) = &mut self.written {
             written.read = true;
         }
-        self.waiting.drain(..).collect()
+        self.heard = self.waiting.front().map(|(_, at)| *at);
+        self.waiting.drain(..).map(|(text, _)| text).collect()
     }
 
     pub fn show(&self, name: impl Fn(u32) -> String) -> Talk {
@@ -204,7 +209,7 @@ impl Channel {
         let end = match left.answer.try_recv() {
             Ok(end) => end,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-            Err(_) => Ok(Summary { end: End::Agent, rounds: Vec::new(), first: None }),
+            Err(_) => Ok(Summary { end: End::Agent, rounds: Vec::new(), unused: None, first: None }),
         };
         self.left.take().map(|left| (end, left.keys))
     }

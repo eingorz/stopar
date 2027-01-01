@@ -478,3 +478,172 @@ pub fn role(args: &[String]) {
         sleep(Duration::from_millis(10));
     }
 }
+
+/// Each whole example in a text of the skill, with its heading.
+fn examples(file: &str, language: &str) -> Result<Vec<(String, String)>, Failed> {
+    let text =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/stopar/references").join(file))?;
+    let (mut heading, mut found, mut inside) = (String::new(), Vec::new(), None::<String>);
+    for line in text.lines() {
+        match &mut inside {
+            Some(script) if line == "```" => {
+                found.push((heading.clone(), std::mem::take(script)));
+                inside = None;
+            }
+            Some(script) => *script += &format!("{line}\n"),
+            None if line == format!("```{language}") => inside = Some(String::new()),
+            None => {
+                if let Some(name) = line.strip_prefix("### ") {
+                    heading = name.to_owned();
+                }
+            }
+        }
+    }
+    ensure!(inside.is_none(), "{file}: an example has no end");
+    Ok(found)
+}
+
+impl Player {
+    /// The game ends, starts anew, and the user opens it again. The table and the agent stay.
+    fn restart(&mut self, kind: Kind, via: Via, args: &[&str]) -> Outcome {
+        // SAFETY: we started the process.
+        unsafe { libc::kill(self.rig.pid, libc::SIGKILL) };
+        wait_until("the end of the program", || !self.rig.mem.is_alive())?;
+        drop(std::mem::replace(&mut self.rig, placeholder()));
+        self.rig = start_game(kind, via, args);
+        ask(&self.worker, Command::Attach { pid: self.rig.pid })?;
+        Ok(())
+    }
+
+    /// The money, the health of the player and that of an enemy.
+    fn units(&self) -> Result<[i32; 3], Failed> {
+        let at = self.addr("units");
+        let mut out = [0; 3];
+        for (i, amount) in (0u64..).zip(&mut out) {
+            *amount = self.rig.mem.read_u32(at + i * 12 + 8)?.cast_signed();
+        }
+        Ok(out)
+    }
+
+    /// The player earns 10, and both are hit for 7. Returns by how much each has changed.
+    fn fight(&self) -> Result<[i32; 3], Failed> {
+        let (before, done) = (self.units()?, self.rig.mem.read_u32(self.addr("actions"))?);
+        self.rig.act(8);
+        wait_until("the fight", || self.rig.mem.read_u32(self.addr("actions")).is_ok_and(|now| now > done))?;
+        let now = self.units()?;
+        Ok([0, 1, 2].map(|i| now[i] - before[i]))
+    }
+
+    fn hp(&self) -> Result<i32, Failed> {
+        Ok(self.rig.mem.read_u32(self.addr("hp"))?.cast_signed())
+    }
+
+    fn rounds(&self, count: u64) -> Outcome {
+        let ticks = || self.rig.mem.read_u64(self.addr("ticks"));
+        let now = ticks()?;
+        wait_until("ticks", || ticks().is_ok_and(|n| n > now + count))
+    }
+
+    /// What the example promises, or that the game is as it was.
+    fn does(&self, example: &str, on: bool) -> Outcome {
+        let what = example.split(',').next().unwrap_or_default();
+        self.rounds(3)?;
+        let hp = self.hp()?;
+        self.rounds(8)?;
+        let (now, fight) = (self.hp()?, self.fight()?);
+        let expected = match what {
+            _ if !on => now < hp && fight == [10, -7, -7],
+            "Endless ammo" => now == hp && fight == [10, -7, -7],
+            "Always the same number" => now == 99 && hp == 99,
+            "Four times as much money" => now < hp && fight == [40, -7, -7],
+            "No damage for the player only" => now < hp && fight == [10, 0, -7],
+            other => return Err(format!("nobody has said what “{other}” does").into()),
+        };
+        ensure!(expected, "{example}, on: {on}: {hp} {now} {fight:?}");
+        Ok(())
+    }
+}
+
+/// Every script in the skill goes the whole way: it is checked, added, allowed, works, goes away, and works again after a
+/// restart of the game without a new address.
+pub fn examples_of_scripts(kind: Kind) -> Outcome {
+    let via = for_the_helper(kind);
+    let mut p = Player::start(kind, via, &[])?;
+    let all = examples("scripts.md", "asm")?;
+    let mine: Vec<_> = all.iter().filter(|(name, _)| name.contains(&format!("{}-bit", kind.bits))).collect();
+    ensure!(mine.len() == 4 && all.len() == 7, "{} of {} for {} bits", mine.len(), all.len(), kind.bits);
+    let mut entries = Vec::new();
+    for (name, text) in &mine {
+        let checked = p.agent.get("check_script", json!({"text": text}))?;
+        ensure!(checked["mistakes"] == 0 && checked.get("will_not_last").is_none(), "{name}: {checked}");
+        let added = p.agent.get("add_script", json!({"text": text, "description": name}))?;
+        ensure!(added["problems"] == json!([]) && added.get("will_not_last").is_none(), "{name}: {added}");
+        entries.push(added["entry"].clone());
+    }
+    for round in 0..2 {
+        let before = code(&p.rig)?;
+        for ((name, text), entry) in mine.iter().zip(&entries) {
+            p.does(name, false)?;
+            let on = json!({"entry": entry, "on": true});
+            let whole =
+                |c: &AgentChange| matches!(c, AgentChange::Script { on: true, text: shown, .. } if shown == text);
+            if round == 0 {
+                ensure!(p.change("toggle_script", on.clone(), false, whole)?.is_err(), "{name}: it was not refused");
+                p.does(name, false)?;
+                // The same is not asked again for a while, and another game begins without that.
+                ask(&p.worker, Command::AllowAgents { on: false })?;
+                ask(&p.worker, Command::AllowAgents { on: true })?;
+                // The server learns only from a call that the connection has ended.
+                wait_until("the agent is back", || {
+                    p.agent.call("status", json!({})).is_ok_and(|status| status.is_ok())
+                })?;
+            }
+            p.change("toggle_script", on, true, whole)??;
+            p.does(name, true)?;
+            p.agree("toggle_script", json!({"entry": entry, "on": false}))?;
+            code_unchanged(&p.rig, &before)?;
+        }
+        p.does("nothing", false)?;
+        runs(&p.rig)?;
+        if round == 0 {
+            p.restart(kind, via, &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// From the value to a script of its own, as the skill says: find the code, make the script, leave the loss out.
+pub fn writes_a_script(kind: Kind) -> Outcome {
+    let via = for_the_helper(kind);
+    let mut p = Player::start(kind, via, &[])?;
+    let before = code(&p.rig)?;
+    let hp = format!("{:X}", p.addr("hp"));
+    let found = p.agent.get("find_access", json!({"address": hp, "access": "writes", "seconds": 20}))?;
+    let site = found["rows"][0]["address"].clone();
+    p.agent.get("stop_watch", json!({"watch": found["watch"]}))?;
+    // The one that writes, and two before it the one that takes away.
+    let around = p.agent.get("disassemble", json!({"address": site, "before": 2, "count": 1}))?;
+    let takes = &around["rows"][1];
+    ensure!(takes["instruction"]["untrusted"].as_str().is_some_and(|i| i.starts_with("sub")), "{around}");
+    let made = p.agent.get("create_script", json!({"address": takes["address"], "description": "Draft"}))?;
+    let text = made["text"]["untrusted"].as_str().ok_or("no text")?;
+    let text: String = text.lines().filter(|l| !l.contains("sub ")).map(|l| format!("{l}\n")).collect();
+    let checked = p.agent.get("check_script", json!({"text": text}))?;
+    ensure!(checked["mistakes"] == 0 && checked.get("will_not_last").is_none(), "{checked}: {text}");
+    let added = p.agent.get("add_script", json!({"text": text, "description": "Endless"}))?;
+    for round in 0..2 {
+        p.agree("toggle_script", json!({"entry": added["entry"], "on": true}))?;
+        p.does("Endless ammo", true)?;
+        p.agree("toggle_script", json!({"entry": added["entry"], "on": false}))?;
+        p.does("Endless ammo", false)?;
+        if round == 0 {
+            code_unchanged(&p.rig, &before)?;
+            p.restart(kind, via, &[])?;
+        }
+    }
+    // One with a fixed address works only now, and the agent learns that before anybody turns it on.
+    let text = format!("[ENABLE]\n{:X}:\nnop 2\n[DISABLE]\n{0:X}:\ndb 29 D0\n", p.addr("hook_site") + 2);
+    let checked = p.agent.get("check_script", json!({"text": text}))?;
+    ensure!(checked["will_not_last"].as_str().is_some_and(|w| w.contains("aobscanmodule")), "{checked}");
+    runs(&p.rig)
+}
