@@ -141,14 +141,17 @@ pub fn last_after_restarts(kind: Kind) -> Outcome {
     let health = u.rig.addr("player_health");
     let elsewhere = PathOptions { modules: PathModules::Named("missing.dll".into()), ..Default::default() };
     ensure!(matches!(u.session.execute(Origin::User, find(health, Some(elsewhere))), Err(Error::NoModule)), "module");
+    // The microseconds since the start of the program pass through the addresses of its heap. When the search meets them
+    // there, a path begins with them that leads elsewhere a moment later.
+    let clock = u.rig.addr("elapsed_us");
     // Too short to get there.
     u.run(find(health, Some(PathOptions { depth: 1, max_offset: 0x40, ..Default::default() })))?;
     u.finish_job()?;
-    ensure!((u.paths()?.found, u.paths()?.automatic) == (0, false), "{:?}", u.paths()?);
+    let by_clock = |rows: &[PathRow]| rows.iter().all(|r| r.through.first() == Some(&clock));
+    let (info, rows) = (u.paths()?, u.path_rows()?);
+    ensure!(info.found == rows.len() as u64 && by_clock(&rows) && !info.automatic, "{rows:?}: {info:?}");
 
-    // The microseconds since the start of the program pass through the addresses of its heap. When the search meets them
-    // there, a path begins with them that leads elsewhere a moment later. All the others have to hold.
-    let clock = u.rig.addr("elapsed_us");
+    // All paths but those of the clock have to hold.
     let hold = |rows: &[PathRow]| -> Outcome {
         for row in rows.iter().filter(|r| r.through.first() != Some(&clock)) {
             ensure!(row.end() == Some(health) && row.value.as_deref() == Some("100"), "{row:?}");
