@@ -82,7 +82,7 @@ itself. The [skill](skills/stopar/SKILL.md) tells agents how to go about it.
 
 ![The question of Stopar: an agent wants to change the health from 61 to 500, and Refuse is the default](docs/screens/13-agent-2-question.png)
 
-![The overview of a search with the player: 16 addresses are left, Home means that the value went down, End that nothing happened](docs/screens/14-player-1-search.png)
+![The overview of a search with the player: 5 addresses are left, Home means that the value went down, End that nothing happened](docs/screens/14-player-1-search.png)
 
 ## Good to know
 
