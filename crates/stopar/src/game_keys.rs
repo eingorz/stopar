@@ -1,15 +1,16 @@
 //! The two keys of the player, taken from the X server while a search by an agent runs.
 //!
-//! They are taken only from the windows of the game: the X server gives them to Stopar when the game has the focus, and
-//! to everybody else as always. Only when no window belongs to the process of the game, for example because another
-//! process draws it, are they taken everywhere. A player often holds Shift, Ctrl or Alt to run or to crouch, so a key
-//! without a modifier counts with them as well, unless another program uses that combination.
+//! They are taken only while a window of the game has the focus; everybody else gets them as always. Only when no window
+//! belongs to the process of the game, for example because another process draws it, are they taken all the time. A
+//! player often holds Shift, Ctrl or Alt to run or to crouch, so a key without a modifier counts with them as well,
+//! unless another program uses that combination.
 //!
-//! The game does not get the key being pressed. Tried in Wine and Proton, 64-bit and 32-bit: there is no message about
-//! it, the state of the key stays up, there is no raw input and the game keeps the focus. Everything after the press
-//! goes to the game again, or it would not learn that the player has let go of another key meanwhile. That includes the
-//! release of this one, which means nothing without a press. A native game that reads the keyboard past the X server
-//! would see the key.
+//! The game gets nothing of them. Tried in Wine and Proton, 64-bit and 32-bit, with keys held for a while: there is no
+//! message, the state of the key stays up, there is no raw input and the game keeps the focus. That holds for keys
+//! taken from the root window. Taken from the window of the game itself, Wine learns from the X server that they are
+//! down. When the player presses or lets go of another key meanwhile, the game gets that at once, or it would go on
+//! running. From then on until it is released, the game can see that the key of the player is down. A native game that
+//! reads the keyboard past the X server would see it always.
 
 use crate::keys::{Combination, LOCKS, codes_of, keysym};
 use std::{
@@ -26,17 +27,20 @@ use x11rb::{
     connection::Connection,
     protocol::{
         Event,
-        xproto::{AtomEnum, ConnectionExt, GrabMode, MapState, ModMask, Window, WindowClass},
+        xproto::{
+            Allow, AtomEnum, ChangeWindowAttributesAux, ConnectionExt, EventMask, GrabMode, InputFocus, MapState,
+            ModMask, Window, WindowClass,
+        },
     },
     rust_connection::RustConnection,
 };
 
 /// How often new windows of the game are looked for. Some make another one when they go to the whole screen.
 const LOOK: Duration = Duration::from_secs(1);
-/// How often it is looked up whether a pressed key is still down.
-const DOWN: Duration = Duration::from_millis(10);
 /// Most windows that are looked at in one depth.
 const MOST: usize = 4000;
+/// How often it is looked up whether a key is still down, when the game has the keyboard again.
+const DOWN: Duration = Duration::from_millis(10);
 /// What may be held together with a key. The last one is the right Alt of keyboards on which it writes letters.
 const HELD: [u16; 4] = [1, 1 << 2, 1 << 3, 1 << 7];
 
@@ -46,8 +50,10 @@ type Pressed = (u8, u16);
 #[derive(Default)]
 struct State {
     windows: Vec<Window>,
-    /// The keys are taken from all windows, because that of the game is not known.
+    /// The keys are taken with any focus, because the window of the game is not known.
     everywhere: bool,
+    /// They are taken now.
+    taken: bool,
     /// Which number each of them has.
     ids: HashMap<Pressed, u32>,
     ended: bool,
@@ -75,8 +81,9 @@ impl GameKeys {
         let shared = Arc::new(Shared { connection, root, pid, state: Mutex::default() });
         {
             let mut state = shared.state.lock().unwrap();
-            state.windows = windows_of(&shared.connection, root, pid).unwrap_or_default();
-            state.everywhere = state.windows.is_empty();
+            let windows = windows_of(&shared.connection, root, pid).unwrap_or_default();
+            state.everywhere = windows.is_empty();
+            shared.follow(&mut state, windows);
         }
         let listens = shared.clone();
         thread::Builder::new().name("keys".into()).spawn(move || listens.listen(pressed)).ok()?;
@@ -96,7 +103,7 @@ impl GameKeys {
     pub fn set(&self, keys: &[LuaKeys], others: &[LuaKeys]) -> bool {
         let shared = &self.shared;
         let mut state = shared.state.lock().unwrap();
-        shared.release(&state);
+        shared.release(&mut state);
         state.ids.clear();
         let code = |c: Combination| codes_of(&shared.connection, &[keysym(c.key)?])?.first().copied();
         let find = |keys: &LuaKeys| {
@@ -106,8 +113,8 @@ impl GameKeys {
         let Some(own) = keys.iter().map(find).collect::<Option<Vec<Pressed>>>() else { return false };
         // A program that has a key everywhere gets it before the game does.
         let plain: Vec<Pressed> = own.iter().flat_map(|(code, mask)| LOCKS.map(|lock| (*code, mask | lock))).collect();
-        let free = shared.grab(shared.root, &plain).len() == plain.len();
-        shared.ungrab(shared.root);
+        let free = shared.grab(&plain).len() == plain.len();
+        shared.release(&mut state);
         if !free {
             return false;
         }
@@ -122,7 +129,7 @@ impl GameKeys {
                 }
             }
         }
-        shared.take(&state, &if state.everywhere { vec![shared.root] } else { state.windows.clone() });
+        shared.update(&mut state);
         true
     }
 
@@ -144,75 +151,128 @@ fn with_held(mask: u16) -> Vec<u16> {
 
 impl Shared {
     /// Asks for all of them at once. Returns those that no other program has.
-    fn grab(&self, window: Window, keys: &[Pressed]) -> Vec<Pressed> {
-        // The keyboard waits until the press has been read, so that nothing that follows it is lost.
+    fn grab(&self, keys: &[Pressed]) -> Vec<Pressed> {
+        // The keyboard waits after each key until it is decided here who gets it.
         let (pointer, keyboard) = (GrabMode::ASYNC, GrabMode::SYNC);
-        let ask =
-            |(code, mask): &Pressed| self.connection.grab_key(false, window, (*mask).into(), *code, pointer, keyboard);
+        let ask = |(code, mask): &Pressed| {
+            self.connection.grab_key(false, self.root, (*mask).into(), *code, pointer, keyboard)
+        };
         let asked: Vec<_> = keys.iter().map(|key| (*key, ask(key))).collect();
         let got = asked.into_iter().filter_map(|(key, asked)| asked.ok()?.check().ok().map(|()| key));
         got.collect()
     }
 
-    fn ungrab(&self, window: Window) {
-        let _ = self.connection.ungrab_key(0u8, window, ModMask::ANY);
-    }
-
-    /// Combinations that another program has stay with it.
-    fn take(&self, state: &State, windows: &[Window]) {
-        let all: Vec<Pressed> = state.ids.keys().flat_map(|(code, mask)| LOCKS.map(|l| (*code, mask | l))).collect();
-        for window in windows {
-            self.grab(*window, &all);
-        }
-    }
-
-    /// The windows are free when it returns, so that somebody else can take the keys right after.
-    fn release(&self, state: &State) {
-        state.windows.iter().chain([&self.root]).for_each(|window| self.ungrab(*window));
+    /// The keys are free when it returns, so that somebody else can take them right after.
+    fn release(&self, state: &mut State) {
+        state.taken = false;
+        let _ = self.connection.ungrab_key(0u8, self.root, ModMask::ANY);
         let _ = self.connection.get_input_focus().map(|reply| reply.reply());
     }
 
-    /// Takes the keys from windows that are new.
+    /// Takes the keys when the game has got the focus, and lets go of them when it has lost it.
+    fn update(&self, state: &mut State) {
+        let wanted = !state.ended && !state.ids.is_empty() && self.is_in_game(state);
+        if wanted && !state.taken {
+            let all = state.ids.keys().flat_map(|(code, mask)| LOCKS.map(|lock| (*code, mask | lock)));
+            // Combinations that another program has stay with it.
+            self.grab(&all.collect::<Vec<Pressed>>());
+            state.taken = true;
+        } else if !wanted && state.taken {
+            self.release(state);
+        }
+    }
+
+    /// Whether what is typed goes to the game.
+    fn is_in_game(&self, state: &State) -> bool {
+        if state.everywhere {
+            return true;
+        }
+        let parent = |window: Window| Some(self.connection.query_tree(window).ok()?.reply().ok()?.parent);
+        let under = |window: Window| Some(self.connection.query_pointer(window).ok()?.reply().ok()?.child);
+        let Some(focus) = self.connection.get_input_focus().ok().and_then(|f| f.reply().ok()) else { return false };
+        // Without a window manager, the focus can be wherever the pointer is.
+        let follows_pointer = focus.focus == u32::from(InputFocus::POINTER_ROOT) || focus.focus == self.root;
+        let (mut window, next): (Window, &dyn Fn(Window) -> Option<Window>) =
+            if follows_pointer { (self.root, &under) } else { (focus.focus, &parent) };
+        for _ in 0..8 {
+            if state.windows.contains(&window) {
+                return true;
+            }
+            match next(window) {
+                Some(next) if next != 0 => window = next,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Learns from now on when these windows get the focus and lose it.
+    fn follow(&self, state: &mut State, windows: Vec<Window>) {
+        let events = ChangeWindowAttributesAux::new().event_mask(EventMask::FOCUS_CHANGE);
+        for window in windows.iter().filter(|window| !state.windows.contains(window)) {
+            let _ = self.connection.change_window_attributes(*window, &events);
+        }
+        state.windows = windows;
+    }
+
+    /// Looks for new windows.
     fn look(&self) {
         let Some(now) = windows_of(&self.connection, self.root, self.pid) else { return };
         let mut state = self.state.lock().unwrap();
         // A game that has shown a window is known, even if it has none for a moment.
-        if state.ended || now.is_empty() {
-            return;
-        }
-        let new: Vec<Window> = now.iter().filter(|window| !state.windows.contains(window)).copied().collect();
-        if state.everywhere {
-            self.release(&state);
+        if !now.is_empty() {
+            self.follow(&mut state, now);
             state.everywhere = false;
         }
-        self.take(&state, &new);
-        state.windows = now;
+        self.update(&mut state);
     }
 
     fn listen(&self, pressed: impl Fn(u32)) {
-        let mut down: Vec<u8> = Vec::new();
+        // Keys of the player that are down. After another key, their release goes to the game.
+        let (mut down, mut given_back): (Vec<u8>, bool) = (Vec::new(), false);
+        let mut released: HashMap<u8, u32> = HashMap::new();
         loop {
-            let event = if down.is_empty() {
-                self.connection.wait_for_event().map(Some)
-            } else {
-                self.connection.poll_for_event()
-            };
+            let event =
+                if given_back { self.connection.poll_for_event() } else { self.connection.wait_for_event().map(Some) };
             let Ok(event) = event else { return };
+            let decide = |mode, time| {
+                let _ = self.connection.allow_events(mode, time);
+                let _ = self.connection.flush();
+            };
             match event {
                 Some(Event::KeyPress(key)) => {
-                    let _ = self.connection.ungrab_keyboard(key.time);
-                    let _ = self.connection.flush();
-                    // A held key repeats.
-                    if down.contains(&key.detail) {
-                        continue;
-                    }
-                    down.push(key.detail);
                     let held = u16::from(key.state) & 0xff & !LOCKS[3];
-                    let id = self.state.lock().unwrap().ids.get(&(key.detail, held)).copied();
-                    if let Some(id) = id {
+                    let id = {
+                        let state = self.state.lock().unwrap();
+                        // The focus may have changed just before the key.
+                        let id = state.ids.get(&(key.detail, held)).copied();
+                        id.filter(|_| self.is_in_game(&state))
+                    };
+                    let Some(id) = id else {
+                        decide(Allow::REPLAY_KEYBOARD, key.time);
+                        given_back = !down.is_empty();
+                        continue;
+                    };
+                    decide(Allow::SYNC_KEYBOARD, key.time);
+                    // A held key repeats, either alone or as released and pressed at the same time.
+                    let repeats = down.contains(&key.detail) || released.get(&key.detail) == Some(&key.time);
+                    if !down.contains(&key.detail) {
+                        down.push(key.detail);
+                    }
+                    if !repeats {
                         pressed(id);
                     }
                 }
+                Some(Event::KeyRelease(key)) => {
+                    let own = down.contains(&key.detail);
+                    decide(if own { Allow::SYNC_KEYBOARD } else { Allow::REPLAY_KEYBOARD }, key.time);
+                    if own {
+                        down.retain(|code| *code != key.detail);
+                        released.insert(key.detail, key.time);
+                    }
+                    given_back = !own && !down.is_empty();
+                }
+                Some(Event::FocusIn(_) | Event::FocusOut(_)) => self.update(&mut self.state.lock().unwrap()),
                 // The one that ends this thread, see `drop`.
                 Some(Event::ClientMessage(_)) => return,
                 Some(_) => {}
@@ -221,6 +281,7 @@ impl Shared {
                     let keys = self.connection.query_keymap().ok().and_then(|reply| reply.reply().ok());
                     let Some(keys) = keys.map(|reply| reply.keys) else { return };
                     down.retain(|code| keys[usize::from(code / 8)] & 1 << (code % 8) != 0);
+                    given_back = !down.is_empty();
                 }
             }
         }
@@ -281,7 +342,7 @@ impl Drop for GameKeys {
         let shared = &self.shared;
         let mut state = shared.state.lock().unwrap();
         state.ended = true;
-        shared.release(&state);
+        shared.release(&mut state);
         // Wakes up the thread that listens. The message goes to a window of our own.
         crate::keys::wake(&shared.connection, shared.root);
     }
@@ -292,12 +353,13 @@ mod tests {
     use super::*;
     use crate::keys::Grabber;
     use std::{
+        cell::RefCell,
         io::{BufRead, BufReader},
         process::{Child, Command, Stdio},
         sync::mpsc::Receiver,
     };
     use x11rb::{
-        protocol::xproto::{CreateWindowAux, EventMask, InputFocus, PropMode},
+        protocol::xproto::{CreateWindowAux, PropMode},
         wrapper::ConnectionExt as _,
     };
 
@@ -315,6 +377,8 @@ mod tests {
         x: RustConnection,
         root: Window,
         told: (Sender<u32>, Receiver<u32>),
+        /// Codes of the keys whose release windows got last.
+        released: RefCell<Vec<u8>>,
     }
 
     impl Drop for Server {
@@ -341,7 +405,7 @@ mod tests {
             let display = format!(":{}", line.trim());
             let (x, screen) = x11rb::connect(Some(&display)).unwrap();
             let root = x.setup().roots[screen].root;
-            Some(Self { child, display, x, root, told: channel() })
+            Some(Self { child, display, x, root, told: channel(), released: RefCell::default() })
         }
 
         /// A window with the focus.
@@ -361,6 +425,10 @@ mod tests {
             window
         }
 
+        fn code(&self, letter: char) -> u8 {
+            codes_of(&self.x, &[u32::from(letter)]).unwrap()[0]
+        }
+
         fn focus(&self, window: Window) {
             self.x.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME).unwrap().check().unwrap();
         }
@@ -376,12 +444,17 @@ mod tests {
             assert!(Command::new("xdotool").env("DISPLAY", &self.display).args(args).status().unwrap().success());
             thread::sleep(Duration::from_millis(150));
             self.x.sync().unwrap();
-            let (mut pressed, mut released) = (0, 0);
+            let (mut pressed, mut released) = (0, Vec::new());
             while let Some(event) = self.x.poll_for_event().unwrap() {
-                pressed += usize::from(matches!(event, Event::KeyPress(_)));
-                released += usize::from(matches!(event, Event::KeyRelease(_)));
+                match event {
+                    Event::KeyPress(_) => pressed += 1,
+                    Event::KeyRelease(key) => released.push(key.detail),
+                    _ => {}
+                }
             }
-            (self.told.1.try_iter().collect(), pressed, released)
+            let count = released.len();
+            *self.released.borrow_mut() = released;
+            (self.told.1.try_iter().collect(), pressed, count)
         }
     }
 
@@ -396,11 +469,17 @@ mod tests {
         // Held for a second, which is one press however often it repeats.
         let (told, pressed, _) = x.press(&["keydown", "Home", "sleep", "1", "keyup", "Home"]);
         assert_eq!((told, pressed), (vec![7], 0));
-        // What the player lets go of meanwhile does not stay pressed in the game.
-        let (told, pressed, released) = x
-            .press(&["keydown", "w", "keydown", "Home", "sleep", "0.1", "keyup", "w", "sleep", "0.1", "keyup", "Home"]);
-        assert_eq!((told, pressed), (vec![7], 1));
-        assert!(released >= 1);
+        // What the player lets go of meanwhile does not stay pressed in the game, also when the key repeats already.
+        for time in ["0.1", "1"] {
+            let args = ["keydown", "w", "keydown", "Home", "sleep", time, "keyup", "w", "sleep", time, "keyup", "Home"];
+            let (told, pressed, _) = x.press(&args);
+            assert_eq!((told, pressed), (vec![7], 1), "{time}");
+            assert_eq!(x.released.borrow()[0], x.code('w'), "{time}");
+        }
+        // Another one pressed meanwhile counts for the game, and the other one of the player for the search.
+        assert_eq!(x.press(&["keydown", "Home", "key", "j", "keyup", "Home"]).1, 1);
+        let (told, pressed, _) = x.press(&["keydown", "Home", "key", "End", "keyup", "Home"]);
+        assert_eq!((told, pressed), (vec![7, 8], 0));
         // After the search they belong to the game again. Those for Lua reach both.
         drop(player);
         assert_eq!(x.press(&["key", "Home"]), (vec![], 1, 1));
