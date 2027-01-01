@@ -30,10 +30,10 @@ jobs:
           fi
           grep -q "^## $version" CHANGELOG.md
       # As in ci.yml.
-      - name: Install development files for the window
+      - name: Install development files for the window and programs for its tests
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+          sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev xvfb xdotool
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - run: cargo test --locked --no-fail-fast
       - run: cargo build --release --locked --bins

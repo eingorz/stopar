@@ -24,10 +24,11 @@ jobs:
       # The window links the xcb and xkbcommon libraries. The build script of yeslogic-fontconfig-sys
       # asks pkg-config for fontconfig; its package brings pkg-config and freetype as well.
       # A 64-bit C compiler comes with the runner image.
-      - name: Install development files for the window
+      # Tests of the keys press them with xdotool on an Xvfb of their own.
+      - name: Install development files for the window and programs for its tests
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+          sudo apt-get install --yes --no-install-recommends libfontconfig-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev xvfb xdotool
       - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy --component rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings

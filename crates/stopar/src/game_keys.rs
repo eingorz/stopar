@@ -390,16 +390,19 @@ mod tests {
 
     impl Server {
         fn start() -> Option<Self> {
-            let server = Command::new("Xvfb")
-                .args(["-displayfd", "1", "-screen", "0", "320x200x24", "-nolisten", "tcp"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-            if server.is_err() || Command::new("xdotool").arg("version").output().is_err() {
+            let server = Command::new("xdotool").arg("version").output().and_then(|_| {
+                Command::new("Xvfb")
+                    .args(["-displayfd", "1", "-screen", "0", "320x200x24", "-nolisten", "tcp"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+            });
+            let Ok(mut child) = server else {
+                // Nobody would notice there that the keys are not tested.
+                assert!(std::env::var_os("CI").is_none(), "Xvfb or xdotool is missing");
                 eprintln!("skipped: Xvfb or xdotool is missing");
                 return None;
-            }
-            let mut child = server.unwrap();
+            };
             let mut line = String::new();
             BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
             let display = format!(":{}", line.trim());
