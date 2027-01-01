@@ -75,19 +75,23 @@ macro_rules! tools {
 
 tools! {
     "status" Status(Nothing) Reads
-        "The game the user has opened, the state of the scan, the running job and the open question. Start here.";
+        "The game the user has opened, the keys the player has for search_with_player, whether you may change values by \
+         yourself, the state of the scan, the running job and the open question. Start here.";
     "first_scan" FirstScan(FirstScan) Shares
-        "Starts a new scan of the game's memory and waits up to 20 s for it. It replaces the current results, which the \
-         user sees too. `unknown` is for a value whose number is not shown.";
+        "Starts a new scan of the game's memory and waits up to 20 s for it. Made for numbers that the user writes in the \
+         chat; to find a value while they play, search_with_player is better, also when no number is known. It replaces \
+         the current results, which the user sees too. `unknown` is for a value whose number is not shown.";
     "next_scan" NextScan(NextScan) Shares
-        "Narrows the results down by the values they have now. Ask the player to change the value in the game first, or \
-         to do something that does not change it.";
+        "Narrows the results down by the values they have now. The player has to change the value in the game first and \
+         tell you, or do something that does not change it. With search_with_player they press a key instead and stay \
+         in the game.";
     "undo_scan" UndoScan(Nothing) Shares "Returns to the results before the last scan.";
     "search_with_player" SearchWithPlayer(SearchWithPlayer) Shares
-        "Finds a value while the player stays in the game. They press one key after the value has changed and another \
-         one when nothing has happened; Stopar does a round after each and plays a sound. Tell them the whole plan and \
-         the keys from `status` first. It returns when few results are left, when the time is over or when the player \
-         ends it.";
+        "The first choice to find a value, such as ammunition, health or money. The player stays in the game and presses \
+         one key after the value has changed and another one when nothing has happened; Stopar does a round after each \
+         and plays a sound. First write them the whole plan with the keys from `status` and end your turn. Call this \
+         once they are ready: it begins a new scan and waits for them. It returns when few results are left, when the \
+         time is over or when the player ends it.";
     "scan_results" ScanResults(Page) Reads
         "Found addresses with the value at the last scan and now. `leading_paths` counts the pointer paths that lead \
          there after a restart: the address with the most is the right one.";
@@ -332,7 +336,8 @@ args! {
         /// The default finds whole numbers and most floats too. `all` takes several times more time and disk space.
         #[serde(rename = "type", default = "four_byte_scan")]
         value_type: ScanType,
-        /// The number the game shows now. Leave it out when there is none.
+        /// The number the game shows now, only if the user has told you. Otherwise leave it out and do not ask. With the
+        /// default type it finds whole numbers only.
         #[serde(default, deserialize_with = "typed_or_none")]
         value: Option<String>,
         /// Ends when so few results are left, 1 to 100.

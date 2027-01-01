@@ -318,6 +318,12 @@ fn outcome(session: &mut Session, state: &JobState) -> Result<Value, Error> {
     if few {
         out["rows"] = rows(session, 0, FEW as u32)?.into();
     }
+    let begun = out["steps"].as_array().is_some_and(|steps| steps.len() == 1);
+    if begun && out["results"].as_u64().is_some_and(|n| n > FEW) && session.agents.keys.work == KeysWork::InGame {
+        let next = "After the value has changed: next_scan. If the player would have to leave the game to tell you, use \
+                    search_with_player instead, which begins anew.";
+        out["next"] = next.into();
+    }
     Ok(out)
 }
 
@@ -330,7 +336,15 @@ fn status(session: &mut Session, client: u32) -> Result<Value, Error> {
     let speed = get!(session, Command::SpeedInfo, Reply::Speed(speed) => speed);
     let state = get!(session, Command::JobStatus, Reply::Job(state) => state);
     let entries = get!(session, Command::TableInfo, Reply::Table(table) => table.entries.len());
-    let next = (!status.running).then_some("The game has ended. Ask the user to start it again and to choose it.");
+    let no_results = session.scan.info().results == 0;
+    let next = match session.agents.keys.work {
+        _ if !status.running => Some("The game has ended. Ask the user to start it again and to choose it."),
+        KeysWork::InGame if no_results && session.agents.guided.is_none() => Some(
+            "To find a value, answer with the plan for the player, with `player_keys` in it, and call search_with_player \
+             once they are ready. They need not tell you a number.",
+        ),
+        _ => None,
+    };
     let searches: Vec<Value> = get!(session, Command::Watches, Reply::Watches(all) => all.iter().map(|w| {
         json!({ "watch": w.id, "address": hex(w.addr), "running": w.state == WatchState::Running, "hits": w.hits })
     }).collect());

@@ -666,6 +666,29 @@ impl User {
     }
 }
 
+/// An agent without the skill has to learn of the keys before it asks the player for numbers.
+#[test]
+fn agents_are_led_to_the_keys_of_the_player() {
+    let user = User::with_agents("led");
+    let mut agent = user.agent();
+    let game = Game::start("led");
+    user.open(&game);
+    let hint = |agent: &mut Agent, tool: &str, args: Value| {
+        let answer = agent.call(tool, args).unwrap();
+        answer["next"].as_str().is_some_and(|next| next.contains("search_with_player"))
+    };
+    let scan = json!({"type": "4 bytes", "compare": "unknown"});
+    // Only buttons in the window work, so there is nothing to gain.
+    assert!(!hint(&mut agent, "status", json!({})));
+    assert!(!hint(&mut agent, "first_scan", scan.clone()));
+    user.ask(Command::AgentKeys(PlayerKeys { work: KeysWork::InGame, ..PlayerKeys::default() })).unwrap();
+    assert!(hint(&mut agent, "first_scan", scan));
+    assert!(!hint(&mut agent, "next_scan", json!({"compare": "unchanged"})));
+    assert!(!hint(&mut agent, "status", json!({})), "there are results to go on with");
+    user.ask(Command::ClearScan).unwrap();
+    assert!(hint(&mut agent, "status", json!({})));
+}
+
 #[test]
 fn the_player_leads_a_search_with_two_keys() {
     let user = User::with_agents("guided");
