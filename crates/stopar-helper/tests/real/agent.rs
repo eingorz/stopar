@@ -1084,3 +1084,47 @@ pub fn lua_ends_with_the_game(kind: Kind) -> Outcome {
     ensure!(p.output(&entry)?.contains("was stopped, because"), "{}", p.output(&entry)?);
     runs(&p.rig)
 }
+
+/// What all of it is for: the user saves the table, and another day they open it in the new game and only turn the
+/// scripts on, without an agent and without a search.
+pub fn scripts_last_in_the_file(kind: Kind) -> Outcome {
+    let via = for_the_helper(kind);
+    let mut p = Player::start(kind, via, &[])?;
+    let bits = format!("{}-bit", kind.bits);
+    let pick = |file: &str, language: &str, name: &str| -> Result<String, Failed> {
+        let found = examples(file, language)?.into_iter().find(|(h, _)| h.contains(name) && h.contains(&bits));
+        Ok(found.ok_or(format!("no example {name}"))?.1)
+    };
+    let assembly = pick("scripts.md", "asm", "Endless ammo")?;
+    let lua = pick("lua.md", "lua", "fills the health")?;
+    let key = |entry: &Value| -> Result<u32, Failed> { Ok(u32::try_from(entry.as_u64().ok_or("no entry")?)?) };
+    let keys = [key(&p.add(&assembly)?)?, key(&p.add(&lua)?)?].map(Key::from_number);
+    let file = tmp().join(format!("agent-{}", p.rig.id)).join("mine.CT");
+    ask(&p.worker, Command::SaveTable { path: Some(file.clone()), overwrite: true })?;
+    ask(&p.worker, Command::AllowAgents { on: false })?;
+    p.restart(kind, via, &[])?;
+    let before = code(&p.rig)?;
+    ask(&p.worker, Command::OpenTable { path: file })?;
+    // It is a table like any other now, so each of them asks the user once.
+    let refused = ask(&p.worker, Command::EnableScript { key: keys[0] });
+    ensure!(matches!(refused, Err(Error::NotAllowed)), "{refused:?}");
+    ask(&p.worker, Command::AllowScript { key: keys[0], text: assembly, remember: false })?;
+    ask(&p.worker, Command::EnableScript { key: keys[0] })?;
+    p.does("Endless ammo", true)?;
+    let refused = ask(&p.worker, Command::EnableScript { key: keys[1] });
+    ensure!(matches!(refused, Err(Error::LuaNotAllowed)), "{refused:?}");
+    let question = match ask(&p.worker, Command::LuaQuestion)? {
+        Reply::Question(question) => *question,
+        other => return Err(format!("{other:?}").into()),
+    };
+    ask(&p.worker, Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false })?;
+    ask(&p.worker, Command::EnableScript { key: keys[1] })?;
+    p.fight()?;
+    p.press_hotkey()?;
+    wait_until("the key", || p.units().is_ok_and(|units| units[1] == 1000))?;
+    for key in keys {
+        ask(&p.worker, Command::DisableScript { key })?;
+    }
+    code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}

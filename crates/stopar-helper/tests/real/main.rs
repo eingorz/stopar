@@ -140,6 +140,7 @@ fn trials() -> Vec<Trial> {
         each("agent_lua_runs_only_after_consent", with_lua, agent::lua_needs_consent);
         each("agent_lua_keeps_to_itself", with_lua, agent::lua_keeps_to_itself);
         each("agent_lua_ends_with_the_game", with_lua, agent::lua_ends_with_the_game);
+        each("agent_scripts_last_in_the_file", with_lua, agent::scripts_last_in_the_file);
         each("agent_script_from_a_value", &foreign.clone().or(perf.clone()), agent::writes_a_script);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);
