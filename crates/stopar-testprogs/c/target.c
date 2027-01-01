@@ -495,11 +495,17 @@ THREAD(hot_thread) {
     return 0;
 }
 
+/* On a busy computer, Sleep in Proton ends up to 1.9 ms early now and then, in several programs at once and also when
+ * nothing of Stopar runs. One that was interrupted ends early by any part of its time, up to 40 ms. */
+#ifdef _WIN32
+enum { SLEEP_TOLERANCE = 3 };
+#else
+enum { SLEEP_TOLERANCE = 1 };
+#endif
 static void checked_sleep(int ms) {
     u64 start = now_us();
     sleep_ms(ms);
-    /* 1 ms of tolerance for the granularity of Sleep in the Windows API */
-    if (now_us() - start < (u64)(ms - 1) * 1000) g_early_sleeps++;
+    if (now_us() - start < (u64)(ms - SLEEP_TOLERANCE) * 1000) g_early_sleeps++;
 }
 
 THREAD(sleep_thread) {
