@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
 /// Changes when an older program on the other side would not understand the messages.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 /// More than the longest script and the longest answer take.
 pub const MAX_MESSAGE: usize = 1 << 20;
 

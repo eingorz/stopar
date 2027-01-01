@@ -55,6 +55,8 @@ pub struct Config {
     pub runtime: Option<PathBuf>,
     /// How long the user has to answer a question of an agent.
     pub agent_question: Duration,
+    /// How long one call of an agent waits for the player, unless the program of the agent can wait for hours.
+    pub agent_wait: Duration,
 }
 
 impl Default for Config {
@@ -69,6 +71,8 @@ impl Default for Config {
             path_memory: 2 << 30,
             runtime: stopar_agent::runtime_dir(),
             agent_question: Duration::from_secs(120),
+            // Many programs give up after a minute.
+            agent_wait: Duration::from_secs(50),
             scratch: cache.unwrap_or_else(env::temp_dir).join("stopar"),
             disk_limit: 16 << 30,
             // The other half of the processor stays free for the game.

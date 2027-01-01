@@ -14,8 +14,8 @@ use std::{
 };
 use stopar_agent::{FromWindow, ToWindow, Tool, VERSION, connect, receive, send};
 use stopar_app::{
-    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, GuidedInfo, Key, KeysWork,
-    Origin, PlayerKey, PlayerKeys, Reply, Selection, Session, ValueKind, Worker,
+    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Config, Error, Fields, GuidedInfo, Hears, Key,
+    KeysWork, Origin, PlayerKey, PlayerKeys, Reply, Selection, Session, Talk, ValueKind, Worker,
     core::{Compare, FloatMatch, Kind, ValueType},
 };
 use stopar_target::Memory;
@@ -99,16 +99,19 @@ struct User {
 impl User {
     /// The user has opened this process.
     fn new(name: &str, patience: Duration) -> Self {
+        Self::with(name, Config { agent_question: patience, ..Config::default() })
+    }
+
+    fn with(name: &str, config: Config) -> Self {
         let runtime = run::dir().join(name);
         fs::create_dir_all(&runtime).unwrap();
         let config = Config {
             runtime: Some(runtime.clone()),
-            agent_question: patience,
             allowed_scripts: None,
             scratch: runtime.join("scan"),
             paths: runtime.join("paths"),
             freeze_interval: Duration::from_millis(5),
-            ..Config::default()
+            ..config
         };
         let user = Self { worker: Worker::start(config), runtime };
         user.ask(Command::Attach { pid: std::process::id() as i32 }).unwrap();
@@ -744,6 +747,128 @@ fn the_player_leads_a_search_with_two_keys() {
     assert_eq!(user.info().guided_ended, 1);
     // A key after the end does nothing.
     user.press(PlayerKey::Changed);
+}
+
+/// The player writes from the game, and the agent hears it at once or with the next answer.
+#[test]
+fn the_player_and_the_agent_talk_in_the_game() {
+    let user = User::with_agents("talk");
+    let write = |text: &str| user.ask(Command::TellAgent { text: text.into() });
+    assert!(write("hello").is_err(), "nobody is there");
+    let mut agent = user.agent();
+    // Without a strip, the agent has to use the chat.
+    for (tool, args) in [("tell_player", json!({"text": "hi"})), ("wait_for_player", json!({}))] {
+        assert!(agent.call(tool, args).unwrap_err().contains("chat"), "{tool}");
+    }
+    assert!(agent.call("status", json!({})).unwrap()["player_strip"].as_str().unwrap().starts_with("off"));
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    assert!(agent.call("status", json!({})).unwrap()["player_strip"].as_str().unwrap().contains("Delete"));
+
+    let id = agent.start("wait_for_player", json!({"question": "Which\u{202e}\ngun?"}));
+    until("the question", || user.info().talk.hears == Hears::AtOnce && user.info().talk.said.is_some());
+    let talk = user.info().talk;
+    assert_eq!((talk.with.as_deref(), talk.said.as_ref().unwrap().asks), (Some("Test agent"), true));
+    assert_eq!(talk.said.unwrap().text, "Which gun?");
+    write("the gluon gun").unwrap();
+    assert_eq!(agent.wait(id).unwrap().unwrap(), json!({"player_says": ["the gluon gun"]}));
+    until("the end of the question", || !user.info().talk.said.unwrap().asks);
+    assert!(user.info().talk.written.unwrap().read);
+
+    // While it does something else, messages wait for the next answer, also for one that is a mistake.
+    write("wait, the shotgun").unwrap();
+    assert!(!user.info().talk.written.unwrap().read);
+    assert_eq!(agent.call("status", json!({})).unwrap()["player_says"], json!(["wait, the shotgun"]));
+    write("still there?").unwrap();
+    let error = agent.call("read_memory", json!({"address": "nonsense", "length": 1})).unwrap_err();
+    assert_eq!(serde_json::from_str::<Value>(&error).unwrap()["player_says"], json!(["still there?"]), "{error}");
+    assert!(agent.call("status", json!({})).unwrap().get("player_says").is_none());
+
+    assert!(agent.call("tell_player", json!({"text": "x".repeat(241)})).is_err());
+    assert_eq!(agent.call("tell_player", json!({"text": "Found it"})).unwrap(), json!({"shown": true}));
+    assert!(!user.info().talk.said.unwrap().asks);
+
+    // A message for a call that nobody reads any more is not lost.
+    let id = agent.start("wait_for_player", json!({}));
+    until("the wait", || user.info().talk.hears == Hears::AtOnce);
+    send(&mut agent.stream, &ToWindow::Cancel { id }).unwrap();
+    assert!(agent.wait(id).unwrap().is_err());
+    write("did you get this?").unwrap();
+    assert_eq!(agent.call("wait_for_player", json!({})).unwrap()["player_says"], json!(["did you get this?"]));
+
+    // With the access, the talk ends too.
+    write("bye").unwrap();
+    user.allow(false);
+    assert_eq!(user.info().talk, Talk::default());
+}
+
+#[test]
+fn a_program_that_cannot_wait_long_is_told_to_call_again() {
+    let user = User::with("short-wait", Config { agent_wait: Duration::from_millis(300), ..Config::default() });
+    user.allow(true);
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let mut agent = user.agent();
+    let answer = agent.call("wait_for_player", json!({})).unwrap();
+    assert!(answer["nothing_yet"] == true && answer["next"].as_str().unwrap().contains("again"), "{answer}");
+    // Claude Code puts a long call into the background, so it waits as long as it takes.
+    let mut claude = user.agent_named("claude-code");
+    let id = claude.start("wait_for_player", json!({}));
+    sleep(Duration::from_millis(600));
+    user.ask(Command::TellAgent { text: "late".into() }).unwrap();
+    assert_eq!(claude.wait(id).unwrap().unwrap()["player_says"], json!(["late"]));
+}
+
+/// A message during a search comes at once. The search goes on, and the agent can wait for its end or begin another one.
+#[test]
+fn a_message_during_a_search_reaches_the_agent_at_once() {
+    let user = User::with_agents("talk-search");
+    user.ask(Command::AgentKeys(PlayerKeys { work: KeysWork::InGame, ..PlayerKeys::default() })).unwrap();
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let game = Game::start("talk-search");
+    game.set(1_000_000);
+    user.open(&game);
+    let mut agent = user.agent();
+    let search = json!({"instruction": "Fire", "change": "decreased"});
+    let id = agent.start("search_with_player", search.clone());
+    user.sound();
+    user.ask(Command::TellAgent { text: "it is health, not ammo".into() }).unwrap();
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert_eq!(answer["player_says"], json!(["it is health, not ammo"]), "{answer}");
+    assert!(answer["search_with_player_runs"] == true && user.info().guided.is_some(), "{answer}");
+    // Another one ends it and begins anew.
+    let id = agent.start("search_with_player", search);
+    until("the end of the first one", || user.info().guided_ended == 1);
+    user.sound();
+    user.ask(Command::TellAgent { text: "ok".into() }).unwrap();
+    assert_eq!(agent.wait(id).unwrap().unwrap()["player_says"], json!(["ok"]));
+    // Its end comes to the agent that waits for the player.
+    let id = agent.start("wait_for_player", json!({}));
+    for _ in 0..6 {
+        sleep(Duration::from_millis(1050));
+        if user.info().guided.is_none() {
+            break;
+        }
+        game.set(game.get() - 3);
+        user.press(PlayerKey::Changed);
+        if user.info().guided.is_some() {
+            user.sound();
+        }
+    }
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert!(game.is_in(&answer) && answer["ended"].as_str().unwrap().contains("few enough"), "{answer}");
+    assert_eq!(user.info().guided_end, Some("few enough results are left"));
+    // One that goes on without its call ends with the agent, and when the agent says so.
+    for leaves in [false, true] {
+        let id = agent.start("search_with_player", json!({"instruction": "Fire", "change": "decreased"}));
+        user.sound();
+        user.ask(Command::TellAgent { text: "stop".into() }).unwrap();
+        agent.wait(id).unwrap().unwrap();
+        if leaves {
+            agent.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        } else {
+            agent.call("cancel_job", json!({})).unwrap();
+        }
+        until("the end", || user.info().guided.is_none());
+    }
 }
 
 /// The player fires while the first values are read and presses the key right after. So these values are from after the
@@ -1692,7 +1817,7 @@ fn a_cancelled_call_takes_its_question_and_scan_along() {
 fn damaged_messages_end_the_connection_and_never_the_session() {
     let user = User::with_agents("damaged");
     let frame = |body: &[u8]| [&(body.len() as u32).to_le_bytes(), body].concat();
-    let hello = frame(br#"{"Hello":{"version":1,"name":"x"}}"#);
+    let hello = frame(format!(r#"{{"Hello":{{"version":{VERSION},"name":"x"}}}}"#).as_bytes());
     let cases: Vec<(&str, Vec<u8>, bool)> = vec![
         ("no introduction", frame(br#"{"Call":{"id":1,"tool":{"status":{}}}}"#), false),
         ("another version", frame(br#"{"Hello":{"version":999,"name":"x"}}"#), false),

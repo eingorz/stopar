@@ -91,7 +91,15 @@ tools! {
          one key after the value has changed and another one when nothing has happened; Stopar does a round after each \
          and plays a sound. First write them the whole plan with the keys from `status` and end your turn. Call this \
          once they are ready: it begins a new scan and waits for them. It returns when few results are left, when the \
-         time is over or when the player ends it.";
+         time is over or when the player ends it. It also returns when the player writes something; the search goes on \
+         then, and wait_for_player waits for its end. Calling it again begins anew.";
+    "tell_player" TellPlayer(TellPlayer) Shares
+        "Shows the player one short text above the game, as your words. For what they should know while they play. It does \
+         not wait.";
+    "wait_for_player" WaitForPlayer(WaitForPlayer) Shares
+        "Waits until the player writes to you from the game, or until your search with them ends, and returns that. With \
+         `question`, it shows them your question first. Call it whenever you have nothing else to do while they play: \
+         otherwise they write and nobody reads it.";
     "scan_results" ScanResults(Page) Reads
         "Found addresses with the value at the last scan and now. `leading_paths` counts the pointer paths that lead \
          there after a restart: the address with the most is the right one.";
@@ -347,6 +355,15 @@ args! {
         #[serde(default = "five")]
         minutes: u32,
     }
+    struct TellPlayer {
+        /// One or two short sentences in the language of the player, at most 240 characters.
+        text: String,
+    }
+    struct WaitForPlayer {
+        /// A short question to the player, at most 240 characters. Leave it out to only wait.
+        #[serde(default)]
+        question: Option<String>,
+    }
     struct Page {
         #[serde(default)]
         offset: u64,
@@ -556,6 +573,8 @@ impl Tool {
             Tool::FirstScan(a) => some(&a.value) && some(&a.value2),
             Tool::NextScan(a) => some(&a.value) && some(&a.value2),
             Tool::SearchWithPlayer(a) => short(&a.instruction) && some(&a.value),
+            Tool::TellPlayer(a) => short(&a.text),
+            Tool::WaitForPlayer(a) => some(&a.question),
             Tool::Inspect(a) => short(&a.address),
             Tool::CheckPointers(a) => short(&a.address),
             Tool::ListModules(a) => some(&a.name),

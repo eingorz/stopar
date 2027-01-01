@@ -5,10 +5,12 @@
 mod change;
 pub(crate) mod guided;
 mod server;
+mod talk;
 mod tools;
 
 pub use change::AgentChange;
 pub use guided::{GuidedInfo, GuidedRound, KeysWork, PlayerKey, PlayerKeys};
+pub use talk::{Hears, MOST_WRITTEN, Said, Talk, Written};
 
 use crate::{Command, Config, Error, Key, Origin, scan::Scan, worker::Message};
 use change::Question;
@@ -136,6 +138,8 @@ fn may(command: &Command) -> May {
         | Command::PressAgentKey(_)
         | Command::TakeBackAgentKey
         | Command::EndGuided
+        | Command::AgentStrip(_)
+        | Command::TellAgent { .. }
         | Command::AgentInfo
         | Command::AnswerAgent { .. }
         | Command::SetDiskLimit { .. }
@@ -284,6 +288,10 @@ pub struct AgentInfo {
     pub guided: Option<Box<GuidedInfo>>,
     /// Counts finished searches with the player, so that the window can tell when one ends.
     pub guided_ended: u64,
+    /// Why the last one has ended.
+    pub guided_end: Option<&'static str>,
+    /// What the player and the agent tell each other.
+    pub talk: Talk,
 }
 
 /// The scan, search for pointers or snapshot an agent has started and that still runs.
@@ -327,6 +335,10 @@ pub(crate) struct Agents {
     pub keys: PlayerKeys,
     guided: Option<guided::Guided>,
     guided_ended: u64,
+    guided_end: Option<&'static str>,
+    /// How long a call waits for the player.
+    wait: Duration,
+    pub talk: talk::Channel,
 }
 
 /// The permission to change values without a question. Only the user gives it, and it is never saved.
@@ -367,6 +379,9 @@ impl Agents {
             keys: PlayerKeys::default(),
             guided: None,
             guided_ended: 0,
+            guided_end: None,
+            wait: config.agent_wait,
+            talk: talk::Channel::default(),
         }
     }
 
@@ -414,6 +429,8 @@ impl Agents {
             changes: self.changes.iter().cloned().collect(),
             guided: self.guided.as_ref().map(|g| Box::new(g.show())),
             guided_ended: self.guided_ended,
+            guided_end: self.guided_end,
+            talk: self.talk.show(|client| self.name(client)),
         }
     }
 
@@ -505,6 +522,7 @@ impl Agents {
             _ => self.end_free("another game is open"),
         }
         self.end_guided(guided::End::Game);
+        self.talk.game_changed();
         self.job = None;
         self.watches.clear();
         if let Some(question) = self.question.take() {
@@ -528,6 +546,7 @@ impl Agents {
         if let Some(free) = self.free.as_mut().filter(|free| free.client.is_none()) {
             free.client = Some(client.id);
         }
+        self.talk.joined(client.id);
         self.clients.push(client);
         Ok(())
     }
@@ -574,6 +593,7 @@ impl crate::Session {
             self.agents.refused.clear();
             self.agents.in_a_row.0 = 0;
             self.agents.quiet = None;
+            self.agents.talk.clear();
             return Ok(());
         }
         let queue = self.agents.queue.clone().ok_or(Error::Internal)?;
@@ -627,6 +647,8 @@ impl crate::Session {
         if self.agents.job.take_if(|job| job.client == client).is_some() {
             self.scan.cancel();
         }
+        let next = self.agents.clients.iter().map(|c| c.id).find(|id| *id != client);
+        self.agents.talk.gone(client, next);
         for (_, watch) in self.agents.watches.extract_if(.., |(of, _)| *of == client) {
             self.watches.stop(watch);
         }
@@ -663,6 +685,9 @@ mod tests {
             Command::PressAgentKey(PlayerKey::Changed),
             Command::TakeBackAgentKey,
             Command::EndGuided,
+            // Speaking for the player.
+            Command::AgentStrip(Some("x".into())),
+            Command::TellAgent { text: "yes, do it".into() },
             // The choice of the game, with the list of programs and the warning about anti-cheat.
             Command::Attach { pid },
             Command::ListProcesses { root: None },

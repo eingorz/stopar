@@ -22,8 +22,8 @@ mod watch;
 mod worker;
 
 pub use agent::{
-    AgentChange, AgentClient, AgentInfo, AgentLine, AgentLineState, AgentQuestion, GuidedInfo, GuidedRound, KeysWork,
-    PlayerKey, PlayerKeys,
+    AgentChange, AgentClient, AgentInfo, AgentLine, AgentLineState, AgentQuestion, GuidedInfo, GuidedRound, Hears,
+    KeysWork, MOST_WRITTEN, PlayerKey, PlayerKeys, Said, Talk, Written,
 };
 pub use freeze::{Held, Holder as FrozenBy, Taken};
 pub use lua::{
@@ -507,6 +507,12 @@ pub enum Command {
     TakeBackAgentKey,
     /// Ends the search that an agent does with the player. What was found stays.
     EndGuided,
+    /// The key with which the player writes to agents from the game, or `None` when they cannot.
+    AgentStrip(Option<String>),
+    /// A message that the player has written there.
+    TellAgent {
+        text: String,
+    },
     /// Who is connected, what agents do, and the change they want.
     AgentInfo,
     /// The user has decided about [`AgentQuestion`]. If something is no longer as it was shown, nothing happens and
@@ -558,6 +564,8 @@ impl Command {
             | Command::PressAgentKey(_)
             | Command::TakeBackAgentKey
             | Command::EndGuided
+            | Command::AgentStrip(_)
+            | Command::TellAgent { .. }
             | Command::AnswerAgent { .. } => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
@@ -1672,6 +1680,11 @@ impl Session {
                 self.end_guided(guided::End::User);
                 Ok(Reply::Done)
             }
+            Command::AgentStrip(key) => {
+                self.agents.talk.key = key;
+                Ok(Reply::Done)
+            }
+            Command::TellAgent { text } => done(self.agents.talk.write(&text)),
             Command::AgentInfo => {
                 self.guide();
                 self.refresh_question();

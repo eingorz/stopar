@@ -283,6 +283,7 @@ impl super::Agents {
     pub fn end_guided(&mut self, end: End) {
         if let Some(guided) = self.guided.take() {
             self.guided_ended += 1;
+            self.guided_end = Some(end.text());
             let _ = guided.answer.send(Ok(Summary { end, rounds: guided.rounds, first: guided.first }));
         }
     }
@@ -295,6 +296,10 @@ impl Session {
         plan: Plan,
         answer: Sender<Result<Summary, Error>>,
     ) -> Result<(), Error> {
+        // The agent wants another one, for example because the player has told it something.
+        if self.agents.talk.left.take_if(|left| left.client == client).is_some() {
+            self.end_guided(End::Agent);
+        }
         if self.agents.guided.is_some() {
             return Err(Error::Agent("a search with the player is running already".into()));
         }
@@ -423,6 +428,7 @@ impl Session {
             Ok(()) => self.agents.guided = Some(guided),
             Err(e) => {
                 self.agents.guided_ended += 1;
+                self.agents.guided_end = Some("something went wrong");
                 let _ = guided.answer.send(Err(e));
             }
         }

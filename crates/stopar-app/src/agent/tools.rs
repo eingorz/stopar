@@ -6,6 +6,7 @@ use super::{
     change::{Outcome, Wish},
     guided, plain,
     server::{Call, Caller, ENDED},
+    talk::{Left, MOST_SAID},
 };
 use crate::{
     Command, EntryKind, Error, Fields, Group, GuidedRound, Hint, JobState, Key, KeysWork, Live, Origin, PathModules,
@@ -36,6 +37,13 @@ const MAX_TEXT: usize = 120;
 const SCRIPT_LINES: usize = 200;
 /// Snapshots of agents at once. Each of them can take gigabytes.
 const MAX_SNAPSHOTS: usize = 6;
+/// How long a call waits for the player in a program that puts long calls into the background. The notices about progress
+/// keep it alive. After that, it asks to be called again, so that nothing waits for ever.
+const HOURS: Duration = Duration::from_secs(2 * 3600);
+/// How often a call that only waits tells that it is alive.
+const ALIVE: Duration = Duration::from_secs(20);
+const GOES_ON: &str = "The search goes on. Answer with tell_player, then wait for its end with wait_for_player. To look \
+                       for something else, call search_with_player again, which ends this one.";
 
 pub(super) enum Fail {
     Failed(String),
@@ -154,6 +162,9 @@ fn describe(tool: &Tool) -> String {
         Tool::NextScan(a) => format!("Next scan: {}", scan(next_compare(a))),
         Tool::UndoScan(_) => "Undoes the last scan".into(),
         Tool::SearchWithPlayer(a) => format!("Searches with the player: {}", a.instruction),
+        Tool::TellPlayer(a) => format!("Tells the player: {}", a.text),
+        Tool::WaitForPlayer(ask::WaitForPlayer { question: Some(text) }) => format!("Asks the player: {text}"),
+        Tool::WaitForPlayer(_) => "Waits for the player".into(),
         Tool::ScanResults(_) => "Reads the results".into(),
         Tool::FindFluctuating(_) => "Looks for values that change on their own".into(),
         Tool::ShowFluctuating(a) if a.show => "Shows values that change on their own".into(),
@@ -196,17 +207,44 @@ fn describe(tool: &Tool) -> String {
 
 pub(super) fn run(caller: &Caller, call: &Call, tool: Tool) -> Result<Value, String> {
     let (client, text) = (caller.client(), describe(&tool));
-    let line = caller.with(move |session| session.agents.begin(client, &text))?;
+    let hears = matches!(tool, Tool::SearchWithPlayer(_) | Tool::WaitForPlayer(_));
+    let line = caller.with(move |session| {
+        session.agents.talk.begin(client, hears);
+        session.agents.begin(client, &text)
+    })?;
     let result = Tools { caller, call }.run(tool);
     let state = match &result {
         Ok(_) => AgentLineState::Done,
         Err(Fail::Failed(_)) => AgentLineState::Failed,
         Err(Fail::Refused(_)) => AgentLineState::Refused,
     };
-    caller.send(move |session| session.agents.end(line, state));
-    result.map_err(|e| match e {
+    // Nobody reads the answer to a cancelled call, so messages wait for the next one.
+    let reads = !call.is_cancelled();
+    let end = move |session: &mut Session| {
+        session.agents.end(line, state);
+        session.agents.talk.end(client, hears);
+        if reads { session.agents.talk.take(client) } else { Vec::new() }
+    };
+    let messages = caller.with(end).unwrap_or_default();
+    let result = result.map_err(|e| match e {
         Fail::Failed(text) | Fail::Refused(text) => text,
-    })
+    });
+    with_messages(result, &messages)
+}
+
+/// What the player has written since the last answer goes with this one.
+fn with_messages(result: Result<Value, String>, messages: &[String]) -> Result<Value, String> {
+    if messages.is_empty() {
+        return result;
+    }
+    match result {
+        Ok(Value::Object(mut fields)) => {
+            fields.insert("player_says".into(), messages.into());
+            Ok(Value::Object(fields))
+        }
+        Ok(value) => Ok(json!({ "result": value, "player_says": messages })),
+        Err(error) => Err(json!({ "error": error, "player_says": messages }).to_string()),
+    }
 }
 
 /// Runs a command as an agent and takes what it returns.
@@ -339,6 +377,10 @@ fn status(session: &mut Session, client: u32) -> Result<Value, Error> {
     let no_results = session.scan.info().results == 0;
     let next = match session.agents.keys.work {
         _ if !status.running => Some("The game has ended. Ask the user to start it again and to choose it."),
+        KeysWork::InGame if no_results && session.agents.guided.is_none() && session.agents.talk.key.is_some() => Some(
+            "The player can stay in the game from now on. If you know which value they want, call search_with_player; \
+             otherwise ask with wait_for_player. They need not tell you a number.",
+        ),
         KeysWork::InGame if no_results && session.agents.guided.is_none() => Some(
             "To find a value, answer with the plan for the player, with `player_keys` in it, and call search_with_player \
              once they are ready. They need not tell you a number.",
@@ -364,6 +406,7 @@ fn status(session: &mut Session, client: u32) -> Result<Value, Error> {
         "speed": (speed.state != crate::SpeedState::Off).then_some(speed.speed),
         "changes": session.agents.change_mode(client),
         "player_keys": player_keys(session),
+        "player_strip": player_strip(session),
         "search_with_player_runs": session.agents.guided.is_some(),
         "question_open": session.agents.question.is_some(),
         "last_change": session.agents.last_change.clone(),
@@ -670,7 +713,9 @@ fn no_guided(session: &Session) -> Result<(), Error> {
     if session.agents.guided.is_none() {
         return Ok(());
     }
-    Err(Error::Agent("a search with the player is running. Wait for its end or cancel that call".into()))
+    Err(Error::Agent(
+        "a search with the player is running. Wait for its end with wait_for_player, or end it with cancel_job".into(),
+    ))
 }
 
 fn key_name(session: &Session, key: PlayerKey) -> String {
@@ -690,6 +735,41 @@ fn player_keys(session: &Session) -> Value {
         }
     };
     json!({ "it_changed": keys.changed, "nothing_happened": keys.same, "work": work })
+}
+
+/// Whether the player can read and write without leaving the game.
+fn player_strip(session: &Session) -> String {
+    match &session.agents.talk.key {
+        Some(key) => format!(
+            "on: above the game, the player sees what you say with tell_player, wait_for_player and search_with_player, and \
+             can answer after pressing {key}. They do not see the chat meanwhile."
+        ),
+        None => "off: talk to the user in the chat.".into(),
+    }
+}
+
+/// Programs of agents that are known to go on by themselves while a call lasts.
+fn can_wait_long(name: &str) -> bool {
+    name.to_lowercase().replace('-', " ").starts_with("claude code")
+}
+
+/// What a call that waits for the player has found.
+enum Heard {
+    Nothing,
+    /// The messages are added to the answer.
+    Message,
+    Search(Value),
+    NoGame,
+}
+
+/// A text of the agent for the player, if it is not too long to be read in a game.
+fn for_player(text: &str) -> Result<String, Fail> {
+    let text = plain(text.trim(), 2 * MOST_SAID);
+    match text.chars().count() {
+        0 => Err("There is nothing to say.".to_owned().into()),
+        n if n > MOST_SAID => Err(format!("The player can read at most {MOST_SAID} characters at once.").into()),
+        _ => Ok(text),
+    }
 }
 
 struct Tools<'a> {
@@ -731,6 +811,8 @@ impl Tools<'_> {
                 self.with(scan_state)
             }
             Tool::SearchWithPlayer(wish) => self.search_with_player(wish),
+            Tool::TellPlayer(wish) => self.tell_player(&wish.text, false),
+            Tool::WaitForPlayer(wish) => self.wait_for_player(wish.question.as_deref()),
             Tool::ScanResults(page) => self.with(move |session| {
                 let mut out = scan_state(session)?;
                 out["offset"] = page.offset.into();
@@ -776,6 +858,10 @@ impl Tools<'_> {
             Tool::CancelJob(_) => {
                 let client = self.caller.client();
                 self.with(move |session| {
+                    if session.agents.talk.left.take_if(|left| left.client == client).is_some() {
+                        session.end_guided(guided::End::Agent);
+                        return Ok(json!({ "done": true }));
+                    }
                     if session.agents.job.as_ref().is_none_or(|job| job.client != client) {
                         return Err(Error::Agent("no scan of yours is running".into()));
                     }
@@ -1059,6 +1145,7 @@ impl Tools<'_> {
         };
         let keys = self.caller.with(begin)??;
         let mut told = Instant::now() - TELL;
+        let until = Instant::now() + self.longest()?;
         loop {
             match answer.recv_timeout(POLL) {
                 Ok(summary) => {
@@ -1072,16 +1159,106 @@ impl Tools<'_> {
                 self.caller.with(|session| session.end_guided(guided::End::Agent))?;
                 return Err(Fail::Failed("cancelled".into()));
             }
-            let info = self.caller.with(|session| {
+            let (info, message) = self.caller.with(move |session| {
                 session.settle();
                 session.guide();
-                session.agents.guided.as_ref().map(guided::Guided::show)
+                (session.agents.guided.as_ref().map(guided::Guided::show), session.agents.talk.has_message(client))
             })?;
+            if info.is_some() && (message || Instant::now() >= until) {
+                // The player goes on, and the agent hears about the end from wait_for_player.
+                return self.with(move |session| {
+                    let results = session.agents.guided.as_ref().and_then(|g| g.show().results);
+                    session.agents.talk.left = Some(Left { client, keys, answer });
+                    Ok(object(json!({ "search_with_player_runs": true, "results": results, "next": GOES_ON })))
+                });
+            }
             if let Some(info) = info.filter(|_| told.elapsed() >= TELL) {
                 told = Instant::now();
                 let left = info.results.map_or("reading memory".into(), |n| format!("{n} addresses left"));
                 self.call.progress(None, &format!("The player leads the search, round {}: {left}", info.rounds.len()));
             }
+        }
+    }
+
+    /// How long this agent can wait for one answer.
+    fn longest(&self) -> Result<Duration, Fail> {
+        let client = self.caller.client();
+        let (name, short) = self.caller.with(move |session| (session.agents.name(client), session.agents.wait))?;
+        Ok(if can_wait_long(&name) { HOURS } else { short })
+    }
+
+    fn tell_player(&self, text: &str, asks: bool) -> Result<Value, Fail> {
+        let (text, client) = (for_player(text)?, self.caller.client());
+        self.with(move |session| {
+            if session.agents.talk.key.is_none() {
+                let why = "the player cannot see it, because there is no strip above this game or they have turned it off. \
+                           Talk to them in the chat";
+                return Err(Error::Agent(why.into()));
+            }
+            session.agents.talk.say(client, text, asks);
+            Ok(json!({ "shown": true }))
+        })
+    }
+
+    /// Until the player writes, a search with them ends, or the game does.
+    fn wait_for_player(&self, question: Option<&str>) -> Result<Value, Fail> {
+        let client = self.caller.client();
+        if let Some(question) = question.filter(|q| !q.trim().is_empty()) {
+            self.tell_player(question, true)?;
+        }
+        let result = self.hear_player();
+        self.caller.send(move |session| session.agents.talk.asks_no_more(client));
+        result
+    }
+
+    fn hear_player(&self) -> Result<Value, Fail> {
+        let client = self.caller.client();
+        let until = Instant::now() + self.longest()?;
+        let mut told: Option<Instant> = None;
+        loop {
+            let heard = self.caller.with(move |session| -> Result<Heard, Error> {
+                session.settle();
+                session.guide();
+                if let Some((summary, keys)) = session.agents.talk.ended(client) {
+                    return Ok(Heard::Search(guided_summary(session, &summary?, keys)?));
+                }
+                let talk = &session.agents.talk;
+                if talk.has_message(client) {
+                    return Ok(Heard::Message);
+                }
+                if session.target.as_ref().is_none_or(|t| !t.memory.is_alive()) {
+                    return Ok(Heard::NoGame);
+                }
+                if talk.key.is_none() && talk.left.is_none() {
+                    let why = "the player cannot write from this game, because there is no strip above it or they have \
+                               turned it off. End your turn and talk to them in the chat";
+                    return Err(Error::Agent(why.into()));
+                }
+                Ok(Heard::Nothing)
+            })??;
+            match heard {
+                Heard::Message => return Ok(json!({})),
+                Heard::Search(summary) => return Ok(summary),
+                Heard::NoGame => {
+                    let next =
+                        "No game runs. Ask the user in the chat to start it and to choose it in Stopar with Ctrl P.";
+                    return Ok(json!({ "game_ended": true, "next": next }));
+                }
+                Heard::Nothing if Instant::now() >= until => {
+                    let next = "The player has written nothing so far. Call wait_for_player again at once, without a \
+                                question, as long as they play.";
+                    return Ok(json!({ "nothing_yet": true, "next": next }));
+                }
+                Heard::Nothing => {}
+            }
+            if self.call.is_cancelled() {
+                return Err(Fail::Failed("cancelled".into()));
+            }
+            if told.is_none_or(|at| at.elapsed() >= ALIVE) {
+                told = Some(Instant::now());
+                self.call.progress(None, "Waiting for the player in the game");
+            }
+            sleep(2 * POLL);
         }
     }
 
@@ -1109,7 +1286,7 @@ impl Tools<'_> {
             }
             if told.elapsed() >= TELL {
                 told = Instant::now();
-                self.call.progress(None, "Waiting for the user to decide in the window of Stopar");
+                self.call.progress(None, "Waiting for the user to decide");
                 // The window does it as well, unless it is stuck.
                 self.caller.send(Session::settle);
             }
