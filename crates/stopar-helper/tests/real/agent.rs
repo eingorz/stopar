@@ -1277,6 +1277,16 @@ pub fn lua_leaves_the_user_alone(kind: Kind) -> Outcome {
     sleep(Duration::from_millis(200));
     unchanged("after its end")?;
     ensure!(p.speed() == 2., "the speed of the user is gone: {}", p.speed());
+    // What its `[DISABLE]` would write there is left out, whoever ends it.
+    let note = "this belongs to the user";
+    ensure!(off["notes"].to_string().contains(note), "{off}");
+    let inner = format!("assert(autoAssemble([[[ENABLE]\nglobalalloc(any,8)\n[DISABLE]\n0{health:X}:\ndd 1\n]]))");
+    let inner = p.add(&with_lua(&inner, ""))?;
+    p.allow_lua(&inner)??;
+    p.run(Command::StopLua)?;
+    let said = p.output(&inner)?;
+    ensure!(said.lines().any(|l| l.contains("[DISABLE]") && l.contains(note)), "{said}");
+    unchanged("after the user has stopped it")?;
     // The user has changed the speed since, so nothing comes back.
     let again = p.add(&with_lua("speedhack_setSpeed(4)", ""))?;
     p.allow_lua(&again)??;

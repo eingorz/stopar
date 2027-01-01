@@ -764,6 +764,8 @@ mod tests {
     fn the_session_knows_the_key_only_while_there_is_a_strip() {
         let Some(mut player) = Player::new("strip-key") else { return };
         let key = |p: &Player| p.info().talk.key;
+        // As in the window, where nothing takes its place.
+        let none = || Strip { to: channel().0, wanted: None, answered: Arc::default(), has_key: Arc::default() };
         player.until("the key", |p| key(p).is_some());
         // A program that another test starts in this moment holds the lock of the socket for an instant.
         let allow = |p: &Player| {
@@ -780,7 +782,7 @@ mod tests {
         player.until("the key again", |p| key(p).is_some());
         // The user turns the strip off while nobody has access.
         player.ask(Command::AllowAgents { on: false });
-        player.strip = Strip::start(Some(player.x.display.clone()), player.worker.sender());
+        player.strip = none();
         allow(&player);
         player.until("no key", |p| key(p).is_none());
         thread::sleep(Duration::from_millis(600));
@@ -788,9 +790,10 @@ mod tests {
         // Also when the strip goes while the access stays.
         let key_of = Combination::of(&[0x2e]).unwrap();
         let pid = std::process::id();
+        player.strip = Strip::start(Some(player.x.display.clone()), player.worker.sender());
         player.strip.set(Some(Wanted { pid, key: key_of, of_lua: Vec::new(), corner: Corner::TopRight }));
         player.until("the key of the next strip", |p| key(p).is_some());
-        player.strip = Strip::start(Some(player.x.display.clone()), player.worker.sender());
+        player.strip = none();
         player.until("no key after its end", |p| key(p).is_none());
     }
 
