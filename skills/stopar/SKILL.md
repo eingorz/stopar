@@ -1,6 +1,6 @@
 ---
 name: stopar
-description: Find a value in a running single-player game (health, ammo, money, timers) with the Stopar MCP server, together with the person who plays, and write a script for it that they can turn on again next time. Use when somebody wants to find, change or freeze a value in a game, wants endless ammo, no damage or more money, or needs an Auto Assembler script.
+description: Find a value in a running single-player game (health, ammo, money, timers) with the Stopar MCP server, together with the person who plays, and write a script for it that they can turn on again next time. Use when somebody wants to find, change or freeze a value in a game, wants endless ammo, no damage or more money, a key or a timer that does something in it, or needs an Auto Assembler script or Lua.
 ---
 
 # Finding values with Stopar
@@ -17,6 +17,7 @@ frozen value is the test that you have the right one: it ends with the game.
 - [references/recipes.md](references/recipes.md): what to do for ammunition, health, money, timers and values without a
   number, and when a search finds nothing. Read the part for your value before the first search.
 - [references/scripts.md](references/scripts.md): how to write a script, with whole examples. Read it before the first one.
+- [references/lua.md](references/lua.md): Lua for keys, timers and several values at once. Read it before you write any.
 - [references/lasting.md](references/lasting.md): pointers that survive a restart.
 
 ## 1. Look first
@@ -180,7 +181,7 @@ from which value to which, and why, and wait for their answer:
 > Two places show your ammo, 42. I'd like to set the first to 40 to see which one is real. All right?
 
 With the strip, a change of a value is asked there: the person opens the question with the key from `player_strip` and
-allows it with Enter. Scripts, bytes, code and the speed, and long values, are asked only in the window of Stopar. Say
+allows it with Enter. Scripts with or without Lua, bytes, code and the speed, and long values, are asked only in the window of Stopar. Say
 that before you call the tool, because they have to leave the game for it. Without the strip, all questions are there.
 
 - `freeze` with a `value` sets and keeps it in one question. It needs an entry of the table, so call `add_address`
@@ -231,10 +232,15 @@ The value is found and tested. Now make what they can use next time:
 It is finished when it finds its place by itself: with `aobscanmodule`, never with a fixed address. `check_script` and
 `add_script` warn about those with `will_not_last`.
 
+**Assembly or Lua?** Assembly changes what the code of the game does, and is the first choice. Lua is for what should happen
+at a key, every so often, or to several values together. It goes the same way, and [references/lua.md](references/lua.md)
+has whole examples. You never run Lua beside that of the user, and never touch theirs.
+
 | | Lasts | Good for |
 |---|---|---|
 | Freeze (`freeze`) | Until the game or Stopar ends | The quick test |
 | Script | Each time it is turned on, also after a restart and most updates | "It should never go down", "twice as much" |
+| Lua in a script | The same | "When I press F7", "every second", "both at once" |
 | Pointer | The address is found again after each restart | Setting the number by hand, or when no code can be changed. See [references/lasting.md](references/lasting.md) |
 
 ## When to stop

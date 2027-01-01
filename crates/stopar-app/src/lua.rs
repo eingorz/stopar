@@ -35,6 +35,8 @@ pub(crate) const NOT_TOGGLE: &str = "the question before the scripts did not say
 pub(crate) const MAX_WATCHED: usize = 1000;
 /// Lines of the output that are kept.
 const MAX_LINES: usize = 1000;
+/// The same for the agent whose Lua it is.
+const MAX_FOR_AGENT: usize = 50;
 /// Most Lua in one table.
 const MAX_LUA: usize = 4 << 20;
 /// Most names of scripts in the question.
@@ -154,6 +156,8 @@ pub struct LuaInfo {
     pub seen_keys: Vec<u8>,
     /// Keys they have asked about besides. The next question shows them.
     pub other_keys: Vec<u8>,
+    /// It is from an agent: the name of its entry. Nothing of the user runs beside it.
+    pub of_agent: Option<String>,
 }
 
 /// One script in the question before Lua runs.
@@ -163,6 +167,8 @@ pub struct LuaText {
     pub entry: Option<Key>,
     pub name: String,
     pub text: String,
+    /// An agent has added it.
+    pub by_agent: bool,
 }
 
 /// What the user has to know before Lua from a table runs.
@@ -198,20 +204,38 @@ pub(crate) struct Board {
     pub no_links: bool,
     /// Keys that were asked about without being in the question. They stay until another table is opened.
     pub other_keys: BTreeSet<u8>,
+    /// The name of the entry, while Lua of an agent runs.
+    pub of_agent: Option<String>,
+    /// What the last Lua of an agent has said, for agents. They never get what Lua of the user says.
+    for_agent: Option<(Key, VecDeque<LuaLine>)>,
+}
+
+/// Adds a line, or counts it when it is the same as the last one.
+fn add_line(lines: &mut VecDeque<LuaLine>, line: LuaLine, most: usize) {
+    if let Some(last) = lines.back_mut().filter(|l| l.kind == line.kind && l.text == line.text) {
+        last.times += 1;
+        return;
+    }
+    if lines.len() == most {
+        lines.pop_front();
+    }
+    lines.push_back(line);
 }
 
 impl Board {
     pub fn say(&mut self, kind: LineKind, text: impl Into<String>) {
         self.shown = None;
-        let text = text.into();
-        if let Some(last) = self.lines.back_mut().filter(|l| l.kind == kind && l.text == text) {
-            last.times += 1;
-            return;
+        let line = LuaLine { kind, text: text.into(), times: 1 };
+        if let Some((_, lines)) = &mut self.for_agent {
+            add_line(lines, line.clone(), MAX_FOR_AGENT);
         }
-        if self.lines.len() == MAX_LINES {
-            self.lines.pop_front();
-        }
-        self.lines.push_back(LuaLine { kind, text, times: 1 });
+        add_line(&mut self.lines, line, MAX_LINES);
+    }
+
+    /// What Lua from this entry has said since it was turned on, if it was the last one that ran and is from an agent.
+    pub fn said_for_agent(&self, entry: Key) -> Option<Vec<LuaLine>> {
+        let (_, lines) = self.for_agent.as_ref().filter(|(key, _)| *key == entry)?;
+        Some(lines.iter().cloned().collect())
     }
 
     /// Whether there was room for the message.
@@ -241,6 +265,7 @@ impl Board {
             link: self.link.clone(),
             seen_keys: self.uses.keys.iter().copied().collect(),
             other_keys: self.other_keys.difference(&self.uses.keys).copied().collect(),
+            of_agent: self.of_agent.clone(),
         }
     }
 
@@ -256,6 +281,7 @@ impl Board {
         self.menu.clear();
         self.link = None;
         self.no_links = false;
+        self.of_agent = None;
     }
 }
 
@@ -346,7 +372,12 @@ struct Run {
     id: u64,
     inbox: Arc<Inbox>,
     switch: Switch,
+    /// The one script of an agent that it runs for.
+    agent: Option<Key>,
 }
+
+/// Lua of an agent: its entry and the name of that.
+pub(crate) type OfAgent = Option<(Key, String)>;
 
 /// The part of the session about Lua.
 #[derive(Default)]
@@ -392,6 +423,11 @@ impl Lua {
         self.run.is_some()
     }
 
+    /// The entry of an agent whose Lua runs. It runs alone, for as long as that entry is on.
+    pub fn of_agent(&self) -> Option<Key> {
+        self.run.as_ref().and_then(|run| run.agent)
+    }
+
     pub fn is(&self, run: u64) -> bool {
         self.run.as_ref().is_some_and(|r| r.id == run)
     }
@@ -403,7 +439,7 @@ impl Lua {
     /// Lua that seems to run, for tests of what it may do.
     #[cfg(test)]
     pub fn pretend(&mut self, uses: Uses) {
-        self.run = Some(Run { id: 1, inbox: Arc::new(Inbox::new().unwrap()), switch: Switch::default() });
+        self.run = Some(Run { id: 1, inbox: Arc::new(Inbox::new().unwrap()), switch: Switch::default(), agent: None });
         self.board().uses = uses;
     }
 
@@ -453,6 +489,7 @@ impl Lua {
         forms: Vec<String>,
         opened: Option<Opened>,
         uses: Uses,
+        agent: OfAgent,
         answer: Answer,
     ) {
         let started = Inbox::new().map_err(|e| Error::Lua(format!("Lua cannot be started: {e}")));
@@ -464,7 +501,10 @@ impl Lua {
             board.stopped();
             board.state = LuaState::Starting;
             board.uses = uses;
+            board.for_agent = agent.as_ref().map(|(key, _)| (*key, VecDeque::new()));
+            board.of_agent = agent.as_ref().map(|(_, name)| name.clone());
         }
+        let agent = agent.map(|(key, _)| key);
         let setup = host::Setup {
             run: id,
             program: self.program.clone(),
@@ -476,8 +516,9 @@ impl Lua {
             board: self.board.clone(),
             queue,
             keyboard: self.keyboard.clone(),
+            agent,
         };
-        self.run = Some(Run { id, inbox, switch });
+        self.run = Some(Run { id, inbox, switch, agent });
         host::spawn(setup, answer);
     }
 
@@ -499,11 +540,11 @@ impl Drop for Lua {
 
 /// All scripts of the table with Lua in them.
 pub(crate) fn scripts(table: &Table) -> Vec<LuaText> {
-    let own = table.lua().map(|text| LuaText { entry: None, name: "Table script".into(), text });
-    let entries =
-        table.entries().iter().filter(|e| e.kind == EntryKind::Script { lua: true }).filter_map(|e| {
-            Some(LuaText { entry: Some(e.key), name: e.description.clone(), text: table.script_of(e)? })
-        });
+    let own = table.lua().map(|text| LuaText { entry: None, name: "Table script".into(), text, by_agent: false });
+    let entries = table.entries().iter().filter(|e| e.kind == EntryKind::Script { lua: true }).filter_map(|e| {
+        let text = table.script_of(e)?;
+        Some(LuaText { entry: Some(e.key), name: e.description.clone(), text, by_agent: false })
+    });
     own.into_iter().chain(entries).collect()
 }
 
@@ -617,6 +658,17 @@ pub(crate) fn reason(script: &LuaText, defined: &HashSet<String>) -> Option<Stri
     uses.missing.first().map(|(name, ..)| format!("Needs {name}, not supported"))
 }
 
+/// The functions an entry with Lua needs and that do not exist here, where its text names them.
+pub(crate) fn missing(text: &str) -> Vec<stopar_asm::Problem> {
+    let script = LuaText { entry: Some(Key::from_number(0)), name: String::new(), text: text.into(), by_agent: true };
+    let uses = uses_of(&script, &defined(std::slice::from_ref(&script)));
+    let problem = |(name, why, line): &(String, stopar_lua::names::Missing, u32)| stopar_asm::Problem {
+        line: *line as usize,
+        text: format!("{name}: {}", why.why()),
+    };
+    uses.missing.iter().map(problem).collect()
+}
+
 /// A list of problems as one line for scripts, which get only a text.
 pub(crate) fn one_line(e: &Error) -> String {
     let mut out = String::new();
@@ -681,7 +733,7 @@ mod tests {
 
     fn script(entry: bool, text: &str) -> LuaText {
         let key = entry.then(|| Key::from_number(1));
-        LuaText { entry: key, name: "Menu".into(), text: text.into() }
+        LuaText { entry: key, name: "Menu".into(), text: text.into(), by_agent: false }
     }
 
     #[test]

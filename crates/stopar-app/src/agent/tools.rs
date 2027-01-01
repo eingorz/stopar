@@ -9,9 +9,9 @@ use super::{
     talk::{Left, MOST_SAID},
 };
 use crate::{
-    Command, EntryKind, Error, Fields, Group, GuidedRound, Hint, JobState, Key, KeysWork, Live, Origin, PathModules,
-    PathOptions, PathStage, PlayerKey, Reply, ResultRow, Rule, Selection, Session, ValueKind, WatchInfo, WatchState,
-    Watching,
+    Command, EntryKind, Error, Fields, Group, GuidedRound, Hint, JobState, Key, KeysWork, LineKind, Live, Origin,
+    PathModules, PathOptions, PathStage, PlayerKey, Reply, ResultRow, Rule, Selection, Session, ValueKind, WatchInfo,
+    WatchState, Watching,
     core::{Compare, Encoding, FloatMatch, Kind, Relation, Value as Found, ValueType},
 };
 use serde_json::{Map, Value, json};
@@ -22,6 +22,8 @@ use std::{
 };
 use stopar_agent as ask;
 use stopar_agent::Tool;
+use stopar_asm::Piece;
+use stopar_lua::source::{Token as LuaToken, tokens as lua_tokens};
 
 /// How long a call that starts a scan waits for its end. Then the agent can go on waiting with another call.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -413,6 +415,10 @@ fn status(session: &mut Session, client: u32) -> Result<Value, Error> {
         "player_strip": player_strip(session),
         "search_with_player_runs": session.agents.guided.is_some(),
         "question_open": session.agents.question.is_some(),
+        "lua_runs": session.lua.is_running().then(|| match session.lua.of_agent() {
+            Some(key) => format!("from an agent, entry {}", key.number()),
+            None => "of the user: the table cannot be changed by you meanwhile".into(),
+        }),
         "last_change": session.agents.last_change.clone(),
     })))
 }
@@ -606,8 +612,33 @@ fn script(session: &mut Session, wish: &ask::ShowScript) -> Result<Value, Error>
         "from_line": from + 1,
         "text": { "untrusted": text.join("\n") },
         "on": info.on,
+        "lua": lua_said(session, Key::from_number(wish.entry)),
         "problems": (!info.problems.is_empty()).then(|| problems(&info.problems)),
     })))
+}
+
+/// Numbers and texts in Lua that look like an address of the game.
+fn fixed_in_lua(text: &str) -> Vec<String> {
+    let is_hex =
+        |t: &str| t.len() > 5 && t.chars().all(|c| c.is_ascii_hexdigit()) && t.contains(|c: char| c.is_ascii_digit());
+    let pieces = [true, false].into_iter().flat_map(|enable| stopar_asm::pieces(text, enable));
+    let mut out: Vec<String> = Vec::new();
+    for piece in pieces {
+        let (Piece::Block { code, .. } | Piece::Call { code, .. }) = piece else { continue };
+        for (range, token) in lua_tokens(&code) {
+            let word = &code[range];
+            let inside = word.trim_matches(['"', '\'', '[', ']']);
+            let fixed = match token {
+                LuaToken::Number => word.strip_prefix("0x").is_some_and(|n| n.len() > 5),
+                LuaToken::Text => is_hex(inside) || inside.contains('+') && inside.to_lowercase().contains(".exe"),
+                _ => false,
+            };
+            if fixed && !out.iter().any(|known| known == word) {
+                out.push(word.to_owned());
+            }
+        }
+    }
+    out
 }
 
 /// Places a script changes that are somewhere else after a restart or an update of the game, for the agent to put right
@@ -620,26 +651,45 @@ fn will_not_last(text: &str) -> Option<String> {
         let is_address = first.len() > 4 && first.chars().all(|c| c.is_ascii_hexdigit());
         is_address || first.contains('.') || first.starts_with('$')
     };
-    let fixed: Vec<String> = changed.iter().filter(|place| is_fixed(place)).take(5).map(|p| plain(p, 60)).collect();
+    let in_lua = if stopar_table::contains_lua(text) { fixed_in_lua(text) } else { Vec::new() };
+    let fixed: Vec<String> =
+        changed.iter().filter(|place| is_fixed(place)).chain(&in_lua).take(5).map(|p| plain(p, 60)).collect();
     (!fixed.is_empty()).then(|| {
         format!(
             "Fixed addresses: {}. They are others after a restart or an update of the game. Find the place with \
-             aobscanmodule(name,$process,bytes) instead, as create_script does.",
+             aobscanmodule(name,$process,bytes) instead, as create_script does. Lua can use names from registersymbol, and \
+             entries of the table that are found through pointers.",
             fixed.join(", ")
         )
     })
 }
 
-fn check_text(text: &str) -> Result<(), Error> {
+/// What Lua of an agent has said since it was last turned on, and whether it still runs. Nothing for other entries: what
+/// Lua of the user says is only for them.
+pub(super) fn lua_said(session: &Session, key: Key) -> Option<Value> {
+    let lines = session.lua.board().said_for_agent(key)?;
+    let output: Vec<Value> = lines
+        .iter()
+        .map(|line| {
+            let kind = match line.kind {
+                LineKind::Print => "print",
+                LineKind::Error => "error",
+                LineKind::Note => "note",
+            };
+            let times = (line.times > 1).then_some(line.times);
+            object(json!({ "kind": kind, "text": untrusted(&line.text, 300), "times": times }))
+        })
+        .collect();
+    Some(json!({ "runs": session.lua.of_agent() == Some(key), "output": output }))
+}
+
+pub(super) fn check_text(text: &str) -> Result<(), Error> {
     let wrong = |c: char| c != '\n' && c != '\r' && c != '\t' && plain(&c.to_string(), 1).is_empty();
     if text.trim().is_empty() {
         return Err(Error::Agent("the script is empty".into()));
     }
     if text.chars().any(wrong) {
         return Err(Error::Agent("the script contains characters that the user could not see".into()));
-    }
-    if stopar_table::contains_lua(text) {
-        return Err(Error::Agent("agents cannot add Lua".into()));
     }
     Ok(())
 }
@@ -980,7 +1030,7 @@ impl Tools<'_> {
             Tool::ShowScript(wish) => self.with(move |session| script(session, &wish)),
             Tool::CheckScript(wish) => self.with(move |session| {
                 let warning = will_not_last(&wish.text);
-                let found = get!(session, Command::CheckScript { text: wish.text }, Reply::Problems(all) => all);
+                let found = session.lua_problems(&wish.text);
                 Ok(object(json!({
                     "mistakes": found.len(),
                     "problems": problems(&found),
@@ -989,8 +1039,7 @@ impl Tools<'_> {
             }),
             Tool::AddScript(wish) => self.with(move |session| {
                 check_text(&wish.text)?;
-                let found =
-                    get!(session, Command::CheckScript { text: wish.text.clone() }, Reply::Problems(all) => all);
+                let found = session.lua_problems(&wish.text);
                 let (description, warning) = (plain(&wish.description, 200), will_not_last(&wish.text));
                 let command = Command::AddScript { parent: None, description, text: wish.text };
                 let mut out = added(session.execute(Origin::Agent, command)?)?;

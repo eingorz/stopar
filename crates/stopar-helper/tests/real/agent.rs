@@ -25,7 +25,10 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use stopar_app::{AgentChange, AgentInfo, Command, Config, Error, Origin, Reply, SpeedState, Worker};
+use stopar_app::{
+    Ability, AgentChange, AgentInfo, Command, Config, Error, Fields, Key, LuaInfo, LuaState, Origin, Reply, SpeedState,
+    ValueKind, Worker, core::Kind as Number,
+};
 use tokio::runtime::Runtime;
 
 /// The MCP client of the agent.
@@ -95,15 +98,19 @@ fn start_game(kind: Kind, via: Via, args: &[&str]) -> Rig {
 fn agent_config(id: &str) -> Result<(Config, PathBuf), Failed> {
     let folder = tmp().join(id).join("xdg");
     fs::create_dir_all(&folder)?;
-    Ok((Config { runtime: Some(folder.clone()), ..config(id) }, folder))
+    Ok((Config { runtime: Some(folder.clone()), lua: crate::lua::lua(), ..config(id) }, folder))
 }
 
 impl Player {
     fn start(kind: Kind, via: Via, args: &[&str]) -> Result<Self, Failed> {
+        Self::start_with(kind, via, args, Config::default().agent_question)
+    }
+
+    fn start_with(kind: Kind, via: Via, args: &[&str], patience: Duration) -> Result<Self, Failed> {
         let rig = start_game(kind, via, args);
         // Its folder stays when the game starts anew.
         let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
-        let worker = Worker::start(config);
+        let worker = Worker::start(Config { agent_question: patience, ..config });
         ask(&worker, Command::Attach { pid: rig.pid })?;
         ask(&worker, Command::AllowAgents { on: true })?;
         Ok(Self { rig, worker, agent: Agent::start(&folder)? })
@@ -645,5 +652,435 @@ pub fn writes_a_script(kind: Kind) -> Outcome {
     let text = format!("[ENABLE]\n{:X}:\nnop 2\n[DISABLE]\n{0:X}:\ndb 29 D0\n", p.addr("hook_site") + 2);
     let checked = p.agent.get("check_script", json!({"text": text}))?;
     ensure!(checked["will_not_last"].as_str().is_some_and(|w| w.contains("aobscanmodule")), "{checked}");
+    runs(&p.rig)
+}
+
+impl Player {
+    fn lua(&self) -> Result<LuaInfo, Failed> {
+        match ask(&self.worker, Command::LuaInfo)? {
+            Reply::Lua(info) => Ok(info),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    fn lua_is_off(&self) -> bool {
+        self.lua().is_ok_and(|info| info.state == LuaState::Off)
+    }
+
+    /// The user presses a key a script waits for.
+    fn press_hotkey(&self) -> Outcome {
+        let id = self.lua()?.keys.first().ok_or("the script waits for no key")?.id;
+        ask(&self.worker, Command::PressHotkey { id })?;
+        Ok(())
+    }
+
+    fn set_unit(&self, unit: u64, amount: i32) -> Outcome {
+        Ok(self.rig.mem.write(self.addr("units") + unit * 12 + 8, &amount.to_le_bytes())?)
+    }
+
+    /// What the script has printed, as the agent reads it.
+    fn output(&self, entry: &Value) -> Result<String, Failed> {
+        let shown = self.agent.get("show_script", json!({"entry": entry}))?;
+        let lines = shown["lua"]["output"].as_array().cloned().unwrap_or_default();
+        Ok(lines.iter().filter_map(|l| l["text"]["untrusted"].as_str()).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn says(&self, entry: &Value, text: &str) -> Outcome {
+        wait_until(text, || self.output(entry).is_ok_and(|all| all.contains(text)))
+            .map_err(|_| format!("{text} did not come: {:?}", self.output(entry)).into())
+    }
+
+    fn add(&self, text: &str) -> Result<Value, Failed> {
+        let added = self.agent.get("add_script", json!({"text": text, "description": "Lua of the agent"}))?;
+        ensure!(added["problems"] == json!([]), "{added}");
+        Ok(added["entry"].clone())
+    }
+
+    /// Calls a tool without a user who would answer.
+    fn without_an_answer(&self, tool: &'static str, args: Value) -> Result<String, Failed> {
+        match self.agent.call(tool, args)? {
+            Err(e) => Ok(e),
+            Ok(done) => Err(format!("{tool} was done: {done}").into()),
+        }
+    }
+}
+
+/// Lua between the parts of a script.
+fn with_lua(on: &str, off: &str) -> String {
+    let block = |code: &str| format!("{{$lua}}\nif syntaxcheck then return end\n{code}\n{{$asm}}\n");
+    format!("[ENABLE]\n{}[DISABLE]\n{}", block(on), block(off))
+}
+
+pub fn examples_of_lua(kind: Kind) -> Outcome {
+    let via = for_the_helper(kind);
+    let mut p = Player::start(kind, via, &[])?;
+    let all = examples("lua.md", "lua")?;
+    let mine: Vec<_> = all.iter().filter(|(name, _)| name.contains(&format!("{}-bit", kind.bits))).collect();
+    ensure!(mine.len() == 3 && all.len() == 4, "{} of {} for {} bits", mine.len(), all.len(), kind.bits);
+    for (i, name) in ["Health", "Armor"].into_iter().enumerate() {
+        let address = format!("{:X}", p.addr("units") + 12 * (i as u64 + 1) + 8);
+        p.agent.get("add_address", json!({"address": address, "type": "4 bytes", "description": name}))?;
+    }
+    let mut entries = Vec::new();
+    for (name, text) in &mine {
+        let checked = p.agent.get("check_script", json!({"text": text}))?;
+        ensure!(checked["mistakes"] == 0 && checked.get("will_not_last").is_none(), "{name}: {checked}");
+        entries.push(p.add(text)?);
+    }
+    // The second time, the entries with addresses would need pointers, as the text says.
+    for round in 0..2 {
+        let before = code(&p.rig)?;
+        for ((name, text), entry) in mine.iter().zip(&entries) {
+            let what = name.split(',').next().unwrap_or_default();
+            if round == 1 && what.starts_with("Two values") {
+                continue;
+            }
+            let whole = |c: &AgentChange| matches!(c, AgentChange::Lua { text: shown, .. } if shown == text);
+            p.change("toggle_script", json!({"entry": entry, "on": true}), true, whole)?
+                .map_err(|e| format!("{name}: {e}"))?;
+            match what {
+                "A key that fills the health" => {
+                    p.press_hotkey()?;
+                    p.says(entry, "Get hurt once first")?;
+                    ensure!(p.fight()? == [10, -7, -7], "{name}: the code does something else");
+                    p.press_hotkey()?;
+                    p.says(entry, "Health filled")?;
+                    ensure!(p.units()?[1] == 1000, "{name}: {:?}", p.units()?);
+                }
+                "Two values that fill up by themselves" => {
+                    for unit in [1, 2] {
+                        p.set_unit(unit, 499)?;
+                    }
+                    wait_until("the timer", || p.units().is_ok_and(|u| u[1] == 1000 && u[2] == 1000))?;
+                    p.says(entry, "Armor filled")?;
+                }
+                "A key for slow motion" => {
+                    let speed = || match ask(&p.worker, Command::SpeedInfo) {
+                        Ok(Reply::Speed(info)) => info.speed,
+                        _ => 0.,
+                    };
+                    p.press_hotkey()?;
+                    wait_until("slow motion", || speed() == 0.5)?;
+                    p.press_hotkey()?;
+                    wait_until("the real pace", || speed() == 1.)?;
+                    p.says(entry, "Normal")?;
+                }
+                other => return Err(format!("nobody has said what “{other}” does").into()),
+            }
+            // Its own Lua goes without a question, and takes everything along.
+            p.agent.get("toggle_script", json!({"entry": entry, "on": false}))?;
+            ensure!(p.lua_is_off(), "{name}: Lua still runs");
+            if !what.starts_with("A key for slow") {
+                code_unchanged(&p.rig, &before)?;
+            }
+            p.set_unit(1, 100)?;
+            p.set_unit(2, 100)?;
+            sleep(Duration::from_millis(600));
+            ensure!(p.units()?[1..] == [100, 100], "{name}: it goes on: {:?}", p.units()?);
+        }
+        runs(&p.rig)?;
+        if round == 0 {
+            p.restart(kind, via, &[])?;
+        }
+    }
+    Ok(())
+}
+
+/// Nothing of it runs unless the user has agreed in the window to exactly this text, and each time anew.
+pub fn lua_needs_consent(kind: Kind) -> Outcome {
+    let p = Player::start_with(kind, for_the_helper(kind), &[], Duration::from_secs(3))?;
+    let health = p.addr("health_int");
+    let now = || p.rig.mem.read_u32(health);
+    // The name of the address counts as one that will not last, and that is right.
+    let text = with_lua(&format!("writeInteger(0x{health:X}, 555) print('ran')"), "print('off')");
+    let checked = p.agent.get("check_script", json!({"text": text}))?;
+    ensure!(checked["mistakes"] == 0 && checked["will_not_last"].is_string(), "{checked}");
+    let entry = p.add(&text)?;
+    let number = u32::try_from(entry.as_u64().ok_or("no entry")?)?;
+    let (key, on) = (Key::from_number(number), json!({"entry": entry, "on": true}));
+    let nothing = |what: &str| -> Outcome {
+        ensure!(now()? == 100 && p.lua_is_off(), "{what}: it has run");
+        ensure!(p.output(&entry)?.is_empty(), "{what}: {}", p.output(&entry)?);
+        Ok(())
+    };
+    nothing("only added")?;
+    // Values may be changed without a question, but Lua asks.
+    ask(&p.worker, Command::LetAgentChange { on: true })?;
+    // Nobody answers.
+    let e = p.without_an_answer("toggle_script", on.clone())?;
+    ensure!(e.contains("not answered"), "{e}");
+    nothing("no answer")?;
+    sleep(Duration::from_millis(300));
+    // The question shows all it may do. Refused, also for the same text in another entry.
+    let shown = |c: &AgentChange| match c {
+        AgentChange::Lua { text: shown, uses, .. } => {
+            *shown == text && uses.abilities[&Ability::Write] == ["writeInteger"] && !uses.may(Ability::Repeat)
+        }
+        _ => false,
+    };
+    let refused = p.change("toggle_script", on.clone(), false, shown)?;
+    ensure!(refused.as_ref().is_err_and(|e| e.contains("refused")), "{refused:?}");
+    nothing("refused")?;
+    let again = p.add(&text)?;
+    for entry in [&entry, &again] {
+        let e = p.without_an_answer("toggle_script", json!({"entry": entry, "on": true}))?;
+        ensure!(e.contains("refused exactly this"), "{e}");
+    }
+    nothing("refused again")?;
+    // The user cannot turn it on by hand without a question either.
+    let by_hand = ask(&p.worker, Command::EnableScript { key });
+    ensure!(matches!(by_hand, Err(Error::LuaNotAllowed)), "{by_hand:?}");
+    nothing("by hand")?;
+
+    // Another text comes into the entry while the question is open. That one is asked about, and the first never runs.
+    let other = text.replace("555", "556");
+    let second = p.add(&text.replace("555", "557"))?;
+    let second_key = Key::from_number(u32::try_from(second.as_u64().ok_or("no entry")?)?);
+    let queue = p.worker.sender();
+    let (sender, asked) = channel();
+    let (changed, over) = (other.clone(), Arc::new(AtomicBool::new(false)));
+    let done = over.clone();
+    let user = thread::spawn(move || {
+        let mut last = 0;
+        while !done.load(Relaxed) {
+            let (to, info) = channel();
+            queue.send(Origin::User, Command::AgentInfo, move |reply| drop(to.send(reply)));
+            if let Ok(Ok(Reply::Agents(AgentInfo { question: Some(question), .. }))) = info.recv()
+                && question.id != last
+            {
+                if last == 0 {
+                    let text = changed.clone();
+                    queue.send(Origin::User, Command::SetScript { key: second_key, text }, |_| {});
+                }
+                last = question.id;
+                // The first answer is for the text from before.
+                let allow = sender.send(question.change).is_ok();
+                let reason = String::new();
+                queue.send(Origin::User, Command::AnswerAgent { id: question.id, allow, reason }, |_| {});
+            }
+            sleep(Duration::from_millis(5));
+        }
+    });
+    let result = p.agent.call("toggle_script", json!({"entry": second, "on": true}))?;
+    over.store(true, Relaxed);
+    user.join().map_err(|_| "the user has panicked")?;
+    let texts: Vec<String> = asked
+        .try_iter()
+        .map(|change| match change {
+            AgentChange::Lua { text, .. } => text,
+            other => format!("{other:?}"),
+        })
+        .collect();
+    ensure!(texts == [text.replace("555", "557"), other], "{texts:?}");
+    let done = result?;
+    ensure!(now()? == 556, "{}", now()?);
+    ensure!(done["lua"]["runs"] == true && done["lua"]["output"][0]["text"]["untrusted"] == "ran", "{done}");
+
+    // No consent is left: neither for the same agent nor for the user.
+    p.agent.get("toggle_script", json!({"entry": second, "on": false}))?;
+    ensure!(p.output(&second)?.contains("off") && p.lua_is_off(), "{}", p.output(&second)?);
+    p.rig.mem.write(health, &100u32.to_le_bytes())?;
+    let by_hand = ask(&p.worker, Command::EnableScript { key: second_key });
+    ensure!(matches!(by_hand, Err(Error::LuaNotAllowed)), "{by_hand:?}");
+    let refused = p.change("toggle_script", json!({"entry": second, "on": true}), false, |_| true)?;
+    ensure!(refused.is_err() && now()? == 100 && p.lua_is_off(), "{refused:?}");
+
+    // The agent goes while the question is open.
+    let third = p.add(&text.replace("555", "558"))?;
+    let Player { agent, worker, rig } = p;
+    let question = || match ask(&worker, Command::AgentInfo) {
+        Ok(Reply::Agents(info)) => info.question,
+        _ => None,
+    };
+    let waiting = thread::spawn(move || {
+        let _ = agent.call("toggle_script", json!({"entry": third, "on": true}));
+    });
+    wait_until("the question", || question().is_some())?;
+    let id = question().ok_or("no question")?.id;
+    ask(&worker, Command::AllowAgents { on: false })?;
+    let late = ask(&worker, Command::AnswerAgent { id, allow: true, reason: String::new() });
+    ensure!(late.is_err(), "the question was still open");
+    waiting.join().map_err(|_| "the agent has panicked")?;
+    sleep(Duration::from_millis(200));
+    ensure!(rig.mem.read_u32(health)? == 100, "it ran without the agent and without consent");
+    runs(&rig)
+}
+
+/// Lua of an agent and what belongs to the user stay apart, and the agent learns what its own Lua has done.
+pub fn lua_keeps_to_itself(kind: Kind) -> Outcome {
+    let p = Player::start(kind, for_the_helper(kind), &[])?;
+    let before = code(&p.rig)?;
+    let run = |entry: &Value| p.change("toggle_script", json!({"entry": entry, "on": true}), true, |_| true);
+    let off = |entry: &Value| p.agent.get("toggle_script", json!({"entry": entry, "on": false}));
+    let user_adds = |description: &str, text: &str| -> Result<Key, Failed> {
+        let add = Command::AddScript { parent: None, description: description.into(), text: text.into() };
+        match ask(&p.worker, add)? {
+            Reply::Added(keys) => Ok(keys[0]),
+            other => Err(format!("{other:?}").into()),
+        }
+    };
+    let fields = Fields {
+        description: "Mine".into(),
+        address: format!("{:X}", p.addr("health_int")),
+        offsets: vec![],
+        kind: ValueKind::Number(Number::Bytes4),
+    };
+    ask(&p.worker, Command::AddEntry { parent: None, fields })?;
+    let plain = "[ENABLE]\nglobalalloc(x,8)\n[DISABLE]\n";
+    let script = user_adds("My script", plain)?;
+    let on = |key: Key| match ask(&p.worker, Command::Script { key }) {
+        Ok(Reply::Script(info)) => info.on,
+        _ => false,
+    };
+
+    // It reads the entries of the user, and can neither change nor turn on nor watch them.
+    let tries = p.add(&with_lua(
+        "local list = getAddressList()\n\
+         local mine, script = list.getMemoryRecordByDescription('Mine'), list.getMemoryRecordByDescription('My script')\n\
+         print('value', mine.Value)\n\
+         print(pcall(function() mine.Description = 'x' end))\n\
+         print(pcall(function() mine.Address = '10' end))\n\
+         print(pcall(function() mine.OnActivate = print end))\n\
+         print(pcall(function() script.Script = '' end))\n\
+         print(pcall(function() script.destroy() end))\n\
+         mine.Active = true script.Active = true print('active', mine.Active, script.Active)\n\
+         own = list.createMemoryRecord() own.Description = 'From Lua' own.Address = mine.Address own.Active = true\n\
+         print('own', own.Active)",
+        "",
+    ))?;
+    run(&tries)??;
+    let said = p.output(&tries)?;
+    ensure!(said.contains("value 100") && said.contains("active false false") && said.contains("own true"), "{said}");
+    ensure!(said.matches("false").count() >= 7 && said.matches("belongs to the user").count() >= 5, "{said}");
+    ensure!(!on(script) && p.lua()?.of_agent.as_deref() == Some("Lua of the agent"), "{:?}", p.lua()?);
+    // While it runs, the table stays as it is, and there is no other of its kind.
+    let e = p.without_an_answer("add_group", json!({"description": "x"}))?;
+    ensure!(e.contains("your Lua is running"), "{e}");
+    // The user still turns their own things on, and it has no part in that.
+    ask(&p.worker, Command::AllowScript { key: script, text: plain.into(), remember: false })?;
+    ask(&p.worker, Command::EnableScript { key: script })?;
+    ensure!(on(script) && p.lua()?.state == LuaState::Running, "{:?}", p.lua()?);
+    off(&tries)?;
+    ensure!(on(script) && p.lua_is_off(), "the script of the user is off");
+    let refused = p.without_an_answer("rename_entry", json!({"entry": script.number(), "description": "x"}))?;
+    ensure!(refused.contains("belongs to the user"), "{refused}");
+
+    // Mistakes come back to the agent: one that is known before, in the first run, and later in a timer.
+    let missing = p.agent.get("check_script", json!({"text": with_lua("local f = io.open('x')", "")}))?;
+    ensure!(missing["problems"][0]["line"] == 4, "{missing}");
+    let bad = p.agent.get("add_script", json!({"text": with_lua("createForm()", ""), "description": "x"}))?;
+    let e = p.without_an_answer("toggle_script", json!({"entry": bad["entry"], "on": true}))?;
+    ensure!(e.contains("createForm"), "{e}");
+    let site = "[ENABLE]\naobscanmodule(hit,$process,8B 01 29 D0 89 01)\nhit+2:\n  nop 2\n{$lua}\n\
+                if syntaxcheck then return end\nprint('before') createTimer().OnTimer = print local x = nil + 1\n\
+                {$asm}\n[DISABLE]\n";
+    let fails = p.add(site)?;
+    let e = run(&fails)?.err().ok_or("it did not fail")?;
+    ensure!(e.contains("before") && e.contains("line 7") && e.contains("untrusted"), "{e}");
+    ensure!(p.lua_is_off(), "Lua goes on after a script that failed");
+    code_unchanged(&p.rig, &before)?;
+    let later = p.add(&with_lua(
+        "count = 0 local t = createTimer() t.Interval = 20 t.OnTimer = function() count = count + 1 print('tick') \
+         if count == 3 then error('too much') end end",
+        "",
+    ))?;
+    run(&later)??;
+    p.says(&later, "too much")?;
+    ensure!(p.output(&later)?.contains("tick"), "{}", p.output(&later)?);
+    // The user stops it, and so its entry is off as well.
+    ask(&p.worker, Command::StopLua)?;
+    let shown = p.agent.get("show_script", json!({"entry": later}))?;
+    ensure!(shown["lua"]["runs"] == false && shown.get("on").is_none(), "{shown}");
+    // So is one that is busy, and one that ends itself.
+    let busy = p.add(&with_lua("createTimer().OnTimer = function() print('busy') while true do end end", ""))?;
+    run(&busy)??;
+    p.says(&busy, "busy")?;
+    off(&busy)?;
+    ensure!(p.lua_is_off(), "a busy one goes on");
+    let ends = p.add(&with_lua("createTimer(50, function() closeCE() end)", ""))?;
+    run(&ends)??;
+    wait_until("the end of the script", || p.lua_is_off())?;
+    let deleted = p.add(&with_lua("createTimer().OnTimer = print", ""))?;
+    run(&deleted)??;
+    let key = Key::from_number(u32::try_from(deleted.as_u64().ok_or("no entry")?)?);
+    ask(&p.worker, Command::RemoveEntry { key })?;
+    ensure!(p.lua_is_off(), "Lua goes on without its entry");
+
+    // Lua of the user: the agent neither stops it nor runs beside it, and does not read what it says.
+    let of_user = user_adds("Lua of the user", &with_lua("print('private')", ""))?;
+    let question = match ask(&p.worker, Command::LuaQuestion)? {
+        Reply::Question(question) => *question,
+        other => return Err(format!("{other:?}").into()),
+    };
+    let marked: Vec<_> = question.scripts.iter().filter(|s| !s.by_agent).map(|s| s.entry).collect();
+    ensure!(marked == [Some(of_user)] && question.scripts.len() > 3, "{:?}", question.scripts);
+    ask(&p.worker, Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false })?;
+    ask(&p.worker, Command::EnableScript { key: of_user })?;
+    for wish in [json!({"entry": tries, "on": true}), json!({"entry": of_user.number(), "on": false})] {
+        let e = p.without_an_answer("toggle_script", wish)?;
+        ensure!(e.contains("of the user"), "{e}");
+    }
+    let status = p.agent.get("status", json!({}))?;
+    ensure!(status["lua_runs"].as_str().is_some_and(|l| l.contains("user")), "{status}");
+    ensure!(on(of_user) && p.lua()?.state == LuaState::Running && p.lua()?.of_agent.is_none(), "{:?}", p.lua()?);
+    let shown = p.agent.get("show_script", json!({"entry": of_user.number()}))?;
+    ensure!(!shown.to_string().contains("\"output\""), "{shown}");
+    ask(&p.worker, Command::StopLua)?;
+
+    // The other way round, the user comes first.
+    run(&later)??;
+    ask(&p.worker, Command::EnableScript { key: of_user }).map_err(|e| match e {
+        // The agent has not touched the table since, so the consent of the user still counts.
+        Error::LuaNotAllowed => Failed::from("the consent of the user is gone"),
+        e => e.into(),
+    })?;
+    ensure!(p.lua()?.of_agent.is_none() && p.lua()?.state == LuaState::Running, "{:?}", p.lua()?);
+    ask(&p.worker, Command::StopLua)?;
+    code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}
+
+/// What the user has agreed to was about this game. It outlasts the agent, which is not needed for it any more.
+pub fn lua_ends_with_the_game(kind: Kind) -> Outcome {
+    let via = for_the_helper(kind);
+    let mut p = Player::start(kind, via, &[])?;
+    let text = with_lua("local t = createTimer() t.Interval = 20 t.OnTimer = function() print('tick') end", "");
+    let entry = p.add(&text)?;
+    let on = json!({"entry": entry, "on": true});
+    // The game ends while the question is open.
+    let pid = p.rig.pid;
+    let queue = p.worker.sender();
+    let user = thread::spawn(move || {
+        loop {
+            let (to, info) = channel();
+            queue.send(Origin::User, Command::AgentInfo, move |reply| drop(to.send(reply)));
+            if let Ok(Ok(Reply::Agents(AgentInfo { question: Some(question), .. }))) = info.recv() {
+                // SAFETY: we started the process.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+                sleep(Duration::from_millis(100));
+                let allow = Command::AnswerAgent { id: question.id, allow: true, reason: String::new() };
+                queue.send(Origin::User, allow, |_| {});
+                return;
+            }
+            sleep(Duration::from_millis(5));
+        }
+    });
+    let e = p.without_an_answer("toggle_script", on.clone())?;
+    user.join().map_err(|_| "the user has panicked")?;
+    ensure!(e.contains("has ended") && p.lua_is_off(), "{e}");
+
+    p.restart(kind, via, &[])?;
+    p.change("toggle_script", on.clone(), true, |_| true)??;
+    p.says(&entry, "tick")?;
+    // The agent leaves, and the script stays as the user has allowed it.
+    ask(&p.worker, Command::AllowAgents { on: false })?;
+    sleep(Duration::from_millis(100));
+    ensure!(p.lua()?.state == LuaState::Running, "it ended with the agent");
+    ask(&p.worker, Command::AllowAgents { on: true })?;
+    wait_until("the agent is back", || p.agent.call("status", json!({})).is_ok_and(|status| status.is_ok()))?;
+    // Another game is opened, and the one before is over.
+    p.restart(kind, via, &[])?;
+    ensure!(p.lua_is_off(), "it goes on in the next game");
+    ensure!(p.output(&entry)?.contains("was stopped, because"), "{}", p.output(&entry)?);
     runs(&p.rig)
 }

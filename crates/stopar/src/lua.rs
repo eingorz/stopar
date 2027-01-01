@@ -4,6 +4,7 @@
 use crate::{
     dialogs::Modal,
     keys::{Combination, Grabber, Held, Reach},
+    memory::count,
     picker::dialog_foot,
     script::{MAX_COLORED, color, numbered},
     table::file_name,
@@ -193,6 +194,136 @@ impl LuaPane {
         });
         SharedKeyboard(Some(Arc::new(held)))
     }
+}
+
+/// The left side of a question about Lua: all that the scripts may do, and how high the question is for so many lines of
+/// text in so much room.
+pub fn uses_side(uses: &LuaUses, lines: usize, room: f32) -> (Div, f32) {
+    let small = |text: &'static str| div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text);
+    let names = |names: &[String], all: bool| {
+        const SHOWN: usize = 6;
+        let shown = if all { names.len() } else { SHOWN };
+        let mut text = names.iter().take(shown).cloned().collect::<Vec<_>>().join(", ");
+        if names.len() > shown {
+            text.push_str(&format!(" and {} more", names.len() - shown));
+        }
+        div().font_family(MONO).text_size(px(12.)).text_color(rgb(TEXT_3)).child(text)
+    };
+    let missing = |blocked: bool| -> Vec<String> {
+        let of = uses.missing.iter().filter(|(_, why, _)| why.is_blocked() == blocked);
+        of.map(|(name, ..)| name.clone()).collect()
+    };
+    let (blocked, unsupported) = (missing(true), missing(false));
+    let possible = possible(uses);
+    let shown_uses = uses_shown(uses);
+    // Each of them has to be in sight, because a script gets only those.
+    let title_of_keys = title(Ability::KeyState);
+    // Long lists of names take two lines.
+    let of_use = |(_, names): &(_, Vec<String>)| 29. + 18. * (names.join(", ").len() as f32 / 34.).ceil();
+    let list_height = 50.
+        + shown_uses.iter().map(of_use).sum::<f32>()
+        + if possible.is_empty() { 0. } else { 55. + 22. * possible.len() as f32 }
+        + if unsupported.is_empty() { 0. } else { 58. };
+    let blocked_height = if blocked.is_empty() { 60. } else { 80. };
+    let wanted = (lines as f32 * 19. + 60.).max(list_height + blocked_height).max(230.);
+    let height = room.clamp(140., 560.).min(wanted);
+    let is_cut = list_height + blocked_height > height;
+    let list = column()
+        .id("lua-uses")
+        .flex_1()
+        .min_h_0()
+        .p(px(12.))
+        .gap(px(10.))
+        .overflow_y_scroll()
+        .child(
+            row()
+                .child(small("What the scripts use"))
+                .child(space())
+                // The user must not miss that there is more.
+                .when(is_cut, |this| {
+                    let all = shown_uses.len() + possible.len();
+                    let text = format!("scroll to see all {all}");
+                    this.child(div().text_size(px(12.)).text_color(rgb(CHANGED)).child(text))
+                }),
+        )
+        .children(
+            uses_shown(uses)
+                .iter()
+                .map(|(title, all)| column().gap(px(1.)).child(*title).child(names(all, *title == title_of_keys))),
+        )
+        .when(uses_shown(uses).is_empty() && possible.is_empty(), |this| {
+            this.child(div().text_color(rgb(TEXT_2)).child("Nothing in the game"))
+        })
+        .when(!possible.is_empty(), |this| {
+            this.child(
+                column()
+                    .gap(px(4.))
+                    .child(small("Also possible"))
+                    .children(possible.iter().map(|title| div().text_color(rgb(CHANGED)).child(*title)))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(TEXT_3))
+                            .child(format!("Hidden by {}", uses.hidden.join(", "))),
+                    ),
+            )
+        })
+        .when(!unsupported.is_empty(), |this| {
+            this.child(
+                column()
+                    .gap(px(4.))
+                    .child(small("Not supported, a script stops there"))
+                    .child(names(&unsupported, false)),
+            )
+        });
+    // Always in sight, however long the list above is.
+    let below = column()
+        .flex_shrink_0()
+        .gap(px(3.))
+        .px(px(12.))
+        .py(px(10.))
+        .border_t_1()
+        .border_color(rgb(LINE))
+        .child(small("Blocked"))
+        .child(div().text_color(rgb(TEXT_2)).child("Files, network and system commands"))
+        .when(!blocked.is_empty(), |this| this.child(names(&blocked, false)));
+    let left =
+        column().w(px(300.)).flex_shrink_0().min_h_0().border_r_1().border_color(rgb(LINE)).child(list).child(below);
+    (left, height)
+}
+
+const WITH_CODE: &str =
+    "Code added to the game is not blocked. It can do anything your account can, so run only tables you trust.";
+
+/// The question about a script of an agent with Lua: what it may do, its whole text, and the warning.
+pub fn agent_lua_parts(uses: &LuaUses, text: &str, scroll: &UniformListScrollHandle, room: f32) -> Div {
+    let lines = text.matches('\n').count() + 1;
+    let (left, height) = uses_side(uses, lines, room);
+    let small = |text: String| div().text_size(px(12.)).text_color(rgb(TEXT_3)).child(text);
+    let head = row()
+        .child(small("Text of the script".into()).text_color(rgb(TEXT_2)))
+        .child(space())
+        .child(small(count(lines, "line")));
+    let code = numbered("agent-lua-code", text, colors(text, true), scroll);
+    let right =
+        column().flex_1().min_w_0().p(px(12.)).gap(px(8.)).child(head).child(div().flex_1().min_h_0().child(code));
+    let warning = if uses.may(Ability::Code) {
+        "An agent has written this. Code added to the game is not blocked, and can do anything your account can. The rest \
+         of the script can do only what is on the left."
+    } else {
+        "An agent has written this. It can do only what is on the left, but the game may crash."
+    };
+    column().child(div().flex().h(px(height)).child(left).child(right)).child(
+        row()
+            .items_start()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(CHANGED)))
+            .child(div().flex_1().min_w_0().child(warning)),
+    )
 }
 
 /// An item of the script's menu as one line, with the items it lies in.
@@ -508,7 +639,11 @@ impl Main {
             return Vec::new();
         }
         let has_output = !self.lua.info.lines.is_empty() || !self.lua.info.keys.is_empty();
-        let text = if runs { "Lua running" } else { "Lua is off" };
+        let text = match () {
+            () if self.lua.info.of_agent.is_some() => "Lua of an agent running",
+            () if runs => "Lua running",
+            () => "Lua is off",
+        };
         let state = div()
             .id("lua-state")
             .flex_shrink_0()
@@ -586,13 +721,17 @@ impl Main {
         .track_scroll(&self.lua.scroll)
         .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
         .size_full();
+        let title = match &info.of_agent {
+            Some(name) => format!("Output of “{}”, from an agent", crate::agents::shortened(name, 40)),
+            None => "Lua output".into(),
+        };
         let head = row()
             .flex_shrink_0()
             .h(px(26.))
             .pl(px(12.))
             .pr(px(6.))
             .gap(px(8.))
-            .child(div().flex_shrink_0().text_size(px(12.)).text_color(rgb(TEXT_2)).child("Lua output"))
+            .child(div().flex_shrink_0().text_size(px(12.)).text_color(rgb(TEXT_2)).child(title))
             .child(line(keys.unwrap_or_default()).flex_1().text_size(px(12.)).text_color(rgb(TEXT_3)))
             .child(Button::new("clear-lua", "Clear").ghost().small().tab(tab).enabled(!info.lines.is_empty()).build(
                 cx.listener(|this, _, window, cx| {
@@ -656,7 +795,8 @@ impl Main {
         };
         let more = self.lua.info.messages.len() - 1;
         let can_agree = message.open.is_none() || self.was_read(message.id, window, cx);
-        let table = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name).unwrap_or_default();
+        let of_table = || self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name).unwrap_or_default();
+        let from = if self.lua.info.of_agent.is_some() { "from an agent".into() } else { of_table() };
         let tab = self.tab();
         let buttons: Vec<(u8, &str)> = match message.open {
             Some(_) => vec![(0, "Open the game"), (1, "Do not open")],
@@ -674,7 +814,7 @@ impl Main {
             .child(icon("code-xml").text_color(rgb(CHANGED)))
             .child(div().flex_shrink_0().child("Script window"))
             .child(space())
-            .child(mono(table).text_color(rgb(TEXT_3)))
+            .child(mono(from).text_color(rgb(TEXT_3)))
             .child(
                 div()
                     .id("close-script-window")
@@ -794,7 +934,11 @@ impl Main {
                 .border_1()
                 .border_color(rgb(LINE_STRONG))
                 .rounded(px(6.))
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("A script of the table wants to open a web page"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(if self.lua.info.of_agent.is_some() {
+                    "A script of an agent wants to open a web page"
+                } else {
+                    "A script of the table wants to open a web page"
+                }))
                 .child(address)
                 .child(div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(
                     "It opens in your browser, outside of Stopar. If you refuse, this script will not ask again.",
@@ -824,104 +968,9 @@ impl Main {
         let Some(Modal::Lua(consent)) = &self.modal else { return div() };
         let (question, uses) = (&consent.question, &consent.question.uses);
         let file = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name);
-        let small = |text: &'static str| div().text_size(px(12.)).text_color(rgb(TEXT_2)).child(text);
-        let names = |names: &[String], all: bool| {
-            const SHOWN: usize = 6;
-            let shown = if all { names.len() } else { SHOWN };
-            let mut text = names.iter().take(shown).cloned().collect::<Vec<_>>().join(", ");
-            if names.len() > shown {
-                text.push_str(&format!(" and {} more", names.len() - shown));
-            }
-            div().font_family(MONO).text_size(px(12.)).text_color(rgb(TEXT_3)).child(text)
-        };
-        let missing = |blocked: bool| -> Vec<String> {
-            let of = uses.missing.iter().filter(|(_, why, _)| why.is_blocked() == blocked);
-            of.map(|(name, ..)| name.clone()).collect()
-        };
-        let (blocked, unsupported) = (missing(true), missing(false));
-        let possible = possible(uses);
-        let shown_uses = uses_shown(uses);
-        // Each of them has to be in sight, because a script gets only those.
-        let title_of_keys = title(Ability::KeyState);
-        // Long lists of names take two lines.
-        let of_use = |(_, names): &(_, Vec<String>)| 29. + 18. * (names.join(", ").len() as f32 / 34.).ceil();
-        let list_height = 50.
-            + shown_uses.iter().map(of_use).sum::<f32>()
-            + if possible.is_empty() { 0. } else { 55. + 22. * possible.len() as f32 }
-            + if unsupported.is_empty() { 0. } else { 58. };
-        let blocked_height = if blocked.is_empty() { 60. } else { 80. };
         let lines = question.scripts.iter().map(|s| s.text.matches('\n').count() + 1).max().unwrap_or(1);
-        let wanted = (lines as f32 * 19. + 60.).max(list_height + blocked_height).max(230.);
         // Around it are the title bar, and the head and the foot of the dialog.
-        let height = (f32::from(window.viewport_size().height) - 300.).clamp(140., 560.).min(wanted);
-        let is_cut = list_height + blocked_height > height;
-        let list = column()
-            .id("lua-uses")
-            .flex_1()
-            .min_h_0()
-            .p(px(12.))
-            .gap(px(10.))
-            .overflow_y_scroll()
-            .child(
-                row()
-                    .child(small("What the scripts use"))
-                    .child(space())
-                    // The user must not miss that there is more.
-                    .when(is_cut, |this| {
-                        let all = shown_uses.len() + possible.len();
-                        let text = format!("scroll to see all {all}");
-                        this.child(div().text_size(px(12.)).text_color(rgb(CHANGED)).child(text))
-                    }),
-            )
-            .children(
-                uses_shown(uses)
-                    .iter()
-                    .map(|(title, all)| column().gap(px(1.)).child(*title).child(names(all, *title == title_of_keys))),
-            )
-            .when(uses_shown(uses).is_empty() && possible.is_empty(), |this| {
-                this.child(div().text_color(rgb(TEXT_2)).child("Nothing in the game"))
-            })
-            .when(!possible.is_empty(), |this| {
-                this.child(
-                    column()
-                        .gap(px(4.))
-                        .child(small("Also possible"))
-                        .children(possible.iter().map(|title| div().text_color(rgb(CHANGED)).child(*title)))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(TEXT_3))
-                                .child(format!("Hidden by {}", uses.hidden.join(", "))),
-                        ),
-                )
-            })
-            .when(!unsupported.is_empty(), |this| {
-                this.child(
-                    column()
-                        .gap(px(4.))
-                        .child(small("Not supported, a script stops there"))
-                        .child(names(&unsupported, false)),
-                )
-            });
-        // Always in sight, however long the list above is.
-        let below = column()
-            .flex_shrink_0()
-            .gap(px(3.))
-            .px(px(12.))
-            .py(px(10.))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .child(small("Blocked"))
-            .child(div().text_color(rgb(TEXT_2)).child("Files, network and system commands"))
-            .when(!blocked.is_empty(), |this| this.child(names(&blocked, false)));
-        let left = column()
-            .w(px(300.))
-            .flex_shrink_0()
-            .min_h_0()
-            .border_r_1()
-            .border_color(rgb(LINE))
-            .child(list)
-            .child(below);
+        let (left, height) = uses_side(uses, lines, f32::from(window.viewport_size().height) - 300.);
         let count = question.scripts.len();
         let shown = consent.shown.min(count.saturating_sub(1));
         let Some(script) = question.scripts.get(shown) else { return div() };
@@ -944,7 +993,11 @@ impl Main {
                     ))
                 })
         };
-        let name = if script.entry.is_none() { "Table script".to_owned() } else { format!("“{}”", script.name) };
+        let name = match script.entry {
+            None => "Table script".to_owned(),
+            Some(_) if script.by_agent => format!("“{}”, from an agent", script.name),
+            Some(_) => format!("“{}”", script.name),
+        };
         let head = row().gap(px(6.)).child(line(name).text_size(px(12.)).text_color(rgb(TEXT_2))).child(space()).when(
             count > 1,
             |this| {
@@ -963,7 +1016,7 @@ impl Main {
         let right =
             column().flex_1().min_w_0().p(px(12.)).gap(px(8.)).child(head).child(div().flex_1().min_h_0().child(code));
         let warning = if uses.may(Ability::Code) {
-            "Code added to the game is not blocked. It can do anything your account can, so run only tables you trust."
+            WITH_CODE
         } else {
             "The scripts work with the game, so it may crash. Run only tables you trust."
         };

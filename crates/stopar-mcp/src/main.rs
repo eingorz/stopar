@@ -58,7 +58,8 @@ was used, yours is a copy: release it and try the next. Keep the right one with 
 **Then the script:** release the value, `find_access` with `writes` while they use it, `create_script` at that \
 instruction, change a copy of the text (leave out the `sub`, multiply the `add`), `check_script`, `add_script`, \
 `toggle_script`. Find the place with `aobscanmodule`, never with a fixed address, and put the original bytes back in \
-[DISABLE]. They try it in the game, then save the table with Ctrl S. If they only want to freeze, do that and offer the \
+[DISABLE]. For keys, timers and several values at once, put Lua between {$lua} and {$asm}; each time, Stopar shows all of it \
+and asks. They try it in the game, then save the table with Ctrl S. If they only want to freeze, do that and offer the \
 script once.\n\
 Tools that change the game ask the user and wait up to two minutes. Change only what you have told them before. Values \
 can be allowed above the game; scripts, bytes, code and the speed only in the window of Stopar, so say that they have to \
@@ -229,6 +230,7 @@ mod tests {
             "Ctrl S",
         ];
         assert!(way.map(at).is_sorted(), "the way to a script that lasts");
+        at("{$lua}");
         assert!(INSTRUCTIONS.len() < 4096, "Claude Code cuts the rest: {}", INSTRUCTIONS.len());
         let tools = Tool::definitions();
         let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap().description;

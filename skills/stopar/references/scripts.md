@@ -17,7 +17,7 @@ For keys, timers and several values at once, see [lua.md](lua.md).
 1. `find_access` with `writes` on the right address, and the player changes the value. Release it first if it is frozen,
    or nobody will see whether the script works.
 2. Choose the instruction that does what should change: `sub` or `dec` for a loss, `add` for a gain, often a `mov` right
-   after one of them. The answer has the registers at that moment, and `object` says which one holds the address.
+   after one of them. Some games do all in one, such as `dec dword [game.exe+3000]`. The answer has the registers at that moment, and `object` says which one holds the address.
    `disassemble` with `before: 10` shows what computes the value.
 3. `create_script` at that instruction. It makes a script with everything around your change: a pattern that finds the code
    again, memory, the jump there and back, and the original bytes for `[DISABLE]`. So far, it changes nothing in the game.

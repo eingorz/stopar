@@ -9,6 +9,8 @@
 - A strip above the game shows what the agent wants, how the search goes, and what the agent says. `Delete` opens a line to
   write to it and questions about values, which `Enter` allows and `Esc` refuses. While you write, the game gets no key.
   Questions about scripts, bytes, code and the speed are only in the window
+- Agents can write Lua for keys, timers and several values at once. It runs only after a question in the window that shows
+  the whole text and all it may do, each time, in the sandbox and apart from your own Lua
 - You can let one agent change and freeze values by itself. That ends when you take it back, when the agent leaves and
   when the game ends
 - A number you write to the agent in the middle of a search is used in that search

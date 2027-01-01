@@ -141,11 +141,12 @@ tools! {
     "add_address" AddAddress(AddAddress) Shares "Adds an address or a pointer to the address table.";
     "add_group" AddGroup(AddGroup) Shares "Adds a group to the address table.";
     "rename_entry" RenameEntry(RenameEntry) Shares "Changes the description of an entry that you have added.";
-    "show_script" ShowScript(ShowScript) Reads "Text of an Auto Assembler script from the table, up to 200 lines at once.";
+    "show_script" ShowScript(ShowScript) Reads "Text of a script from the table, up to 200 lines at once. For your script with Lua also what it has printed and its \
+         errors.";
     "check_script" CheckScript(ScriptText) Reads
-        "Looks for mistakes in an Auto Assembler script. It is not run and nothing changes. `will_not_last` names fixed \
+        "Looks for mistakes in an Auto Assembler script, and for Lua functions that Stopar lacks. It is not run. `will_not_last` names fixed \
          addresses, which are others after a restart.";
-    "add_script" AddScript(AddScript) Shares "Adds an Auto Assembler script to the table. It stays off. Lua is not possible.";
+    "add_script" AddScript(AddScript) Shares "Adds an Auto Assembler script to the table. It stays off. Lua goes between {$lua} and {$asm}.";
     "create_script" CreateScript(CreateScript) Shares
         "Adds a script that replaces the instruction at the address by a jump to its copy, as a start for changes. It \
          stays off, and finds its place again after a restart. The address is that of an instruction, for example from \
@@ -155,7 +156,9 @@ tools! {
     "freeze" Freeze(Freeze) Asks
         "Keeps an entry of the table at a value, or lets it change again. The user is asked first, unless `status` says that you may do it by yourself.";
     "toggle_script" ToggleScript(ToggleScript) Asks
-        "Turns a script of the table on or off. The user sees its whole text and is asked each time.";
+        "Turns a script of the table on or off. The user sees its whole text in the window of Stopar and is asked each time. \
+         Only your own script with Lua can be turned off without a question. One with Lua runs alone, and its output comes \
+         with the answer and later with show_script.";
     "write_bytes" WriteBytes(WriteBytes) Asks
         "Changes bytes, also code, at most 32 of it. The user is asked each time, and can take it back.";
     "set_speed" SetSpeed(SetSpeed) Asks "Sets the speed of time in the game from 0.1 to 10. The user is asked each time.";

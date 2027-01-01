@@ -4,7 +4,7 @@
 
 use super::{Access, AgentQuestion};
 use crate::{
-    Command, Error, Frozen, HistoryEntry, Key, Origin, Reply, ScriptUses, Session, SpeedState,
+    Command, Error, Frozen, HistoryEntry, Key, LuaUses, Origin, Reply, ScriptUses, Session, SpeedState,
     freeze::{self, Holder},
     holds_only_data,
     memory::CodeLine,
@@ -65,6 +65,12 @@ pub enum AgentChange {
         text: String,
         uses: ScriptUses,
     },
+    /// Turning on a script of an agent with Lua. What is in `uses` is all that Stopar lets it do.
+    Lua {
+        name: String,
+        text: String,
+        uses: Box<LuaUses>,
+    },
     Bytes {
         addr: u64,
         place: Option<String>,
@@ -124,6 +130,11 @@ enum Act {
         on: bool,
         text: String,
     },
+    Lua {
+        key: Key,
+        text: String,
+        uses: Box<LuaUses>,
+    },
     Speed(f64),
     SpeedOff,
 }
@@ -142,6 +153,10 @@ pub(super) enum Goal {
     Script {
         key: Key,
         on: bool,
+        text: String,
+    },
+    /// The same text in another entry is the same.
+    Lua {
         text: String,
     },
     Speed(f64),
@@ -191,6 +206,7 @@ impl Act {
             Act::Write { addr, new, .. } | Act::Freeze { addr, kept: new, .. } => Goal::Bytes { addr, new },
             Act::Release { key } => Goal::Release { key },
             Act::Script { key, on, text } => Goal::Script { key, on, text },
+            Act::Lua { text, .. } => Goal::Lua { text },
             Act::Speed(speed) => Goal::Speed(speed),
             Act::SpeedOff => Goal::SpeedOff,
         }
@@ -237,7 +253,9 @@ impl Question {
     pub fn show(&self, names: &HashSet<Key>) -> AgentQuestion {
         let key = match (&self.wish, &self.plan.act) {
             (Wish::Value(wish), _) => wish.entry.map(Key::from_number),
-            (_, Act::Freeze { key, .. } | Act::Release { key } | Act::Script { key, .. }) => Some(*key),
+            (_, Act::Freeze { key, .. } | Act::Release { key } | Act::Script { key, .. } | Act::Lua { key, .. }) => {
+                Some(*key)
+            }
             _ => None,
         };
         AgentQuestion {
@@ -424,17 +442,42 @@ impl Session {
             text = enabled.source.clone();
         }
         let command = if on { Command::EnableScript { key } } else { Command::DisableScript { key } };
-        if stopar_table::contains_lua(&text) || self.needs_lua(&command) {
+        let has_lua = stopar_table::contains_lua(&text);
+        let name = self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default();
+        if has_lua && on && self.agents.is_author(key) {
+            return self.plan_lua(key, name, text);
+        }
+        if has_lua || self.needs_lua(&command) {
             return Err(with_lua());
         }
         let problems = self.script_problems(&text);
         if on && !problems.is_empty() {
             return Err(Error::Script(problems));
         }
-        let name = self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default();
         let uses = stopar_asm::Script::parse(&text).map(|s| s.uses()).unwrap_or_default();
         let change = AgentChange::Script { name, on, text: text.clone(), uses };
         Ok(Planned::Plan(Box::new(Plan { change, act: Act::Script { key, on, text } })))
+    }
+
+    fn plan_lua(&mut self, key: Key, name: String, text: String) -> Result<Planned, Error> {
+        if self.lua.is_running() {
+            let why = if self.lua.of_agent().is_some() {
+                "other Lua of an agent is running, and only one can at a time. Turn that off first, or write one script \
+                 that does both"
+            } else {
+                "Lua of the user is running, and yours never runs beside it. Ask them whether they want to stop it"
+            };
+            return Err(Error::Agent(why.into()));
+        }
+        // The user may have changed the text in the table since it was added.
+        super::tools::check_text(&text)?;
+        let problems = self.lua_problems(&text);
+        if !problems.is_empty() {
+            return Err(Error::Script(problems));
+        }
+        let uses = Box::new(self.uses_of_agent(key, &name, &text));
+        let change = AgentChange::Lua { name, text: text.clone(), uses: uses.clone() };
+        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Lua { key, text, uses } })))
     }
 
     fn plan_bytes(&mut self, wish: &WriteBytes) -> Result<Plan, Error> {
@@ -471,6 +514,16 @@ impl Session {
             let _ = answer.send(outcome);
             0
         };
+        // Lua of an agent may be stopped by agents at any time. It puts back what it has changed.
+        if let Wish::Script(ToggleScript { entry, on: false }) = &wish
+            && let key = Key::from_number(*entry)
+            && self.lua.of_agent() == Some(key)
+        {
+            if let Err(e) = self.toggle_lua(client, key, None, answer.clone()) {
+                return end(Outcome::Failed(super::tools::tell(&e)));
+            }
+            return 0;
+        }
         if self.agents.question.is_some() {
             let text = "The user is still deciding about another change. Wait for the answer to that one first.";
             return end(Outcome::Failed(text.into()));
@@ -613,9 +666,15 @@ impl Session {
             }
         };
         self.agents.in_a_row.0 = 0;
-        if let Act::Script { key, on, text } = act {
-            return self.toggle_for_agent(question.client, key, on, &text, question.answer);
-        }
+        let act = match act {
+            Act::Script { key, on, text } => {
+                return self.toggle_for_agent(question.client, key, on, &text, question.answer);
+            }
+            Act::Lua { key, text, uses } => {
+                return self.toggle_lua(question.client, key, Some((text, *uses)), question.answer);
+            }
+            act => act,
+        };
         let result = self.act(question.client, act, Holder::AgentAsked);
         let outcome = match &result {
             Ok(value) => Outcome::Done(value.clone()),
@@ -721,9 +780,46 @@ impl Session {
                 let note = "Time returns to the real one step by step, then the original code comes back.";
                 return Ok(json!({ "done": true, "note": note }));
             }
-            Act::Script { .. } => return Err(Error::Internal),
+            Act::Script { .. } | Act::Lua { .. } => return Err(Error::Internal),
         }
         Ok(json!({ "done": true }))
+    }
+
+    /// Lua runs in a process of its own. Its end comes back here, with what it has said.
+    fn toggle_lua(
+        &mut self,
+        client: u32,
+        key: Key,
+        agreed: Option<(String, LuaUses)>,
+        answer: Sender<Outcome>,
+    ) -> Result<(), Error> {
+        let queue = self.agents.queue.clone().ok_or(Error::Internal)?;
+        let access = Access { run: self.agents.run, client: Some(client) };
+        let asked = agreed.is_some();
+        let tell = move |result: Result<Reply, Error>| {
+            let work = move |session: &mut Session| {
+                let lua = super::tools::lua_said(session, key);
+                let outcome = match result {
+                    Ok(reply) => {
+                        let notes = if let Reply::Disabled(notes) = reply { notes } else { Vec::new() };
+                        let notes: Vec<Value> =
+                            notes.iter().take(20).map(|n| super::tools::untrusted(n, 200)).collect();
+                        Outcome::Done(json!({ "done": true, "notes": notes, "lua": lua }))
+                    }
+                    Err(e) => {
+                        let error = super::tools::untrusted(&e.to_string(), 400);
+                        Outcome::Failed(json!({ "error": error, "lua": lua }).to_string())
+                    }
+                };
+                if asked {
+                    session.agents.note(&outcome);
+                }
+                let _ = answer.send(outcome);
+            };
+            let _ = queue.send(Message::Agent(access, Box::new(work)));
+        };
+        self.toggle_lua_of_agent(key, agreed, Box::new(tell));
+        Ok(())
     }
 
     /// Looking for patterns takes long, so it happens on another thread, as when the user does it.
@@ -786,6 +882,6 @@ impl super::Agents {
 
 fn with_lua() -> Error {
     Error::Agent(
-        "this is tied to Lua of the table, which only the user can turn on. Ask them to do it in Stopar".into(),
+        "this is tied to Lua of the user, which only they can turn on and off. Ask them to do it in Stopar".into(),
     )
 }

@@ -38,7 +38,7 @@ pub fn missing() -> Option<String> {
 }
 
 /// Built together with the helper, because all programs of the workspace are.
-fn lua() -> PathBuf {
+pub fn lua() -> PathBuf {
     let path = Path::new(HELPER).with_file_name("stopar-lua");
     assert!(path.is_file(), "{} is missing, build it with cargo build --workspace", path.display());
     path

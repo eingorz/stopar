@@ -50,6 +50,8 @@ pub(crate) enum Request {
         on: bool,
         answer: Answer,
         since: Instant,
+        /// The text of an agent that the user has agreed to just now, for this one time.
+        seen: Option<String>,
     },
     /// The user has answered a message; `None` when they have only closed it.
     Answered {
@@ -85,6 +87,8 @@ pub(crate) struct Setup {
     pub board: Arc<Mutex<Board>>,
     pub queue: Sender<Message>,
     pub keyboard: SharedKeyboard,
+    /// The entry of an agent it runs for.
+    pub agent: Option<Key>,
 }
 
 pub(crate) fn spawn(setup: Setup, answer: Answer) {
@@ -136,6 +140,9 @@ struct Host {
     give_up: Option<Instant>,
     /// Results nobody waits for any more.
     abandoned: HashSet<u32>,
+    /// The entry of an agent that this runs for, and whether that one has turned itself off.
+    agent: Option<Key>,
+    over: bool,
 }
 
 /// For scripts, a failure is a text.
@@ -183,6 +190,8 @@ impl Host {
             running: Vec::new(),
             give_up: None,
             abandoned: HashSet::new(),
+            agent: setup.agent,
+            over: false,
             cancel: setup.switch.cancel.clone(),
         };
         let started = host.lua.send(&ToLua::Start { forms: setup.forms, opened: setup.opened });
@@ -208,14 +217,31 @@ impl Host {
         }
         loop {
             match self.later.pop_front() {
-                Some(Request::Toggle { key, on, answer, .. }) => {
+                Some(Request::Toggle { key, on, answer, seen, .. }) => {
                     self.give_up = (!on).then(|| Instant::now() + BUSY_OFF);
-                    let result = self.toggle(None, Origin::User, key, on)?;
+                    let result = match self.toggle(None, Origin::User, key, on, seen) {
+                        Ok(result) => result,
+                        Err(end) => {
+                            let why = end.clone().map_or(Error::LuaStopped, Error::Lua);
+                            answer(Err(why));
+                            return Err(end);
+                        }
+                    };
                     self.give_up = None;
+                    // Lua of an agent is there for this one entry, so nothing of it stays without that.
+                    let ends = self.agent == Some(key) && (!on || result.is_err());
+                    let stopped = if ends { self.with(Session::stop_lua).err() } else { None };
                     answer(result);
+                    if ends {
+                        return Err(stopped.flatten());
+                    }
                 }
                 Some(_) => {}
                 None => self.step()?,
+            }
+            if self.over {
+                self.with(Session::stop_lua)?;
+                return Err(None);
             }
         }
     }
@@ -535,6 +561,9 @@ impl Host {
             Call::RemoveEntry { entry } => self.simple(Command::RemoveEntry { key: Key::from_number(entry) })?,
             Call::WatchEntry { entry, on, off } => {
                 let key = Key::from_number(entry);
+                if let Err(e) = self.with(move |session| session.lua_may_touch(key))? {
+                    return Ok(Some(Err(failure(&e))));
+                }
                 if !self.running.contains(&Some(entry)) && !self.board().uses.may(Ability::Table) {
                     return Ok(Some(Err(Failure::new(not_shown(Ability::Table)))));
                 }
@@ -555,15 +584,17 @@ impl Host {
             Call::Assemble { text } => {
                 self.texts += 1;
                 let id = self.texts;
-                match self.script(Some(seq), Origin::Lua, Command::RunText { id, text })? {
+                match self.script(Some(seq), Origin::Lua, Command::RunText { id, text }, None)? {
                     Ok(_) => Ok(R::Number(id.into())),
                     Err(e) => Ok(R::Failed(one_line(&e))),
                 }
             }
-            Call::TakeBack { id, text } => match self.script(Some(seq), Origin::Lua, Command::EndText { id, text })? {
-                Ok(_) => Ok(R::Bool(true)),
-                Err(e) => Ok(R::Failed(one_line(&e))),
-            },
+            Call::TakeBack { id, text } => {
+                match self.script(Some(seq), Origin::Lua, Command::EndText { id, text }, None)? {
+                    Ok(_) => Ok(R::Bool(true)),
+                    Err(e) => Ok(R::Failed(one_line(&e))),
+                }
+            }
             Call::CheckAssembly { text, enable } => {
                 match self.expand(Some(seq), &text, enable, true, "autoAssemble", None)? {
                     Ok(_) => Ok(R::Bool(true)),
@@ -625,6 +656,12 @@ impl Host {
         let name = keys::text(key);
         {
             let mut board = self.board();
+            if !board.uses.keys.contains(&key) && board.of_agent.is_some() {
+                return Err(Failure::new(format!(
+                    "isKeyPressed: the question before this script did not show the key {name}. Write the key itself into \
+                     the call, such as isKeyPressed(VK_F6)"
+                )));
+            }
             if !board.uses.keys.contains(&key) {
                 board.other_keys.insert(key);
                 return Err(Failure::new(format!(
@@ -797,7 +834,7 @@ impl Host {
     fn set(&mut self, seq: u32, key: Key, change: Change) -> Result<Result<lua::Reply, Failure>, End> {
         let command = match change {
             Change::Active(on) => {
-                return Ok(match self.toggle(Some(seq), Origin::Lua, key, on)? {
+                return Ok(match self.toggle(Some(seq), Origin::Lua, key, on, None)? {
                     Ok(_) => Ok(lua::Reply::Nothing),
                     Err(e @ (Error::LuaNotShown(_) | Error::LuaStopped)) => Err(failure(&e)),
                     Err(e) => {
@@ -851,7 +888,14 @@ impl Host {
     }
 
     /// Turns an entry on or off and asks scripts that want to know, before and after.
-    fn toggle(&mut self, within: Option<u32>, origin: Origin, key: Key, on: bool) -> Result<Result<Reply, Error>, End> {
+    fn toggle(
+        &mut self,
+        within: Option<u32>,
+        origin: Origin,
+        key: Key,
+        on: bool,
+        seen: Option<String>,
+    ) -> Result<Result<Reply, Error>, End> {
         let entries = self.entries()?;
         let Some(entry) = entries.iter().find(|e| e.key == key) else {
             return Ok(Err(stopar_table::Error::NoEntry.into()));
@@ -891,8 +935,8 @@ impl Host {
             }
         }
         let result = match (is_script, on) {
-            (true, true) => self.script(within, origin, Command::EnableScript { key })?,
-            (true, false) => self.script(within, origin, Command::DisableScript { key })?,
+            (true, true) => self.script(within, origin, Command::EnableScript { key }, seen)?,
+            (true, false) => self.script(within, origin, Command::DisableScript { key }, None)?,
             (false, on) => self.command(origin, Command::Freeze { key, on })?,
         };
         if watched && result.is_ok() {
@@ -901,12 +945,19 @@ impl Host {
                 self.say(LineKind::Error, why.to_string());
             }
         }
+        self.over |= origin == Origin::Lua && self.agent == Some(key) && !on && result.is_ok();
         Ok(result)
     }
 
     /// Turns a script on or off, with its Lua.
-    fn script(&mut self, within: Option<u32>, origin: Origin, command: Command) -> Result<Result<Reply, Error>, End> {
-        let job = self.with(move |session| session.script_job(origin, &command))?;
+    fn script(
+        &mut self,
+        within: Option<u32>,
+        origin: Origin,
+        command: Command,
+        seen: Option<String>,
+    ) -> Result<Result<Reply, Error>, End> {
+        let job = self.with(move |session| session.script_job_seen(origin, &command, seen.as_deref()))?;
         let mut job = match job {
             Ok(Some(job)) => job,
             Ok(None) => return Ok(Ok(Reply::Done)),

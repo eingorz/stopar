@@ -159,11 +159,17 @@ fn title(change: &AgentChange) -> &'static str {
         AgentChange::Release { .. } => "release a frozen value",
         AgentChange::Script { on: true, .. } => "turn on a script",
         AgentChange::Script { .. } => "turn off a script",
+        AgentChange::Lua { .. } => "run a script with Lua",
         AgentChange::Bytes { code: true, .. } => "change code of the game",
         AgentChange::Bytes { .. } => "change bytes",
         AgentChange::Speed { .. } => "change the speed of the game",
         AgentChange::SpeedOff { .. } => "turn off the speed control",
     }
+}
+
+/// Whether the question is mostly the text of a script, whose end has to be in sight.
+fn has_text(change: &AgentChange) -> bool {
+    matches!(change, AgentChange::Script { .. } | AgentChange::Lua { .. })
 }
 
 const CODE: &str = "This is code of the game. A wrong change can crash it, so save the game first. Ctrl Z puts the old \
@@ -181,6 +187,9 @@ pub fn note(change: &AgentChange) -> (bool, &'static str) {
         AgentChange::Release { .. } => (false, "The game can change the value again."),
         AgentChange::Script { .. } => {
             (false, "The original bytes come back, but not what the script has done in the game meanwhile.")
+        }
+        AgentChange::Lua { .. } => {
+            (true, "An agent has written this script. It runs until you turn it off or close Stopar.")
         }
         AgentChange::Speed { adds_code: true, .. } => (true, "Stopar adds a bit of code to the game for this."),
         AgentChange::Speed { .. } => (false, "The speed can be turned off in the title bar."),
@@ -231,7 +240,7 @@ pub fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)>
             out
         }
         AgentChange::Release { name } => vec![entry("Entry", name)],
-        AgentChange::Script { name, .. } => vec![entry("Script", name)],
+        AgentChange::Script { name, .. } | AgentChange::Lua { name, .. } => vec![entry("Script", name)],
         AgentChange::Bytes { addr, place, old, new, was, will_be, .. } => {
             let code = |lines: &[String]| lines.iter().flat_map(|l| wrapped_as_is(&visible(l))).collect::<Vec<_>>();
             let mut out = vec![("New", hex_lines(new), true)];
@@ -288,7 +297,7 @@ impl Main {
     fn can_agree(&mut self, window: &Window, cx: &mut Context<Self>) -> (bool, Option<SharedString>) {
         let Some(Modal::Change(form)) = &self.modal else { return (false, None) };
         let id = form.question.id;
-        let is_script = matches!(form.question.change, AgentChange::Script { .. });
+        let is_script = has_text(&form.question.change);
         let text = form.scroll.0.borrow().base_handle.clone();
         // Not known until it is drawn for the first time.
         let hidden = below(if is_script { &text } else { &form.facts });
@@ -777,7 +786,7 @@ impl Main {
         let Some(Modal::Change(form)) = &self.modal else { return div() };
         let AgentQuestion { change, again, left, .. } = &form.question;
         let height = f32::from(window.viewport_size().height);
-        let is_script = matches!(change, AgentChange::Script { .. });
+        let is_script = has_text(change);
         let rows = facts(&form.question).into_iter().map(|(label, lines, new)| {
             div()
                 .flex()
@@ -811,9 +820,14 @@ impl Main {
                 let parts = script_parts(uses, &visible(text), &form.scroll, height - 400., *on);
                 Some(div().border_t_1().border_color(rgb(LINE)).child(parts))
             }
+            AgentChange::Lua { text, uses, .. } => {
+                let parts = crate::lua::agent_lua_parts(uses, &visible(text), &form.scroll, height - 400.);
+                Some(div().border_t_1().border_color(rgb(LINE)).child(parts))
+            }
             _ => None,
         };
-        let note = (!matches!(change, AgentChange::Script { on: true, .. })).then(|| {
+        let has_warning = matches!(change, AgentChange::Script { on: true, .. } | AgentChange::Lua { .. });
+        let note = (!has_warning).then(|| {
             let (warning, text) = note(change);
             row()
                 .items_start()

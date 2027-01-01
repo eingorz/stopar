@@ -1115,6 +1115,7 @@ impl Session {
         self.agents.settle(&mut self.scan);
         if self.target.as_ref().is_some_and(|t| !t.memory.is_alive()) {
             self.agents.game_ended();
+            self.end_lua_of_agent("the game has ended");
         }
         if self.speed.as_ref().is_some_and(Speed::has_returned)
             && let Err(e) = self.restore_time()
@@ -1183,6 +1184,7 @@ impl Session {
             }
         }
         if origin == Origin::Lua {
+            self.check_lua_of_agent(&command)?;
             match self.effect_for(origin, &command) {
                 Effect::Elevate | Effect::File => return Err(Error::UserOnly),
                 Effect::Inject if !self.lua_may(&command) => return Err(Error::UserOnly),
@@ -1209,9 +1211,11 @@ impl Session {
         {
             self.agents.named(origin, *key);
         }
+        // What Lua of an agent adds belongs to agents as well.
+        let author = if origin == Origin::Lua && self.lua.of_agent().is_some() { Origin::Agent } else { origin };
         let result = self.run(origin, command);
         if let Ok(Reply::Added(keys)) = &result {
-            keys.iter().for_each(|key| self.agents.wrote(origin, *key));
+            keys.iter().for_each(|key| self.agents.wrote(author, *key));
         }
         result
     }
@@ -1762,6 +1766,7 @@ impl Session {
         let bits = modules::target_bits(&memory, &maps)?;
         let details = Process::read(memory.pid()).as_ref().and_then(Details::of);
         let details = Arc::new(details.ok_or(stopar_target::Error::Gone)?);
+        self.end_lua_of_agent("another game is opened");
         self.agents.game_changed();
         self.watches.clear();
         self.history.clear();
@@ -2016,6 +2021,14 @@ impl Session {
         Script::parse(text).and_then(check).err().unwrap_or_default()
     }
 
+    /// The same for a script of an agent with Lua, with the functions in it that do not exist here.
+    fn lua_problems(&self, text: &str) -> Vec<Problem> {
+        let mut problems = self.script_problems(text);
+        problems.extend(lua::missing(text));
+        problems.sort_by_key(|p| p.line);
+        problems
+    }
+
     /// Scripts the user writes need no permission.
     fn trust(&mut self, origin: Origin, key: Key) {
         if origin == Origin::User
@@ -2034,8 +2047,11 @@ impl Session {
     fn script_job_seen(&mut self, origin: Origin, command: &Command, seen: Option<&str>) -> Result<Option<Job>, Error> {
         self.settle();
         let by_lua = origin == Origin::Lua;
-        if by_lua && !self.lua_may(command) {
-            return Err(Error::UserOnly);
+        if by_lua {
+            self.check_lua_of_agent(command)?;
+            if !self.lua_may(command) {
+                return Err(Error::UserOnly);
+            }
         }
         let (key, enable) = match command {
             Command::EnableScript { key } => (Owner::Entry(*key), true),
@@ -2150,6 +2166,9 @@ impl Session {
 
     /// Turns off scripts, for example because their entries are to disappear.
     fn disable_all(&mut self, which: impl Fn(Key) -> bool) -> Result<(), Error> {
+        if self.lua.of_agent().is_some_and(&which) {
+            self.stop_lua();
+        }
         let keys: Vec<Key> = self.scripts.entries().filter(|key| which(*key)).collect();
         for key in keys {
             self.disable_now(Owner::Entry(key))?;
@@ -2183,6 +2202,11 @@ impl Session {
 
     /// The user turns an entry off while Lua does not answer.
     pub(crate) fn turn_off_without_lua(&mut self, key: Key) -> Result<Reply, Error> {
+        if self.lua.of_agent() == Some(key) {
+            // It turns the entry off as well.
+            self.stop_lua();
+            return Ok(Reply::Disabled(Vec::new()));
+        }
         if self.scripts.is_on(Owner::Entry(key)) {
             return self.disable_now(Owner::Entry(key)).map(Reply::Disabled);
         }
@@ -2211,6 +2235,45 @@ impl Session {
         }
     }
 
+    /// Lua of an agent may use the whole table, but it may change only what agents have added. Whoever has agreed to it
+    /// has not given their own scripts and values away.
+    pub(crate) fn lua_may_touch(&self, key: Key) -> Result<(), Error> {
+        if self.lua.of_agent().is_none() || self.agents.is_author(key) {
+            return Ok(());
+        }
+        let why = "this entry belongs to the user, and Lua of an agent can change or turn on only those of agents";
+        Err(Error::Lua(why.into()))
+    }
+
+    fn check_lua_of_agent(&self, command: &Command) -> Result<(), Error> {
+        if self.lua.of_agent().is_none() {
+            return Ok(());
+        }
+        match command {
+            Command::EditEntry { key, .. }
+            | Command::RenameEntry { key, .. }
+            | Command::MoveEntry { key, .. }
+            | Command::SetScript { key, .. }
+            | Command::ReplaceScript { key, .. }
+            | Command::EnableScript { key }
+            | Command::DisableScript { key }
+            | Command::Freeze { key, .. } => self.lua_may_touch(*key),
+            // With all that is in it.
+            Command::RemoveEntry { key } => {
+                self.with_children(*key).into_iter().try_for_each(|key| self.lua_may_touch(key))
+            }
+            command if agent::edits_table(command) => self.check_agent_edit(command),
+            _ => Ok(()),
+        }
+    }
+
+    /// What was agreed to for one game does not go on in the next.
+    fn end_lua_of_agent(&mut self, why: &str) {
+        if self.lua.of_agent().is_some() && self.stop_lua() {
+            self.lua.board().say(LineKind::Note, format!("Lua of the agent was stopped, because {why}."));
+        }
+    }
+
     /// Whether changing the entry could release a value that the user has frozen, in it or in those inside.
     fn lets_go_of_the_user(&self, key: Key) -> bool {
         let Some(target) = &self.target else { return false };
@@ -2229,7 +2292,10 @@ impl Session {
     }
 
     fn lua_question(&self) -> LuaQuestion {
-        let scripts = lua::scripts(&self.table.table);
+        let mut scripts = lua::scripts(&self.table.table);
+        for script in &mut scripts {
+            script.by_agent = script.entry.is_some_and(|key| self.agents.is_author(key));
+        }
         let mark = allowed::mark_of_table(self.table.table.source());
         // More than that never runs, so it does not have to be read.
         let mut uses =
@@ -2255,7 +2321,9 @@ impl Session {
         let more = self.uses_of_entry(key);
         self.lua.covered.insert(text);
         lua::extend(&mut self.lua.shown, more.clone());
-        lua::extend(&mut self.lua.board().uses, more);
+        if self.lua.of_agent().is_none() {
+            lua::extend(&mut self.lua.board().uses, more);
+        }
     }
 
     /// What the script of one entry uses. Whether the table has other scripts to turn on or to write to is as it was
@@ -2295,7 +2363,26 @@ impl Session {
 
     fn start_lua(&mut self, uses: LuaUses, answer: Answer) {
         let table = self.table.table.lua().filter(|_| self.lua.consented);
-        self.lua.start(table, self.table.table.form_names(), self.lua_opened(), uses, answer);
+        self.lua.start(table, self.table.table.form_names(), self.lua_opened(), uses, None, answer);
+    }
+
+    /// What one script of an agent would use. It runs alone, so nothing that other scripts define counts.
+    pub(crate) fn uses_of_agent(&self, key: Key, name: &str, text: &str) -> LuaUses {
+        let script = LuaText { entry: Some(key), name: name.into(), text: text.into(), by_agent: true };
+        lua::uses(&[script], self.table_scripts())
+    }
+
+    /// Turns a script of an agent with Lua on, which the user has just agreed to, or off. It gets a process of its own,
+    /// without the Lua of the table, and what the user has seen is all it may do. No consent stays.
+    pub(crate) fn toggle_lua_of_agent(&mut self, key: Key, agreed: Option<(String, LuaUses)>, answer: Answer) {
+        let on = agreed.is_some();
+        let seen = agreed.map(|(text, uses)| {
+            let name = self.table.table.entry(key).map(|e| e.description.clone()).unwrap_or_default();
+            let opened = self.lua_opened();
+            self.lua.start(None, Vec::new(), opened, uses, Some((key, name)), Box::new(|_| {}));
+            text
+        });
+        self.lua.push(Request::Toggle { key, on, answer, since: Instant::now(), seen });
     }
 
     /// Whether turning the entry on or off needs Lua, because it is in the script or because it waits for that.
@@ -2313,6 +2400,16 @@ impl Session {
             return true;
         }
         drop(board);
+        self.needs_lua_itself(command)
+    }
+
+    /// The same without what running scripts wait for.
+    fn needs_lua_itself(&self, command: &Command) -> bool {
+        let (key, on, is_script) = match command {
+            Command::EnableScript { key } => (*key, true, true),
+            Command::DisableScript { key } => (*key, false, true),
+            _ => return false,
+        };
         let enabled = self.scripts.enabled.iter().find(|e| e.key == Owner::Entry(key)).map(|e| e.source.clone());
         let text = if is_script { enabled.or_else(|| self.table.table.script(key)) } else { None };
         text.is_some_and(|text| stopar_asm::pieces(&text, on).iter().any(|p| !matches!(p, Piece::Text { .. })))
@@ -2320,6 +2417,29 @@ impl Session {
 
     /// Passes the wish of the user on to Lua, which is started for it. Returns the answer if Lua has no part in it.
     pub(crate) fn toggle_with_lua(&mut self, command: &Command, answer: Answer) -> Option<Answer> {
+        if let Some(own) = self.lua.of_agent()
+            && let Command::EnableScript { key } | Command::DisableScript { key } | Command::Freeze { key, .. } =
+                command
+        {
+            let turns_on = matches!(command, Command::EnableScript { .. });
+            if *key == own && matches!(command, Command::DisableScript { .. }) {
+                // Its Lua ends with it, also when nothing of that is in `[DISABLE]`.
+                self.toggle_lua_of_agent(own, None, answer);
+                return None;
+            }
+            if *key != own && self.needs_lua_itself(command) {
+                // Two scripts that were agreed to apart never share a process.
+                if !turns_on {
+                    return Some(answer);
+                }
+                if self.table.table.script(*key).is_some_and(|text| self.is_allowed(&text)) {
+                    self.end_lua_of_agent("you have turned on other Lua");
+                }
+            } else if !self.agents.is_author(*key) {
+                // It has no part in what the user has in the table.
+                return Some(answer);
+            }
+        }
         if !self.needs_lua(command) {
             return Some(answer);
         }
@@ -2337,7 +2457,10 @@ impl Session {
             // Lua may have changed the other scripts since the question, so they must not count.
             let more = self.uses_of_entry(key);
             if self.lua.is_running() {
-                lua::extend(&mut self.lua.board().uses, more);
+                // What one script was allowed to do is not what another one may.
+                if self.lua.of_agent().is_none() {
+                    lua::extend(&mut self.lua.board().uses, more);
+                }
             } else {
                 let mut uses = if self.lua.consented { self.lua.shown.clone() } else { LuaUses::default() };
                 lua::extend(&mut uses, more);
@@ -2347,7 +2470,7 @@ impl Session {
         if !self.lua.is_running() {
             return Some(answer);
         }
-        self.lua.push(Request::Toggle { key, on, answer, since: Instant::now() });
+        self.lua.push(Request::Toggle { key, on, answer, since: Instant::now(), seen: None });
         None
     }
 
@@ -2393,7 +2516,11 @@ impl Session {
     /// agreed to Lua of the table as it was.
     fn before_agent_edits(&mut self, command: &Command) -> Result<(), Error> {
         if self.lua.is_running() {
-            let why = "Lua of the table is running and could use what you add. Ask the user to stop Lua first";
+            let why = if self.lua.of_agent().is_some() {
+                "your Lua is running and could use what you add. Turn it off first with toggle_script"
+            } else {
+                "Lua of the table is running and could use what you add. Ask the user to stop Lua first"
+            };
             return Err(Error::Agent(why.into()));
         }
         self.check_agent_edit(command)?;
@@ -2403,7 +2530,8 @@ impl Session {
     }
 
     /// Ends Lua and all that it holds in the game. Returns whether it ran.
-    fn stop_lua(&mut self) -> bool {
+    pub(crate) fn stop_lua(&mut self) -> bool {
+        let agent = self.lua.of_agent().map(Owner::Entry);
         if !self.lua.end() {
             return false;
         }
@@ -2411,8 +2539,14 @@ impl Session {
             target.freezer.release_lua();
         }
         // The last one first, because it may build on those before it.
-        let owned: Vec<(Owner, String)> =
-            self.scripts.enabled.iter().rev().filter(|e| e.by_lua).map(|e| (e.key, e.name.clone())).collect();
+        let owned: Vec<(Owner, String)> = self
+            .scripts
+            .enabled
+            .iter()
+            .rev()
+            .filter(|e| e.by_lua || Some(e.key) == agent)
+            .map(|e| (e.key, e.name.clone()))
+            .collect();
         for (owner, name) in owned {
             match self.disable_now(owner) {
                 Ok(notes) => notes.iter().for_each(|note| {

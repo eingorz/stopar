@@ -136,6 +136,10 @@ fn trials() -> Vec<Trial> {
         each("agent_keeps_pointers_over_a_restart", &None, agent::keeps_pointers);
         each("agent_and_window_killed", foreign, agent::killed);
         each("agent_script_examples", foreign, agent::examples_of_scripts);
+        each("agent_lua_examples", with_lua, agent::examples_of_lua);
+        each("agent_lua_runs_only_after_consent", with_lua, agent::lua_needs_consent);
+        each("agent_lua_keeps_to_itself", with_lua, agent::lua_keeps_to_itself);
+        each("agent_lua_ends_with_the_game", with_lua, agent::lua_ends_with_the_game);
         each("agent_script_from_a_value", &foreign.clone().or(perf.clone()), agent::writes_a_script);
         if (kind.platform, kind.bits) == (Platform::Native, 64) {
             each("watch_many_threads", &perf, watch::many_threads);

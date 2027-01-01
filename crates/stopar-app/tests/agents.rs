@@ -1975,15 +1975,14 @@ fn a_script_is_shown_whole_and_stays_foreign() {
     assert!(!info.on && !info.allowed, "no consent is left behind");
 
     for (bad, why) in [
-        ("[ENABLE]\n{$lua}\nprint(1)\n{$asm}\n[DISABLE]\n", "Lua"),
-        ("[ENABLE]\nluacall(x())\n[DISABLE]\n", "Lua"),
+        ("[ENABLE]\n{$lua}\nprint(1) -- \u{200b}\n{$asm}\n[DISABLE]\n", "could not see"),
         ("[ENABLE]\n// \u{202e}hidden\n[DISABLE]\n", "could not see"),
         ("  \n", "empty"),
     ] {
         let e = agent.call("add_script", json!({"text": bad, "description": "x"})).unwrap_err();
         assert!(e.contains(why), "{bad:?}: {e}");
     }
-    // Lua that is in the table already.
+    // Lua that the user has in the table already.
     let lua = "[ENABLE]\n{$lua}\nprint(1)\n{$asm}\n[DISABLE]\n".to_owned();
     let add = Command::AddScript { parent: None, description: "lua".into(), text: lua };
     let Ok(Reply::Added(keys)) = user.ask(add) else { panic!() };
