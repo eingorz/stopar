@@ -3,11 +3,16 @@
 
 use std::{
     f32::consts::TAU,
-    fs, io,
+    fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        OnceLock,
+        mpsc::{Sender, channel},
+    },
     thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +24,8 @@ pub enum Sound {
 /// Programs that play a file, with what they need besides it.
 const PLAYERS: [(&str, &[&str]); 3] = [("pw-play", &[]), ("paplay", &[]), ("aplay", &["-q"])];
 const RATE: u32 = 48_000;
+/// A program that plays longer than that hangs. The sounds take less than half a second.
+const LONGEST: Duration = Duration::from_secs(3);
 
 fn player() -> Option<(PathBuf, &'static [&'static str])> {
     let path = std::env::var_os("PATH")?;
@@ -77,22 +84,58 @@ impl Sound {
         }
     }
 
+    /// Where the player finds it, and how to run that.
+    fn command(self) -> Option<Command> {
+        let (program, args) = player()?;
+        // Next to the socket, where only the user can write.
+        let file = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?).join("stopar").join(self.name());
+        let wave = self.wave();
+        if fs::metadata(&file).map_or(true, |m| m.len() != wave.len() as u64) {
+            fs::write(&file, &wave).ok()?;
+        }
+        let mut command = Command::new(program);
+        command.args(args).arg(&file);
+        Some(command)
+    }
+
     /// Plays it without waiting for the end. A failure is silent as well.
     pub fn play(self) {
-        let play = move || -> io::Result<()> {
-            let Some((program, args)) = player() else { return Ok(()) };
-            // Next to the socket, where only the user can write.
-            let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else { return Ok(()) };
-            let file = runtime.join("stopar").join(self.name());
-            let wave = self.wave();
-            if fs::metadata(&file).map_or(true, |m| m.len() != wave.len() as u64) {
-                fs::write(&file, &wave)?;
+        static SPEAKER: OnceLock<Speaker> = OnceLock::new();
+        SPEAKER.get_or_init(|| Speaker::start(Sound::command, LONGEST)).play(self);
+    }
+}
+
+/// Plays one sound at a time. A newer one takes the place of that before.
+struct Speaker(Sender<Sound>);
+
+impl Speaker {
+    fn start(command: impl Fn(Sound) -> Option<Command> + Send + 'static, longest: Duration) -> Self {
+        let (sender, sounds) = channel();
+        let play = move || {
+            let mut next = sounds.recv().ok();
+            while let Some(sound) = next.take() {
+                let program = command(sound).and_then(|mut command| {
+                    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()
+                });
+                if let Some(mut program) = program {
+                    let since = Instant::now();
+                    while next.is_none() && since.elapsed() < longest && matches!(program.try_wait(), Ok(None)) {
+                        next = sounds.recv_timeout(Duration::from_millis(20)).ok();
+                    }
+                    // Nothing happens to one that has ended.
+                    let _ = program.kill();
+                    let _ = program.wait();
+                }
+                // Of more that came together only the last one is worth hearing.
+                next = sounds.try_iter().last().or(next).or_else(|| sounds.recv().ok());
             }
-            let mut command = Command::new(program);
-            command.args(args).arg(&file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            command.spawn()?.wait().map(drop)
         };
         let _ = thread::Builder::new().name("sound".into()).spawn(play);
+        Self(sender)
+    }
+
+    fn play(&self, sound: Sound) {
+        let _ = self.0.send(sound);
     }
 }
 
@@ -110,5 +153,38 @@ mod tests {
             assert!(wave.len() < 48_000);
         }
         assert!(end.len() > 3 * round.len());
+    }
+
+    /// Players that never end, as when the sound server does not answer.
+    #[test]
+    fn players_that_hang_do_not_pile_up() {
+        let runs = |seconds: &str| {
+            let all = fs::read_dir("/proc").unwrap().flatten();
+            let wanted = format!("sleep\0{seconds}\0");
+            all.filter(|p| fs::read(p.path().join("cmdline")).is_ok_and(|c| c == wanted.as_bytes())).count()
+        };
+        // A number that nobody else would sleep for.
+        let seconds = format!("{}.25", 100_000 + std::process::id());
+        let hang = seconds.clone();
+        let command = move |_| {
+            let mut command = Command::new("sleep");
+            command.arg(&hang);
+            Some(command)
+        };
+        let speaker = Speaker::start(command, Duration::from_millis(600));
+        let mut most = 0;
+        for _ in 0..8 {
+            speaker.play(Sound::Round);
+            thread::sleep(Duration::from_millis(50));
+            most = most.max(runs(&seconds));
+        }
+        assert_eq!(most, 1);
+        thread::sleep(Duration::from_millis(1000));
+        assert_eq!(runs(&seconds), 0, "it is ended after a while");
+        // And the next one is heard.
+        speaker.play(Sound::End);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(runs(&seconds), 1);
+        drop(speaker);
     }
 }
