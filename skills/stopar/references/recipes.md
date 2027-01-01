@@ -1,0 +1,71 @@
+# Recipes for kinds of values
+
+Each says what the person does and which `change` goes with it. "Home" and "End" stand for the keys from `status`.
+
+Every key is about the time since the key before. So between two keys, the value may only do what the next key says. If
+it goes down and up again in between, neither key is true, and the search loses the value.
+
+## Ammunition in the magazine
+
+- **Home** after one shot, `decreased`. **End** after a few seconds without a shot.
+- No reload between two keys, because that brings the number up. Begin with a full magazine.
+- Some weapons have no magazine, and each shot takes from the reserve. Then this finds the reserve.
+
+> Reload now. Then fire one shot and press Home each time. Don't reload until you hear the different sound.
+
+## Ammunition in reserve
+
+- **Home** after a reload that took from the reserve, `decreased`. **End** after shots without a reload: this also rules
+  out the magazine.
+- No picking up of ammunition meanwhile. One shot before each reload is enough in most games.
+
+> Fire one shot, reload, press Home. Once or twice, only fire a shot and press End.
+
+## Health, armour
+
+- **Home** after they were hurt, `decreased`. **End** after a few seconds in safety.
+- No healing between two keys. If health comes back by itself, they press Home right after each hit and get hit again
+  before it has grown, or you search for the healing instead: `increased`, and Home each time it has gone up.
+- Leave `value` out: health often has a fraction that the screen does not show.
+- A small fall is the easiest way to get hurt a little.
+
+## Money, experience, things in the inventory
+
+- **Home** after buying something, `decreased`, or after earning, `increased`. Choose the one they can do more often.
+- **End** after anything else, such as walking around.
+- It changes rarely, so a number they have told you as `value` saves rounds.
+- Many games write such a number only when a shop or a menu closes. Ask them to close it before they press the key.
+
+## A timer
+
+- It changes all the time, so there is no "nothing has happened": **Home** every few seconds, `decreased` for a
+  countdown, `increased` for a clock. **End** only while the game is paused and the timer stands still.
+- Clocks of the game and of the system go up as well. Expect more results, and rule them out with End in a pause.
+- To keep a timer, freeze it at the value it has.
+
+## A value without a number
+
+- **A bar** (stamina, oxygen): like health, without `value`. `decreased` while it shrinks.
+- **On or off** (a door, a lamp, crouching): `changed`, and **Home** after each switch. **End** after a few seconds
+  without one.
+- **Only "before" and "after" are clear:** `take_snapshot` with `before` twice, then the person does it, then `after`
+  twice, then `compare_snapshots`. They tell you in the chat when to take each. At most six snapshots at once; delete
+  them with `remove_snapshot`.
+
+## Nothing was found
+
+Try one thing at a time, and say what you try.
+
+1. Ask whether the value went the other way between two keys, for example by a reload. Then repeat the search.
+2. If you gave a `value`, leave it out.
+3. `type: double`, then `8 bytes`. `all` tries every type at once, but takes several times more time and disk space.
+4. The screen may show something else than the game keeps: 50 % for 0.5, or what was used instead of what is left. Use
+   `changed` instead of a direction.
+5. With `first_scan`, `aligned: false` and then `writable_only: false`.
+
+## Too many results
+
+- More rounds of both keys. Each **End** rules out what changes on its own.
+- `find_fluctuating` while the person does nothing hides values that change by themselves.
+- `next_scan` with `unchanged`, `decreased` or a number goes on from the results that are there. `search_with_player`
+  always begins anew.
