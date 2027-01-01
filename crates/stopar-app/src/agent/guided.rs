@@ -185,6 +185,9 @@ pub(crate) struct Guided {
     last: Option<(Round, Instant)>,
     /// The first values are there.
     begun: bool,
+    /// When they were read, for as long as a key can still show that they were read at a wrong time. Only after that the
+    /// player hears the sound, so whoever waits for it is never too early.
+    first_ended: Option<Instant>,
     first: Option<(Duration, u64, u64)>,
     rounds: Vec<GuidedRound>,
     done: u64,
@@ -204,8 +207,8 @@ impl Guided {
                 Relation::Increased => "It went up",
                 _ => "It changed",
             },
-            reading: self.running.is_some(),
-            results: self.results,
+            reading: self.running.is_some() || self.first_ended.is_some(),
+            results: self.results.filter(|_| self.first_ended.is_none()),
             rounds: self.rounds.clone(),
             done: self.done,
             left: self.until.saturating_duration_since(Instant::now()).as_secs(),
@@ -252,6 +255,7 @@ impl Session {
             running: None,
             last: None,
             begun: false,
+            first_ended: None,
             first: None,
             rounds: Vec::new(),
             done: 0,
@@ -278,6 +282,14 @@ impl Session {
         Ok(())
     }
 
+    /// There is nothing to compare with yet, so the first values are read again, now from after the key. The number that
+    /// the agent knows is no longer the one in the game.
+    fn read_first_again(&mut self, guided: &mut Guided) -> Result<(), Error> {
+        guided.plan.value = None;
+        (guided.begun, guided.first_ended, guided.results) = (false, None, None);
+        self.first_guided_scan(guided)
+    }
+
     /// The player has pressed a key.
     pub(crate) fn player_pressed(&mut self, key: PlayerKey) {
         self.guide();
@@ -293,12 +305,12 @@ impl Session {
             // The player did something while it was reading, so what it has read is of no use.
             self.scan.cancel();
             if !guided.begun {
-                // Nothing to compare with yet. The first values are read again, now from after the key. The number that
-                // the agent knows is no longer the one in the game.
-                guided.plan.value = None;
-                return self.first_guided_scan(guided);
+                return self.read_first_again(guided);
             }
             round = joined(running, round);
+        } else if guided.first_ended.is_some() {
+            // What the player did for this key may have happened while the first values were read.
+            return self.read_first_again(guided);
         } else if let Some((last, _)) = guided.last.take_if(|(_, ended)| ended.elapsed() < HUMAN) {
             self.scan.take_back()?;
             guided.rounds.pop();
@@ -330,7 +342,9 @@ impl Session {
         let Some(guided) = &self.agents.guided else { return };
         let gone = self.target.as_ref().is_none_or(|t| !t.memory.is_alive());
         // The last round may still be taken back, so its end waits a moment for a key that would do so.
-        let settled = guided.running.is_none() && guided.last.as_ref().is_none_or(|(_, at)| at.elapsed() >= HUMAN);
+        let settled = guided.running.is_none()
+            && guided.first_ended.is_none()
+            && guided.last.as_ref().is_none_or(|(_, at)| at.elapsed() >= HUMAN);
         let after_a_round = settled && !guided.rounds.is_empty();
         let end = match guided.results {
             _ if gone => End::Game,
@@ -352,6 +366,9 @@ impl Session {
     }
 
     fn guide_on(&mut self, guided: &mut Guided) -> Result<(), Error> {
+        if guided.first_ended.take_if(|ended| ended.elapsed() >= HUMAN).is_some() {
+            guided.done += 1;
+        }
         if guided.running.is_none() {
             return Ok(());
         }
@@ -364,12 +381,13 @@ impl Session {
         };
         let Some(round) = guided.running.take() else { return Ok(()) };
         let before = guided.results.replace(summary.results);
-        guided.done += 1;
         if !guided.begun {
             guided.begun = true;
+            guided.first_ended = Some(Instant::now());
             guided.first = Some((summary.elapsed, summary.stats.bytes_read, self.scan.info().disk_used));
             return Ok(());
         }
+        guided.done += 1;
         // Less than a twentieth of the results is gone.
         let hardly = before.is_some_and(|before| summary.results.saturating_mul(20) > before.saturating_mul(19));
         guided.stalled = if hardly { guided.stalled + 1 } else { 0 };

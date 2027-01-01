@@ -723,6 +723,41 @@ fn the_player_leads_a_search_with_two_keys() {
     user.press(PlayerKey::Changed);
 }
 
+/// The player fires while the first values are read and presses the key right after. So these values are from after the
+/// shot already, and nothing goes down any more.
+#[test]
+fn a_key_right_after_the_first_values_makes_them_be_read_again() {
+    let user = User::with_agents("early-key");
+    let game = Game::start("early-key");
+    user.open(&game);
+    let mut agent = user.agent();
+    for value in [None, Some(700_000)] {
+        game.set(700_000);
+        let mut args = json!({"instruction": "Fire", "change": "decreased", "until_results": 3});
+        if let Some(value) = value {
+            args["value"] = value.into();
+        }
+        let id = agent.start("search_with_player", args);
+        until("the first values", || {
+            let begun = user.info().guided.is_some();
+            begun && matches!(user.ask(Command::JobStatus), Ok(Reply::Job(stopar_app::JobState::Finished(_))))
+        });
+        // As the scan has seen it, the shot was before.
+        let info = user.info().guided.unwrap();
+        assert!(info.reading && info.results.is_none(), "no sound yet: {info:?}");
+        user.press(PlayerKey::Changed);
+        assert!(user.sound().rounds.is_empty(), "the key did not count as a round");
+        while user.info().guided.is_some() {
+            game.set(game.get() - 7);
+            user.press(PlayerKey::Changed);
+            until("the end of a round", || user.info().guided.is_none_or(|g| !g.reading));
+            sleep(Duration::from_millis(1050));
+        }
+        let answer = agent.wait(id).unwrap().unwrap();
+        assert!(game.is_in(&answer), "{value:?}: {answer}");
+    }
+}
+
 /// The player does not wait for the sound at all. The value goes there and back, so a comparison with values from the
 /// middle would lose it.
 #[test]
@@ -736,8 +771,10 @@ fn keys_that_come_too_fast_never_lose_the_value() {
         let args = json!({"instruction": "Fire", "change": change, "until_results": 1});
         let id = agent.start("search_with_player", args);
         until("the search begins", || user.info().guided.is_some());
+        // Before the first values are there, and then without waiting for any sound but the first.
+        user.press(PlayerKey::Changed);
+        user.sound();
         for round in 0..12 {
-            // Before the first values are there as well.
             if round % 4 != 3 {
                 cell.set(if change == "changed" { cell.get() ^ 1 } else { cell.get() - 1 });
                 user.press(PlayerKey::Changed);
