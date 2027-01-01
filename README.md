@@ -66,19 +66,21 @@ cd stopar && cargo build --release
 
 ## AI agents
 
-An agent such as Claude Code can search the memory of the game while you play. Add Stopar to it once:
+An agent such as Claude Code can search the memory of the game while you play. Once Stopar is installed, add its plugin,
+which brings the MCP server and a [skill](skills/stopar/SKILL.md) that tells the agent how to go about it:
 
 ```sh
-claude mcp add stopar -- stopar-mcp
+claude plugin install stopar --marketplace eingorz/stopar
 ```
 
-Other clients take `{"mcpServers": {"stopar": {"command": "stopar-mcp"}}}`. If `stopar-mcp` is not on your `PATH`, give its
-whole path. Then open a game in Stopar, turn on "Agents" in the title bar, and write "find my ammo" to the agent. It sees
-only this game.
+The plugin needs `stopar-mcp` on your `PATH`. Other clients take
+`{"mcpServers": {"stopar": {"command": "stopar-mcp"}}}`, also with its whole path, and the skill is the folder
+`skills/stopar`. Then open a game in Stopar, turn on "Agents" in the title bar, and write "find my ammo" to the agent. It
+sees only this game.
 
 You do not have to leave the game for it: fire a shot, press `Home`, and Stopar compares the memory right away and plays a
 sound; `End` means that nothing has happened. Stopar asks you before each change, unless you let the agent change values by
-itself. The [skill](skills/stopar/SKILL.md) tells agents how to go about it.
+itself.
 
 ![The question of Stopar: an agent wants to change the health from 61 to 500, and Refuse is the default](docs/screens/13-agent-2-question.png)
 

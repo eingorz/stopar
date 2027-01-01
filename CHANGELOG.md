@@ -8,7 +8,8 @@
   Stopar does a round after each. The keys count only in the game, and a wrong one can be taken back
 - You can let one agent change and freeze values by itself. That ends when you take it back, when the agent leaves and
   when the game ends
-- Skill for agents in `skills/stopar`
+- Plugin for Claude Code with the MCP server and a skill, which leads the agent from the first message to a value that
+  lasts
 
 ## 0.1.0
 

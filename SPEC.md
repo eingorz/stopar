@@ -287,7 +287,9 @@ An agent talks MCP to `stopar-mcp`, which it starts itself. That program passes 
 
 **Not verified:** keys on a Wayland desktop, and native games.
 
-The skill in [skills/stopar](skills/stopar/SKILL.md) tells an agent how to search together with the person who plays.
+The skill in [skills/stopar](skills/stopar/SKILL.md) tells an agent how to search together with the person who plays. The same folder is a plugin for Claude Code that also brings the server, and `.claude-plugin/marketplace.json` offers it. The plugin has no version of its own, so each commit counts as an update.
+
+Agents without the skill have the instructions of the server. They say that the first answer is the whole plan with the keys and ends the turn: Claude Code shortens what an agent writes right before a call to one line, so the player would not learn the keys.
 
 ## Test programs
 
