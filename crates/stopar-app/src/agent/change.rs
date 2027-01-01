@@ -45,6 +45,10 @@ pub enum AgentChange {
         code: bool,
         /// The entry is frozen, so the new value will be kept.
         frozen: bool,
+        /// The memory can run, also where the value is written like any other.
+        runs: bool,
+        /// It may be allowed above the game, see [`AgentChange::fits_above`].
+        above: bool,
     },
     Freeze {
         name: String,
@@ -55,9 +59,13 @@ pub enum AgentChange {
         kept: String,
         /// How the address is found, when it can lead elsewhere later.
         path: Option<String>,
+        runs: bool,
+        above: bool,
     },
     Release {
         name: String,
+        /// Who has frozen it.
+        holder: Holder,
     },
     Script {
         name: String,
@@ -92,6 +100,23 @@ pub enum AgentChange {
     },
 }
 
+impl AgentChange {
+    /// Whether the player may allow it in the strip: only a value in memory that holds nothing but data, and releasing
+    /// what an agent has frozen. Bytes, code, scripts, the speed, and what the user has frozen are for the window, which
+    /// says more about them.
+    pub fn fits_above(&self) -> bool {
+        match self {
+            Self::Value { above, .. } | Self::Freeze { above, .. } => *above,
+            Self::Release { holder, .. } => holder.is_agent(),
+            Self::Script { .. }
+            | Self::Lua { .. }
+            | Self::Bytes { .. }
+            | Self::Speed { .. }
+            | Self::SpeedOff { .. } => false,
+        }
+    }
+}
+
 /// What an agent asked for, in its words. The addresses in it are looked up again before it is done.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Wish {
@@ -111,6 +136,8 @@ enum Act {
         old: Vec<u8>,
         new: Vec<u8>,
         code: bool,
+        /// The memory held only data when the user was asked, so it has to do so now.
+        data: bool,
         shown: String,
     },
     Freeze {
@@ -120,6 +147,7 @@ enum Act {
         addr: u64,
         old: Vec<u8>,
         kept: Vec<u8>,
+        data: bool,
         shown: String,
     },
     Release {
@@ -368,6 +396,8 @@ impl Session {
         if code {
             self.check_code(addr, new.len())?;
         }
+        let (data, runs) = (self.only_data(addr, new.len()), self.has_code(addr, new.len(), true));
+        let above = data && !matches!(kind, ValueKind::Bytes(_));
         let frozen = key.is_some_and(|key| self.target.as_ref().is_some_and(|t| t.freezer.keys().contains(&key)));
         let listed = format!("{} → {shown}", kind.show(&old, style));
         let change = AgentChange::Value {
@@ -379,8 +409,10 @@ impl Session {
             new: shown,
             code,
             frozen,
+            runs,
+            above,
         };
-        Ok(Plan { change, act: Act::Write { addr, old, new, code, shown: listed } })
+        Ok(Plan { change, act: Act::Write { addr, old, new, code, data, shown: listed } })
     }
 
     fn plan_freeze(&mut self, wish: &Freeze) -> Result<Planned, Error> {
@@ -390,13 +422,12 @@ impl Session {
         if self.needs_lua(&Command::Freeze { key, on: wish.on }) {
             return Err(with_lua());
         }
-        let frozen = self.target()?.freezer.keys().contains(&key);
         if !wish.on {
-            if !frozen {
+            let Some(held) = self.target()?.freezer.held(key) else {
                 return Ok(Planned::Done("The entry is not frozen."));
-            }
+            };
             return Ok(Planned::Plan(Box::new(Plan {
-                change: AgentChange::Release { name },
+                change: AgentChange::Release { name, holder: held.holder },
                 act: Act::Release { key },
             })));
         }
@@ -418,6 +449,8 @@ impl Session {
             },
         };
         let shown = faithful(kind, style, &kept)?;
+        let (data, runs) = (self.only_data(addr, kept.len()), self.has_code(addr, kept.len(), true));
+        let above = data && !matches!(kind, ValueKind::Bytes(_));
         let change = AgentChange::Freeze {
             name,
             addr,
@@ -426,8 +459,10 @@ impl Session {
             old: kind.show(&old, style),
             kept: shown.clone(),
             path: self.moving_path(&path, addr),
+            runs,
+            above,
         };
-        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Freeze { key, path, kind, addr, old, kept, shown } })))
+        Ok(Planned::Plan(Box::new(Plan { change, act: Act::Freeze { key, path, kind, addr, old, kept, data, shown } })))
     }
 
     fn plan_script(&mut self, wish: &ToggleScript) -> Result<Planned, Error> {
@@ -504,7 +539,8 @@ impl Session {
         let place = self.place_of(addr);
         let change = AgentChange::Bytes { addr, place, old: old.clone(), new: new.clone(), code, was, will_be };
         let shown = format!("{} bytes", new.len());
-        Ok(Plan { change, act: Act::Write { addr, old, new, code, shown } })
+        let data = self.only_data(addr, new.len());
+        Ok(Plan { change, act: Act::Write { addr, old, new, code, data, shown } })
     }
 
     /// Puts a question before the user. Its end comes through `answer`, at once if there is nothing to ask about.
@@ -636,8 +672,19 @@ impl Session {
         Some(steps.collect::<Vec<_>>().join(" → "))
     }
 
-    pub(crate) fn answer_agent(&mut self, id: u32, allow: bool, reason: &str) -> Result<(), Error> {
+    /// Whether the bytes lie in memory that can be written and cannot run, as it is now.
+    fn only_data(&self, addr: u64, len: usize) -> bool {
+        let maps = self.target.as_ref().and_then(|t| maps::read(t.memory.pid()).ok());
+        maps.is_some_and(|maps| holds_only_data(&maps, addr, len))
+    }
+
+    /// `above` is an answer from the strip above the game, which does not count for everything.
+    pub(crate) fn answer_agent(&mut self, id: u32, allow: bool, reason: &str, above: bool) -> Result<(), Error> {
         let late = || Error::Agent("this question is no longer open".into());
+        let fits = |q: &Question| !above || !allow || q.plan.change.fits_above();
+        if self.agents.question.as_ref().is_some_and(|q| q.id == id && !fits(q)) {
+            return Err(Error::Agent("this can be allowed only in the window of Stopar".into()));
+        }
         let question = self.agents.question.take_if(|q| q.id == id).ok_or_else(late)?;
         if !allow {
             self.agents.refused.push((question.plan.act.goal(), Instant::now()));
@@ -675,7 +722,7 @@ impl Session {
             }
             act => act,
         };
-        let result = self.act(question.client, act, Holder::AgentAsked);
+        let result = self.act(question.client, act, Holder::AgentAsked { data: false });
         let outcome = match &result {
             Ok(value) => Outcome::Done(value.clone()),
             Err(e) => Outcome::Failed(super::tools::tell(e)),
@@ -733,11 +780,15 @@ impl Session {
         self.agents.changed(format!("{from}{}: {}", super::plain(&name, 40), super::plain(text, 80)));
     }
 
-    /// `holder` is the agent with or without a question.
+    /// `holder` is the agent with or without a question. What the user was told about the memory has to be so until the
+    /// last moment.
     fn act(&mut self, client: u32, act: Act, holder: Holder) -> Result<Value, Error> {
         match act {
-            Act::Write { addr, new, code, old, shown } => {
+            Act::Write { addr, new, code, old, data, shown } => {
                 let _ = old;
+                if data && !self.only_data(addr, new.len()) {
+                    return Err(no_data());
+                }
                 if code {
                     self.write_code(Origin::Agent, addr, new)?;
                 } else {
@@ -748,7 +799,11 @@ impl Session {
                 self.list_change(client, Ok(addr), &shown);
                 return Ok(json!({ "done": true, "note": "The user can take it back with Ctrl Z." }));
             }
-            Act::Freeze { key, path, kind, kept, addr, old, shown } => {
+            Act::Freeze { key, path, kind, kept, addr, old, data, shown } => {
+                if data && !self.only_data(addr, kept.len()) {
+                    return Err(no_data());
+                }
+                let holder = if holder == Holder::AgentAlone { holder } else { Holder::AgentAsked { data } };
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
                 let was = target.freezer.held(key);
                 let held = target.freezer.freeze(key, path, kind, kept.clone(), holder);
@@ -878,6 +933,10 @@ impl super::Agents {
             Outcome::Failed(why) | Outcome::Refused(why) => format!("The user has agreed, but it has failed: {why}"),
         });
     }
+}
+
+fn no_data() -> Error {
+    Error::Agent("the memory there is no longer only for values, so nothing was written. Try again".into())
 }
 
 fn with_lua() -> Error {

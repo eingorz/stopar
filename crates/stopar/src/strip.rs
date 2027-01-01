@@ -66,6 +66,8 @@ enum Input {
     Told(Told),
     Info(Box<AgentInfo>),
     Failed(String),
+    /// A message that the session has not taken, and why.
+    Unsent(String, String),
     End,
 }
 
@@ -148,6 +150,8 @@ struct Runner {
     mode: Mode,
     /// What was typed when the game lost the focus.
     draft: Line,
+    /// When the player has begun to write what is in the line.
+    begun: Option<Instant>,
     keyboard: Option<Keyboard>,
     news: News,
     painter: Option<Painter>,
@@ -176,6 +180,7 @@ impl Runner {
             asked: None,
             mode: Mode::Game,
             draft: Line::default(),
+            begun: None,
             keyboard: None,
             news: News::default(),
             painter: None,
@@ -202,18 +207,33 @@ impl Runner {
                     }
                     let before = self.info.take().unwrap_or_else(|| AgentInfo { talk, ..(*info).clone() });
                     self.news.learn(&before, &info, now);
+                    if let Some(text) = self.news.unread.take() {
+                        self.bring_back(&text);
+                        let open = self.wanted.as_ref().map_or(String::new(), |w| format!("{} and ", w.key.text()));
+                        let note =
+                            format!("The agent has left and has not read your message. {open}Enter send it again.");
+                        self.news.note(note, CHANGED);
+                    }
+                    if info.on && info.talk.key != self.told.clone().flatten() {
+                        // The access was off for a moment, and the session has forgotten the key with it.
+                        self.told = None;
+                    }
                     self.info = Some(*info);
                     self.follow_question();
                 }
             }
             Input::Told(Told::Pressed(_)) => self.open(),
-            Input::Told(Told::Written { code, state }) => self.type_key(code, state, now),
+            Input::Told(Told::Written { code, state, repeats }) => self.type_key(code, state, repeats, now),
             Input::Told(Told::Closed) => {
                 if let Mode::Writing(line) = std::mem::take(&mut self.mode) {
                     self.draft = line;
                 }
             }
             Input::Failed(text) => self.news.note(text, CHANGED),
+            Input::Unsent(text, why) => {
+                self.bring_back(&text);
+                self.news.note(why, CHANGED);
+            }
             Input::End => {}
         }
     }
@@ -289,13 +309,29 @@ impl Runner {
         let question = question.filter(|q| is_short(q) && q.id != self.answered.load(Relaxed));
         self.mode = match question {
             Some(question) => Mode::Asking { question: Box::new(question), since: None },
-            None => Mode::Writing(std::mem::take(&mut self.draft)),
+            None => {
+                let line = std::mem::take(&mut self.draft);
+                if line.text.is_empty() || self.begun.is_none() {
+                    self.begun = Some(Instant::now());
+                }
+                Mode::Writing(line)
+            }
         };
         if self.keyboard.is_none() {
             // Nobody could type, nor close it.
             self.close();
             self.news.note("The keyboard cannot be read here. Use the window of Stopar.", CHANGED);
         }
+    }
+
+    /// A text that nobody has got is in the line again, before what the player has written since.
+    fn bring_back(&mut self, text: &str) {
+        let line = if let Mode::Writing(line) = &mut self.mode { line } else { &mut self.draft };
+        let text = if line.text.is_empty() { text.to_owned() } else { format!("{text} ") };
+        line.text.insert_str(0, &text);
+        line.cursor += text.len();
+        // It is sent later, and what is in it counts from then on.
+        self.begun = None;
     }
 
     fn close(&mut self) {
@@ -305,7 +341,7 @@ impl Runner {
         }
     }
 
-    fn type_key(&mut self, code: u8, state: u16, now: Instant) {
+    fn type_key(&mut self, code: u8, state: u16, repeats: bool, now: Instant) {
         let Some(keyboard) = &mut self.keyboard else { return };
         let typed = keyboard.read(code, state);
         match &mut self.mode {
@@ -314,9 +350,7 @@ impl Runner {
                 Typed::Enter => {
                     let text = std::mem::take(&mut line.text);
                     self.close();
-                    if !text.trim().is_empty() {
-                        self.send(Command::TellAgent { text });
-                    }
+                    self.tell_agent(&text);
                 }
                 Typed::Escape => self.close(),
                 typed => line.edit(&typed, MOST_WRITTEN),
@@ -325,14 +359,31 @@ impl Runner {
                 // The one that is answered is the one on the screen, whatever the session has now.
                 let id = question.id;
                 let allow = match typed {
+                    // A key that is only held says nothing, neither yes nor no.
+                    _ if repeats => return,
                     Typed::Enter if since.is_some_and(|since| now >= since + READ_FIRST) => true,
                     Typed::Escape => false,
                     _ => return,
                 };
                 self.answered.store(id, Relaxed);
                 self.close();
-                self.send(Command::AnswerAgent { id, allow, reason: String::new() });
+                self.send(Command::AnswerAgentAbove { id, allow });
             }
+        }
+    }
+
+    /// Messages that came back together may be longer than one can be.
+    fn tell_agent(&mut self, text: &str) {
+        let begun = self.begun.take();
+        let text: Vec<char> = text.trim().chars().collect();
+        for part in text.chunks(MOST_WRITTEN) {
+            let (to, text) = (self.to.clone(), part.iter().collect::<String>());
+            let tell = Command::TellAgent { text: text.clone(), begun };
+            self.session.send(Origin::User, tell, move |reply| {
+                if let Err(e) = reply {
+                    let _ = to.send(Input::Unsent(text, crate::window::sentence(&e.to_string())));
+                }
+            });
         }
     }
 
@@ -361,6 +412,10 @@ impl Runner {
             {
                 above.hide();
             }
+            if let Mode::Asking { since, .. } = &mut self.mode {
+                // Out of sight, so it has to be read anew.
+                *since = None;
+            }
             return;
         };
         self.news.seen(now);
@@ -382,10 +437,9 @@ impl Runner {
             self.above = None;
             return;
         }
-        if let Mode::Asking { since: since @ None, .. } = &mut self.mode
-            && fits
-        {
-            *since = Some(now);
+        if let Mode::Asking { since, .. } = &mut self.mode {
+            // `place` is only what the player can see of the game.
+            *since = if fits { since.or(Some(now)) } else { None };
         }
         self.shown = Some((view, place));
     }
@@ -610,6 +664,125 @@ mod tests {
         call(&mut agent, 3, "wait_for_player", "{}");
         assert!(answer(&mut agent).contains("\"r\""));
         player.x.x.destroy_window(other).unwrap();
+    }
+
+    impl Player {
+        /// A number in this process, and its entry in the table.
+        fn number(&self, value: u32) -> (*mut u32, u32) {
+            let value = &raw mut *Box::leak(Box::new(value));
+            let kind = ValueKind::Number(Kind::Bytes4);
+            let address = format!("{:X}", value as u64);
+            let fields = Fields { description: "Ammo".into(), address, offsets: vec![], kind };
+            let Reply::Added(keys) = self.ask(Command::AddEntry { parent: None, fields }) else { panic!() };
+            (value, keys[0].number())
+        }
+
+        fn has_question(&self) -> bool {
+            self.info().question.is_some()
+        }
+
+        /// The keyboard belongs to the game again.
+        fn free(&self) {
+            self.until("the keyboard", |p| p.x.press(&["key", "b"]).1 == 1);
+        }
+    }
+
+    /// The server repeats a key that is held, here for longer than the question has to be read.
+    #[test]
+    fn a_held_key_never_answers_a_question() {
+        let Some(player) = Player::new("strip-held") else { return };
+        let (value, entry) = player.number(7);
+        // SAFETY: it is never freed.
+        let get = || unsafe { value.read_volatile() };
+        let mut agent = player.agent();
+        call(&mut agent, 1, "set_value", &format!(r#"{{"entry": {entry}, "value": 99}}"#));
+        player.until("the question", Player::has_question);
+        thread::sleep(Duration::from_millis(600));
+        // It is pressed after the question is open and before it may be allowed.
+        player.x.press(&["key", "Delete", "sleep", "0.3", "keydown", "Return", "sleep", "2.5"]);
+        assert!(player.has_question() && get() == 7, "a held key has allowed it");
+        player.x.press(&["keyup", "Return", "sleep", "0.2"]);
+        assert!(player.has_question() && get() == 7);
+        // A new press does.
+        player.x.press(&["key", "Return"]);
+        assert!(answer(&mut agent).contains("done"));
+        assert_eq!(get(), 99);
+    }
+
+    /// Without an agent, or when too much waits already, the text is there again.
+    #[test]
+    fn a_message_that_nobody_gets_stays_in_the_line() {
+        let Some(player) = Player::new("strip-unsent") else { return };
+        player.x.press(&["key", "Delete"]);
+        player.x.press(&["type", "--delay", "20", "my ammo"]);
+        player.x.press(&["key", "Return"]);
+        player.free();
+        let mut agent = player.agent();
+        player.until("the agent", |p| p.info().talk.with.is_some());
+        player.x.press(&["key", "Delete", "sleep", "0.2", "key", "Return"]);
+        call(&mut agent, 1, "wait_for_player", "{}");
+        assert!(answer(&mut agent).contains("[\"my ammo\"]"));
+
+        // One that the agent has not read when it leaves comes back, and another agent gets it only when it is sent again.
+        player.free();
+        player.x.press(&["key", "Delete", "a", "Return"]);
+        player.until("the message", |p| p.info().talk.written.is_some_and(|w| !w.read));
+        let mut other = player.agent();
+        drop(agent);
+        player.until("the agent is gone", |p| p.info().clients.len() == 1);
+        thread::sleep(Duration::from_millis(600));
+        call(&mut other, 1, "status", "{}");
+        assert!(!answer(&mut other).contains("player_says"), "it was for somebody else");
+        player.x.press(&["key", "Delete", "sleep", "0.2", "key", "Return"]);
+        call(&mut other, 2, "wait_for_player", "{}");
+        assert!(answer(&mut other).contains("[\"a\"]"));
+    }
+
+    #[test]
+    fn the_session_knows_the_key_only_while_there_is_a_strip() {
+        let Some(mut player) = Player::new("strip-key") else { return };
+        let key = |p: &Player| p.info().talk.key;
+        player.until("the key", |p| key(p).is_some());
+        // The access is off for a moment, and the strip stays.
+        player.ask(Command::AllowAgents { on: false });
+        player.ask(Command::AllowAgents { on: true });
+        player.until("the key again", |p| key(p).is_some());
+        // The user turns the strip off while nobody has access.
+        player.ask(Command::AllowAgents { on: false });
+        player.strip = Strip::start(Some(player.x.display.clone()), player.worker.sender());
+        thread::sleep(Duration::from_millis(600));
+        player.ask(Command::AllowAgents { on: true });
+        assert_eq!(key(&player), None, "an agent would write to nobody");
+    }
+
+    /// A window that lies partly outside of the screen shows only a part of the strip, if that were not noticed.
+    #[test]
+    fn the_strip_is_where_the_player_can_see_it() {
+        let Some(player) = Player::new("strip-outside") else { return };
+        let (_, entry) = player.number(7);
+        let mut agent = player.agent();
+        let strip = |p: &Player| {
+            let window = p.window()?;
+            let g = p.x.x.get_geometry(window).unwrap().reply().unwrap();
+            Some((g.x, g.y, g.width, g.height))
+        };
+        // The screen is 1280 wide and 800 high.
+        let at = ConfigureWindowAux::new().x(600).y(500);
+        player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
+        call(&mut agent, 1, "set_value", &format!(r#"{{"entry": {entry}, "value": 99}}"#));
+        player.until("the strip on the screen", |p| {
+            strip(p).is_some_and(|(x, y, w, _)| x >= 600 && y >= 500 && i32::from(x) + i32::from(w) <= 1280)
+        });
+        // The question is higher than what is left of the game, so it never counts as read.
+        let at = ConfigureWindowAux::new().x(600).y(700);
+        player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        player.x.press(&["key", "Delete", "sleep", "1.6", "key", "Return", "sleep", "0.3"]);
+        assert!(player.has_question(), "nobody could read it");
+        let at = ConfigureWindowAux::new().x(0).y(0);
+        player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
+        player.x.press(&["sleep", "1.6", "key", "Return"]);
+        assert!(answer(&mut agent).contains("done"));
     }
 
     #[test]

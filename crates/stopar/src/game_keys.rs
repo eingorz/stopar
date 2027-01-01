@@ -61,19 +61,35 @@ pub enum Told {
     /// The number of a key.
     Pressed(u32),
     /// A key pressed while the whole keyboard is taken: its code and the state, as the X server gives them. Keys that
-    /// were held before are left out until they are released.
-    Written { code: u8, state: u16 },
+    /// were held before are left out until they are released. `repeats` means that it is still held from before, so the
+    /// player has not pressed it again.
+    Written { code: u8, state: u16, repeats: bool },
     /// The keyboard was given back without being asked for, for example because the game has lost the focus.
     Closed,
 }
 
-/// Where the game is on the screen.
+/// Where the game is on the screen, as far as it can be seen there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
+}
+
+impl Place {
+    fn contains(self, x: i32, y: i32) -> bool {
+        (self.x..self.x + self.width as i32).contains(&x) && (self.y..self.y + self.height as i32).contains(&y)
+    }
+
+    /// The part of it that lies in the other one.
+    fn within(self, other: Self) -> Option<Self> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        let right = (self.x + self.width as i32).min(other.x + other.width as i32);
+        let bottom = (self.y + self.height as i32).min(other.y + other.height as i32);
+        let size = |from: i32, to: i32| u32::try_from(to - from).ok().filter(|size| *size > 0);
+        Some(Self { x, y, width: size(x, right)?, height: size(y, bottom)? })
+    }
 }
 
 /// The whole keyboard is taken.
@@ -84,6 +100,8 @@ struct Writing {
     /// Keys held since before that.
     stale: Vec<u8>,
     down: Vec<u8>,
+    /// The last one that was released, and when. A key that repeats is pressed again in the same moment.
+    released: (u8, u32),
     /// The line is closed, and the keyboard only waits for its last key to be released.
     closing: Option<Instant>,
     /// Pressed since then, so they are for the game.
@@ -306,21 +324,29 @@ impl Shared {
             let states = c.get_property(false, window, state, AtomEnum::ATOM, 0, 32).ok()?.reply().ok()?;
             Some(states.value32()?.any(|state| state == whole))
         };
-        if is_whole() != Some(true) {
-            return Some(own);
-        }
         let monitors = c.randr_get_monitors(self.root, true).ok().and_then(|reply| reply.reply().ok());
-        let on = |m: &x11rb::protocol::randr::MonitorInfo| {
-            let (left, top) = (i32::from(m.x), i32::from(m.y));
-            (left..left + i32::from(m.width)).contains(&x) && (top..top + i32::from(m.height)).contains(&y)
-        };
-        let monitor = monitors.and_then(|reply| reply.monitors.into_iter().find(on));
-        Some(monitor.map_or(own, |m| Place {
-            x: m.x.into(),
-            y: m.y.into(),
-            width: m.width.into(),
-            height: m.height.into(),
-        }))
+        // A monitor may be larger than what is drawn on it.
+        let all = c.get_geometry(self.root).ok()?.reply().ok()?;
+        let all = Place { x: 0, y: 0, width: all.width.into(), height: all.height.into() };
+        let monitors: Vec<Place> = monitors
+            .into_iter()
+            .flat_map(|reply| reply.monitors)
+            .map(|m| Place { x: m.x.into(), y: m.y.into(), width: m.width.into(), height: m.height.into() })
+            .filter_map(|monitor| monitor.within(all))
+            .collect();
+        if monitors.is_empty() {
+            return own.within(all);
+        }
+        if is_whole() == Some(true)
+            && let Some(monitor) = monitors.iter().find(|m| m.contains(x, y))
+        {
+            return Some(*monitor);
+        }
+        // What lies outside of the screen cannot be read. Of a window on two monitors, the larger part counts.
+        monitors
+            .iter()
+            .filter_map(|monitor| own.within(*monitor))
+            .max_by_key(|p| u64::from(p.width) * u64::from(p.height))
     }
 
     /// Codes of all keys that are down.
@@ -364,8 +390,9 @@ impl Shared {
         held.iter().filter(|code| **code != key.detail).for_each(|code| self.tell_game(window, *code, false));
         let _ = self.connection.flush();
         let stale = held.into_iter().chain([key.detail]).collect();
-        let (down, after) = (Vec::new(), Vec::new());
-        state.writing = Some(Writing { last: Instant::now(), by: key.detail, stale, down, closing: None, after });
+        let (down, after, released) = (Vec::new(), Vec::new(), (0, 0));
+        let (last, by) = (Instant::now(), key.detail);
+        state.writing = Some(Writing { last, by, stale, down, released, closing: None, after });
         true
     }
 
@@ -381,10 +408,12 @@ impl Shared {
             return;
         }
         writing.last = Instant::now();
-        if !writing.down.contains(&code) {
+        let is_down = writing.down.contains(&code);
+        if !is_down {
             writing.down.push(code);
         }
-        (self.told)(Told::Written { code, state: key.state.into() });
+        let repeats = is_down || writing.released == (code, key.time);
+        (self.told)(Told::Written { code, state: key.state.into(), repeats });
     }
 
     /// Looks up which keys are still down, and frees the keyboard once the line is closed and they are not.
@@ -461,8 +490,12 @@ impl Shared {
                         self.written(writing, &key);
                     }
                 }
-                Some(Event::KeyRelease(_)) if self.state.lock().unwrap().writing.is_some() => {
-                    self.let_go(&mut self.state.lock().unwrap());
+                Some(Event::KeyRelease(key)) if self.state.lock().unwrap().writing.is_some() => {
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(writing) = &mut state.writing {
+                        writing.released = (key.detail, key.time);
+                    }
+                    self.let_go(&mut state);
                 }
                 Some(Event::KeyPress(key)) => {
                     let held = u16::from(key.state) & 0xff & !LOCKS[3];

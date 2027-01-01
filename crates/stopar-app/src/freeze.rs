@@ -32,15 +32,18 @@ pub enum Holder {
     Lua {
         in_scripts: bool,
     },
-    /// An agent, and the user has agreed to exactly this.
-    AgentAsked,
+    /// An agent, and the user has agreed to exactly this. With `data` they have agreed to it in memory that is only for
+    /// values, so it never goes anywhere else, also when a pointer leads elsewhere later or the memory changes.
+    AgentAsked {
+        data: bool,
+    },
     /// An agent that may change values without a question: only into data of the game that the user has not set.
     AgentAlone,
 }
 
 impl Holder {
     pub fn is_agent(self) -> bool {
-        matches!(self, Self::AgentAsked | Self::AgentAlone)
+        matches!(self, Self::AgentAsked { .. } | Self::AgentAlone)
     }
 
     fn is_lua(self) -> bool {
@@ -150,14 +153,19 @@ impl Shared {
                 Some(maps) if holds_code(maps, addr, len, true) => Some(Paused::Code),
                 _ => Some(Paused::NotWritable),
             },
+            Holder::AgentAsked { data: true } => match maps {
+                Some(maps) if holds_only_data(maps, addr, len) => None,
+                Some(maps) if holds_code(maps, addr, len, true) => Some(Paused::Code),
+                _ => Some(Paused::NotWritable),
+            },
             // A pointer may lead elsewhere each time, also into code, which must not be overwritten.
-            Holder::User | Holder::AgentAsked if f.checked != Some(addr) => {
+            Holder::User | Holder::AgentAsked { .. } if f.checked != Some(addr) => {
                 let maps = maps::read(self.memory.pid());
                 let is_code = maps.map_or(true, |maps| holds_code(&maps, addr, len, false));
                 f.checked = (!is_code).then_some(addr);
                 is_code.then_some(Paused::Code)
             }
-            Holder::User | Holder::AgentAsked => None,
+            Holder::User | Holder::AgentAsked { .. } => None,
         };
         if f.paused.is_none() {
             self.write(f, addr);
@@ -177,7 +185,7 @@ impl Shared {
     }
 
     fn round(&self, state: &mut State) {
-        let each_time = |h: Holder| h.is_lua() || h == Holder::AgentAlone;
+        let each_time = |h: Holder| h.is_lua() || matches!(h, Holder::AgentAlone | Holder::AgentAsked { data: true });
         let maps = state.frozen.iter().any(|f| each_time(f.held.holder));
         let maps = maps.then(|| maps::read(self.memory.pid()).ok()).flatten();
         let mut of_others = Vec::new();

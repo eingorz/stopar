@@ -533,6 +533,9 @@ fn guided_summary(session: &mut Session, summary: &guided::Summary, keys: Value)
     out["ended"] = format!("Because {}.", summary.end.text()).into();
     out["rounds"] = rounds.into();
     out["player_keys"] = keys;
+    if let Some(number) = &summary.again {
+        out["began_again_from"] = number.as_str().into();
+    }
     if let Some(why) = summary.unused {
         out["number_not_used"] = format!("Because {why}.").into();
     }

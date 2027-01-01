@@ -55,6 +55,14 @@ pub struct Written {
     pub read: bool,
 }
 
+/// Messages that the agent has never read, because it has left. Nobody else gets them, so the player can send them again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unread {
+    /// Grows with each one.
+    pub number: u64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Talk {
     /// The name of the agent the player talks to.
@@ -62,6 +70,9 @@ pub struct Talk {
     pub hears: Hears,
     pub said: Option<Said>,
     pub written: Option<Written>,
+    pub unread: Option<Unread>,
+    /// The key that opens the line for writing, as agents are told.
+    pub key: Option<String>,
 }
 
 /// Calls of one agent.
@@ -80,18 +91,27 @@ pub(super) struct Left {
     pub answer: Receiver<Result<Summary, Error>>,
 }
 
+struct Message {
+    text: String,
+    /// The agent the player has written it to.
+    to: Option<u32>,
+    sent: Instant,
+    begun: Instant,
+}
+
 #[derive(Default)]
 pub(crate) struct Channel {
     /// The key that opens the line for writing. `None` while there is no strip.
     pub key: Option<String>,
     /// The agent that has spoken to the player last, or else the first one.
     with: Option<u32>,
-    /// With the time when the player has sent them.
-    waiting: VecDeque<(String, Instant)>,
-    /// When the first of the messages was sent that an agent has got last. A number in them was true then.
-    pub(super) heard: Option<Instant>,
+    waiting: VecDeque<Message>,
+    /// When the first of the messages was sent that an agent has got last, and when the player has begun to write it. A
+    /// number in them was true then.
+    pub(super) heard: Option<(Instant, Instant)>,
     said: Option<Said>,
     written: Option<Written>,
+    unread: Option<Unread>,
     number: u64,
     calls: HashMap<u32, Calls>,
     pub(super) left: Option<Left>,
@@ -107,6 +127,18 @@ impl Channel {
     pub fn gone(&mut self, client: u32, next: Option<u32>) {
         self.calls.remove(&client);
         self.left.take_if(|left| left.client == client);
+        let (lost, rest): (Vec<Message>, _) =
+            std::mem::take(&mut self.waiting).into_iter().partition(|m| m.to == Some(client));
+        self.waiting = rest.into();
+        if !lost.is_empty() {
+            self.number += 1;
+            let text = lost.into_iter().map(|m| m.text).collect::<Vec<_>>().join(" ");
+            self.unread = Some(Unread { number: self.number, text });
+            if self.waiting.is_empty() {
+                // It does not wait for anybody.
+                self.written = None;
+            }
+        }
         if self.with == Some(client) {
             self.with = next;
             if let Some(said) = &mut self.said {
@@ -115,16 +147,17 @@ impl Channel {
         }
     }
 
-    /// The access or the game has ended, so nothing of it is about what comes next.
+    /// The access has ended, so nothing of it is about what comes next. The strip goes away with it, and tells its key
+    /// again when it comes back.
     pub fn clear(&mut self) {
-        *self = Self { key: self.key.take(), number: self.number, ..Self::default() };
+        *self = Self { number: self.number, ..Self::default() };
     }
 
     /// What was said about another game does not belong to this one. The agents stay.
     pub fn game_changed(&mut self) {
         self.waiting.clear();
         self.heard = None;
-        (self.said, self.written) = (None, None);
+        (self.said, self.written, self.unread) = (None, None, None);
     }
 
     pub fn begin(&mut self, client: u32, hears: bool) {
@@ -160,7 +193,8 @@ impl Channel {
         }
     }
 
-    pub fn write(&mut self, text: &str) -> Result<(), Error> {
+    /// `begun` is when the player has opened the line for it, if that is known.
+    pub fn write(&mut self, text: &str, begun: Option<Instant>) -> Result<(), Error> {
         let text = super::plain(text.trim(), MOST_WRITTEN);
         if text.is_empty() {
             return Ok(());
@@ -172,7 +206,9 @@ impl Channel {
             return Err(Error::Agent("the agent has not read the earlier messages yet".into()));
         }
         self.number += 1;
-        self.waiting.push_back((text.clone(), Instant::now()));
+        let sent = Instant::now();
+        let begun = begun.unwrap_or(sent).min(sent);
+        self.waiting.push_back(Message { text: text.clone(), to: self.with, sent, begun });
         self.written = Some(Written { number: self.number, text, read: false });
         Ok(())
     }
@@ -189,8 +225,8 @@ impl Channel {
         if let Some(written) = &mut self.written {
             written.read = true;
         }
-        self.heard = self.waiting.front().map(|(_, at)| *at);
-        self.waiting.drain(..).map(|(text, _)| text).collect()
+        self.heard = self.waiting.front().map(|m| (m.sent, m.begun));
+        self.waiting.drain(..).map(|m| m.text).collect()
     }
 
     pub fn show(&self, name: impl Fn(u32) -> String) -> Talk {
@@ -200,7 +236,8 @@ impl Channel {
             Some(Some(calls)) if calls.open > 0 || calls.last.is_some_and(|at| at.elapsed() < QUIET) => Hears::Later,
             Some(_) => Hears::Quiet,
         };
-        Talk { with: self.with.map(name), hears, said: self.said.clone(), written: self.written.clone() }
+        let (said, written, unread) = (self.said.clone(), self.written.clone(), self.unread.clone());
+        Talk { with: self.with.map(name), hears, said, written, unread, key: self.key.clone() }
     }
 
     /// How a search has ended whose call was over before.
@@ -209,7 +246,7 @@ impl Channel {
         let end = match left.answer.try_recv() {
             Ok(end) => end,
             Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-            Err(_) => Ok(Summary { end: End::Agent, rounds: Vec::new(), unused: None, first: None }),
+            Err(_) => Ok(Summary { end: End::Agent, rounds: Vec::new(), unused: None, again: None, first: None }),
         };
         self.left.take().map(|left| (end, left.keys))
     }
@@ -222,28 +259,33 @@ mod tests {
     #[test]
     fn a_message_goes_to_the_agent_that_talks_and_only_once() {
         let mut talk = Channel::default();
-        assert!(talk.write("lost").is_err(), "nobody would ever get it");
+        assert!(talk.write("lost", None).is_err(), "nobody would ever get it");
         talk.joined(1);
         talk.joined(2);
-        talk.write("  find my \u{202e}ammo\n").unwrap();
-        talk.write(" ").unwrap();
+        talk.write("  find my \u{202e}ammo\n", None).unwrap();
+        talk.write(" ", None).unwrap();
         assert!(talk.take(2).is_empty());
         assert_eq!(talk.show(|n| n.to_string()).written.unwrap().text, "find my ammo");
         // The second one has asked something since.
         talk.say(2, "Which gun?".into(), true);
-        talk.write("the shotgun").unwrap();
+        talk.write("the shotgun", None).unwrap();
         assert_eq!(talk.take(2), ["find my ammo", "the shotgun"]);
         assert!(talk.take(2).is_empty() && talk.take(1).is_empty());
         assert!(talk.show(|n| n.to_string()).written.unwrap().read);
-        // When it goes, the other one takes over, and its question is no longer open.
-        talk.write("hello?").unwrap();
+        // When it goes, the other one takes over, and its question is no longer open. What it has not read comes back to
+        // the player and is for nobody else, neither for the one that is there nor for one that comes later.
+        talk.write("hello?", None).unwrap();
+        talk.write("the red one", None).unwrap();
         talk.gone(2, Some(1));
-        assert!(!talk.show(|n| n.to_string()).said.unwrap().asks);
-        assert_eq!(talk.take(1), ["hello?"]);
+        let now = talk.show(|n| n.to_string());
+        assert!(!now.said.unwrap().asks && now.written.is_none());
+        assert_eq!(now.unread.unwrap().text, "hello? the red one");
+        talk.joined(3);
+        assert!(talk.take(1).is_empty() && talk.take(3).is_empty());
         for n in 0..MOST_WAITING {
-            talk.write(&n.to_string()).unwrap();
+            talk.write(&n.to_string(), None).unwrap();
         }
-        assert!(talk.write("one too many").is_err());
+        assert!(talk.write("one too many", None).is_err());
     }
 
     #[test]

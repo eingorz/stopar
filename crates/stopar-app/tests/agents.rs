@@ -50,6 +50,7 @@ struct Game {
     child: std::process::Child,
     memory: Memory,
     health: u64,
+    units: u64,
 }
 
 impl Game {
@@ -65,9 +66,13 @@ impl Game {
             text = fs::read_to_string(&report).unwrap_or_default();
             text.ends_with(".\n")
         });
-        let health = text.split(' ').find_map(|pair| pair.strip_prefix("health_int=")).unwrap();
+        let at = |name: &str| {
+            let found = text.split(' ').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='));
+            u64::from_str_radix(found.unwrap(), 16).unwrap()
+        };
+        let (health, units) = (at("health_int"), at("units"));
         let memory = Memory::open(child.id() as i32).unwrap();
-        Self { child, memory, health: u64::from_str_radix(health, 16).unwrap() }
+        Self { child, memory, health, units }
     }
 
     fn get(&self) -> u32 {
@@ -81,6 +86,15 @@ impl Game {
     fn is_in(&self, answer: &Value) -> bool {
         let address = format!("{:X}", self.health);
         answer["rows"].as_array().is_some_and(|rows| rows.iter().any(|r| r["address"] == address.as_str()))
+    }
+}
+
+impl Game {
+    /// Three numbers that nothing else changes.
+    fn units(&self, amounts: &[u32; 3]) {
+        for (at, amount) in (self.units..).step_by(12).zip(amounts) {
+            self.memory.write(at + 8, &amount.to_le_bytes()).unwrap();
+        }
     }
 }
 
@@ -753,7 +767,7 @@ fn the_player_leads_a_search_with_two_keys() {
 #[test]
 fn the_player_and_the_agent_talk_in_the_game() {
     let user = User::with_agents("talk");
-    let write = |text: &str| user.ask(Command::TellAgent { text: text.into() });
+    let write = |text: &str| user.ask(Command::TellAgent { text: text.into(), begun: None });
     assert!(write("hello").is_err(), "nobody is there");
     let mut agent = user.agent();
     // Without a strip, the agent has to use the chat.
@@ -813,7 +827,7 @@ fn a_program_that_cannot_wait_long_is_told_to_call_again() {
     let mut claude = user.agent_named("claude-code");
     let id = claude.start("wait_for_player", json!({}));
     sleep(Duration::from_millis(600));
-    user.ask(Command::TellAgent { text: "late".into() }).unwrap();
+    user.ask(Command::TellAgent { text: "late".into(), begun: None }).unwrap();
     assert_eq!(claude.wait(id).unwrap().unwrap()["player_says"], json!(["late"]));
 }
 
@@ -830,7 +844,7 @@ fn a_message_during_a_search_reaches_the_agent_at_once() {
     let search = json!({"instruction": "Fire", "change": "decreased"});
     let id = agent.start("search_with_player", search.clone());
     user.sound();
-    user.ask(Command::TellAgent { text: "it is health, not ammo".into() }).unwrap();
+    user.ask(Command::TellAgent { text: "it is health, not ammo".into(), begun: None }).unwrap();
     let answer = agent.wait(id).unwrap().unwrap();
     assert_eq!(answer["player_says"], json!(["it is health, not ammo"]), "{answer}");
     assert!(answer["search_with_player_runs"] == true && user.info().guided.is_some(), "{answer}");
@@ -839,7 +853,7 @@ fn a_message_during_a_search_reaches_the_agent_at_once() {
     assert_eq!(user.info().guided_ended, 1);
     let id = agent.start("search_with_player", search);
     user.sound();
-    user.ask(Command::TellAgent { text: "ok".into() }).unwrap();
+    user.ask(Command::TellAgent { text: "ok".into(), begun: None }).unwrap();
     assert_eq!(agent.wait(id).unwrap().unwrap()["player_says"], json!(["ok"]));
     // Its end comes to the agent that waits for the player.
     let id = agent.start("wait_for_player", json!({}));
@@ -862,7 +876,7 @@ fn a_message_during_a_search_reaches_the_agent_at_once() {
     for leaves in [false, true] {
         let id = agent.start("search_with_player", json!({"instruction": "Fire", "change": "decreased"}));
         user.sound();
-        user.ask(Command::TellAgent { text: "stop".into() }).unwrap();
+        user.ask(Command::TellAgent { text: "stop".into(), begun: None }).unwrap();
         agent.wait(id).unwrap().unwrap();
         if leaves {
             agent.stream.shutdown(std::net::Shutdown::Both).unwrap();
@@ -896,7 +910,7 @@ fn a_message_that_waits_begins_no_search_and_ends_none() {
     user.open(&game);
     let mut agent = user.agent();
     let search = json!({"instruction": "Fire", "change": "decreased"});
-    let write = |text: &str| user.ask(Command::TellAgent { text: text.into() }).unwrap();
+    let write = |text: &str| user.ask(Command::TellAgent { text: text.into(), begun: None }).unwrap();
     write("the shotgun");
     write("please");
     let answer = agent.call("search_with_player", search.clone()).unwrap();
@@ -958,7 +972,7 @@ fn a_number_from_the_player_is_a_round_of_the_same_search() {
     };
     // The player has told a number, and the agent goes on with it.
     let tell = |agent: &mut Agent, id: u32, value: u32| {
-        user.ask(Command::TellAgent { text: format!("its {value} now") }).unwrap();
+        user.ask(Command::TellAgent { text: format!("its {value} now"), begun: None }).unwrap();
         assert_eq!(agent.wait(id).unwrap().unwrap()["player_says"], json!([format!("its {value} now")]));
     };
     for first in [None, Some(700_000)] {
@@ -975,7 +989,7 @@ fn a_number_from_the_player_is_a_round_of_the_same_search() {
             let id = agent.start("search_with_player", search(old));
             until("the agent waits", || user.info().talk.hears == Hears::AtOnce);
             assert!(user.info().guided.unwrap().rounds.is_empty());
-            user.ask(Command::TellAgent { text: "hm".into() }).unwrap();
+            user.ask(Command::TellAgent { text: "hm".into(), begun: None }).unwrap();
             agent.wait(id).unwrap().unwrap();
         }
         let id = agent.start("search_with_player", search(Some(699_990)));
@@ -1051,7 +1065,7 @@ fn number_never_loses_the_value(case: &str) {
         user.press(PlayerKey::Changed);
         game.set(799_999);
     }
-    user.ask(Command::TellAgent { text: "a number".into() }).unwrap();
+    user.ask(Command::TellAgent { text: "a number".into(), begun: None }).unwrap();
     agent.wait(id).unwrap().unwrap();
     let mut value = json!(game.get());
     match case {
@@ -1084,6 +1098,116 @@ fn number_never_loses_the_value(case: &str) {
         ["a key since", "another number"].contains(&case),
         "{case}: {answer}"
     );
+}
+
+/// The player fires while Stopar reads, so the right address is lost, and then writes the number. The agent answers long
+/// after that.
+fn a_late_agent_brings_the_value_back(case: &str) {
+    let name = format!("late-{}", case.replace(' ', "-"));
+    let user = User::with_agents(&name);
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let game = Game::start(&name);
+    user.open(&game);
+    let mut agent = user.agent();
+    let args = |value: u32| json!({"instruction": "Fire", "change": "decreased", "until_results": 2, "value": value});
+    // Other addresses of the program have it all the time, so there is always something left of the first values.
+    let first = 4242;
+    game.units(&[first; 3]);
+    let is_read = |rounds: usize| {
+        let finished = matches!(user.ask(Command::JobStatus), Ok(Reply::Job(stopar_app::JobState::Finished(_))));
+        finished && user.info().guided.is_some_and(|g| g.rounds.len() == rounds)
+    };
+    // Where the first values are spoiled, they never had the value of the game.
+    let in_first = ["the first values", "a slow writer", "a key after it"].contains(&case);
+    game.set(if in_first { first - 1 } else { first });
+    let id = agent.start("search_with_player", args(first));
+    until("the first values", || is_read(0));
+    let mut begun = Some(Instant::now());
+    if case == "a slow writer" {
+        sleep(Duration::from_millis(1200));
+    }
+    if !in_first {
+        user.sound();
+        sleep(Duration::from_millis(1050));
+        // The key comes, but the game takes the round away only after that was read.
+        user.press(PlayerKey::Changed);
+        until("the round", || is_read(1));
+        game.set(first - 1);
+        assert_eq!(user.info().guided.unwrap().results, Some(0));
+        begun = None;
+        if case == "nothing left" {
+            // Long after the round, so that only what it has left says that it was wrong.
+            sleep(Duration::from_millis(1200));
+        }
+    }
+    user.ask(Command::TellAgent { text: "a number".into(), begun }).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    sleep(Duration::from_millis(1200));
+    if case == "a key after it" {
+        // Nothing has happened since, so the number still holds, and there is a round after the spoiled values.
+        user.press(PlayerKey::Same);
+        until("the round", || user.info().guided.is_some_and(|g| !g.rounds.is_empty() || g.results == Some(0)));
+        sleep(Duration::from_millis(1200));
+    }
+    let id = agent.start("search_with_player", args(first - 1));
+    while settled(&user).is_some() {
+        fire(&user, &game);
+    }
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert!(game.is_in(&answer), "{case}: {answer}");
+    assert_eq!(answer["began_again_from"], (first - 1).to_string(), "{case}: {answer}");
+}
+
+#[test]
+fn first_values_read_before_a_late_number_are_read_again() {
+    a_late_agent_brings_the_value_back("the first values");
+}
+
+#[test]
+fn a_number_counts_from_when_the_player_began_to_write() {
+    a_late_agent_brings_the_value_back("a slow writer");
+}
+
+#[test]
+fn a_number_brings_back_what_a_wrong_round_has_lost() {
+    a_late_agent_brings_the_value_back("nothing left");
+}
+
+#[test]
+fn a_number_goes_behind_all_rounds_that_it_shows_to_be_wrong() {
+    a_late_agent_brings_the_value_back("a key after it");
+}
+
+/// Two rounds lie between the one that was spoiled and the number, and other addresses are left.
+#[test]
+fn a_spoiled_round_with_another_one_after_it_is_forgotten() {
+    let user = User::with_agents("two-rounds");
+    user.ask(Command::AgentStrip(Some("Delete".into()))).unwrap();
+    let game = Game::start("two-rounds");
+    user.open(&game);
+    let mut agent = user.agent();
+    game.set(900_000);
+    let begin = json!({"instruction": "Fire", "change": "changed", "until_results": 1});
+    let id = agent.start("search_with_player", begin);
+    user.sound();
+    sleep(Duration::from_millis(1050));
+    // Three other values change now and then stay as they are.
+    game.units(&[77, 78, 79]);
+    user.press(PlayerKey::Changed);
+    until("the round", || user.info().guided.is_some_and(|g| g.rounds.len() == 1 && !g.reading));
+    game.set(899_999);
+    user.ask(Command::TellAgent { text: "its 899999".into(), begun: None }).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    sleep(Duration::from_millis(1100));
+    user.press(PlayerKey::Same);
+    assert!(settled(&user).is_some_and(|g| g.rounds.len() == 2 && g.results > Some(0)));
+    let args = json!({"instruction": "Fire", "change": "changed", "until_results": 1, "value": 899_999});
+    let id = agent.start("search_with_player", args);
+    while settled(&user).is_some() {
+        fire(&user, &game);
+    }
+    let answer = agent.wait(id).unwrap().unwrap();
+    assert!(game.is_in(&answer) && answer["began_again_from"] == "899999", "{answer}");
 }
 
 #[test]
@@ -2162,4 +2286,89 @@ fn without_a_game_agents_learn_what_the_user_has_to_do() {
     assert!(receiver.recv().unwrap().unwrap_err().to_string().contains("another window"));
     // A session without its own thread cannot let anybody in.
     assert!(Session::default().execute(Origin::User, Command::AllowAgents { on: true }).is_err());
+}
+
+/// What the strip above the game may not allow, whatever it asks for: memory that can run, bytes, and what belongs to the
+/// user.
+#[test]
+fn only_values_in_data_can_be_allowed_above_the_game() {
+    let user = User::with_agents("above");
+    let mut agent = user.agent();
+    let above = |id: u32| user.ask(Command::AnswerAgentAbove { id, allow: true });
+    let refuse = |id: u32| user.ask(Command::AnswerAgent { id, allow: false, reason: String::new() }).unwrap();
+    let fits = |q: &AgentQuestion| q.change.fits_above();
+    let page = pages(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC) + 4096;
+    let cell = Cell::new(7);
+    let (runs, plain) = (user.number(page), user.number(cell.addr()));
+    let mut last = 0;
+    let bytes = json!({"address": format!("{:X}", cell.addr()), "type": "bytes", "value": "01 02"});
+    for (tool, args, says_runs) in [
+        ("set_value", json!({"entry": runs, "value": 1}), true),
+        ("freeze", json!({"entry": runs, "on": true, "value": 2}), true),
+        ("set_value", bytes, false),
+    ] {
+        let id = agent.start(tool, args);
+        let question = user.question(last);
+        last = question.id;
+        let (AgentChange::Value { runs, .. } | AgentChange::Freeze { runs, .. }) = &question.change else { panic!() };
+        assert!(*runs == says_runs && !fits(&question), "{question:?}");
+        assert!(above(last).is_err() && user.info().question.is_some(), "{tool}");
+        refuse(last);
+        assert!(agent.wait(id).unwrap().is_err());
+        // Three refusals in a row would make a pause.
+        let id = agent.start("set_value", json!({"entry": plain, "value": 7 + last}));
+        last = user.question(last).id;
+        above(last).unwrap();
+        agent.wait(id).unwrap().unwrap();
+    }
+    assert_eq!(read(page), 0);
+
+    // The user has frozen it, so only the window says so and lets it go. What the agent has frozen, both can.
+    user.ask(Command::Freeze { key: Key::from_number(plain), on: true }).unwrap();
+    let id = agent.start("freeze", json!({"entry": plain, "on": false}));
+    let question = user.question(last);
+    assert!(matches!(question.change, AgentChange::Release { holder: stopar_app::FrozenBy::User, .. }));
+    assert!(!fits(&question) && above(question.id).is_err());
+    user.answer(question.id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    last = question.id;
+    for on in [true, false] {
+        let id = agent.start("freeze", json!({"entry": plain, "on": on}));
+        last = user.question(last).id;
+        above(last).unwrap();
+        agent.wait(id).unwrap().unwrap();
+    }
+}
+
+/// The memory changes after the question has appeared, and later under a value that is frozen.
+#[test]
+fn an_answer_above_the_game_is_only_for_memory_that_holds_just_data() {
+    let user = User::with_agents("above-later");
+    let mut agent = user.agent();
+    let page = pages(libc::PROT_READ | libc::PROT_WRITE);
+    let protect = |how| {
+        // SAFETY: the mapping of this test, which nothing runs.
+        assert_eq!(unsafe { libc::mprotect(page as *mut libc::c_void, 4096, how) }, 0);
+    };
+    let entry = user.number(page);
+    let id = agent.start("freeze", json!({"entry": entry, "on": true, "value": 5}));
+    let first = user.question(0);
+    assert!(first.change.fits_above());
+    protect(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
+    user.ask(Command::AnswerAgentAbove { id: first.id, allow: true }).unwrap();
+    let second = user.question(first.id);
+    assert!(second.again && !second.change.fits_above() && read(page) == 0, "{second:?}");
+    protect(libc::PROT_READ | libc::PROT_WRITE);
+    // Back again, so there is a third one, which is about data.
+    user.answer(second.id, true).unwrap();
+    let third = user.question(second.id);
+    user.ask(Command::AnswerAgentAbove { id: third.id, allow: true }).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    until("the frozen value", || read(page) == 5);
+    protect(libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC);
+    sleep(Duration::from_millis(50));
+    // SAFETY: as above.
+    unsafe { (page as *mut u32).write_volatile(9) };
+    sleep(Duration::from_millis(100));
+    assert_eq!(read(page), 9, "it was written where it can run now");
 }

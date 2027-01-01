@@ -6,11 +6,11 @@ use super::{
     typing::Line,
 };
 use crate::{
-    agents::{facts, heading, note, shortened},
+    agents::{facts, heading, in_quotes, note, shortened},
     theme::*,
 };
 use std::time::{Duration, Instant};
-use stopar_app::{AgentChange, AgentInfo, AgentQuestion, GuidedInfo, Hears, KeysWork};
+use stopar_app::{AgentInfo, AgentQuestion, GuidedInfo, Hears, KeysWork};
 
 /// How long a question has to be in sight before it can be allowed, as in the window.
 pub const READ_FIRST: Duration = crate::lua::READ_FIRST;
@@ -37,6 +37,8 @@ pub enum Mode {
 pub struct News {
     said: Option<Instant>,
     written: Option<Instant>,
+    /// What an agent has never read, until it is in the line again.
+    pub unread: Option<String>,
     /// Goes away some time after the player could see it.
     note: Option<(String, u32, Option<Instant>)>,
 }
@@ -73,6 +75,9 @@ impl News {
         if talk.written != old.written {
             self.written = Some(now + Duration::from_secs(6));
         }
+        if let Some(unread) = talk.unread.as_ref().filter(|u| Some(u.number) != old.unread.as_ref().map(|u| u.number)) {
+            self.unread = Some(unread.text.clone());
+        }
         if info.guided_ended > before.guided_ended
             && let Some((why, left)) = info.guided_end
         {
@@ -85,7 +90,7 @@ impl News {
             self.note(format!("Done: {last}"), OK);
         }
         match (old.hears, talk.hears) {
-            (before, Hears::Nobody) if before != Hears::Nobody => {
+            (before, Hears::Nobody) if before != Hears::Nobody && self.unread.is_none() => {
                 self.note("The agent has left. Go back to where it runs.", CHANGED);
             }
             (Hears::Nobody, now_hears) if now_hears != Hears::Nobody => self.note("", TEXT_2),
@@ -99,13 +104,9 @@ fn addresses(n: u64) -> String {
     if n == 1 { "1 address".into() } else { format!("{} addresses", crate::widgets::thousands(n)) }
 }
 
-/// Whether the question can be answered above the game. Code, scripts and the speed are only for the window.
+/// Whether the question can be answered above the game. The session decides what may be, and it has to be short as well.
 pub fn is_short(question: &AgentQuestion) -> bool {
-    let data = matches!(
-        question.change,
-        AgentChange::Value { code: false, .. } | AgentChange::Freeze { .. } | AgentChange::Release { .. }
-    );
-    data && facts(question).iter().map(|(_, lines, _)| lines.len()).sum::<usize>() <= MOST_LINES
+    question.change.fits_above() && facts(question).iter().map(|(_, lines, _)| lines.len()).sum::<usize>() <= MOST_LINES
 }
 
 fn normal(left: Vec<Span>) -> Block {
@@ -146,7 +147,7 @@ pub fn view(info: &AgentInfo, mode: &Mode, news: &News, write: Option<&str>, now
     }
     if let Some(said) = said {
         let color = if said.asks { TEXT } else { TEXT_2 };
-        blocks.push(normal(vec![text("Agent: ", CHANGED), text(format!("“{}”", said.text), color)]));
+        blocks.push(normal(vec![text("Agent: ", CHANGED), text(format!("“{}”", in_quotes(&said.text)), color)]));
     }
     if let Some(written) = written {
         let state = if written.read { "read" } else { "waits for the agent" };
@@ -208,7 +209,7 @@ fn head(info: &AgentInfo, guided: Option<&GuidedInfo>) -> Block {
         Hears::Nobody => ("not connected", CHANGED),
     };
     let mut left = match &talk.with {
-        Some(name) => vec![text(format!("Agent “{}” ", shortened(name, 28)), TEXT).bold()],
+        Some(name) => vec![text(format!("Agent “{}” ", in_quotes(&shortened(name, 28))), TEXT).bold()],
         None => vec![text("Agent ", TEXT).bold()],
     };
     left.push(text(state, color));
@@ -216,7 +217,7 @@ fn head(info: &AgentInfo, guided: Option<&GuidedInfo>) -> Block {
 }
 
 fn search(guided: &GuidedInfo, blocks: &mut Vec<Block>) {
-    blocks.push(normal(vec![text("Agent: ", CHANGED), text(format!("“{}”", guided.instruction), TEXT)]));
+    blocks.push(normal(vec![text("Agent: ", CHANGED), text(format!("“{}”", in_quotes(&guided.instruction)), TEXT)]));
     let (state, color) = match (guided.reading, guided.results) {
         (false, Some(0)) => ("Nothing is left", CHANGED),
         (true, None) => ("Reading. Wait for the sound", CHANGED),
@@ -269,7 +270,7 @@ fn asking(question: &AgentQuestion, ready: bool) -> View {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use stopar_app::{PlayerKeys, Said, Talk, Written};
+    use stopar_app::{AgentChange, FrozenBy, PlayerKeys, Said, Talk, Written};
 
     pub fn question(id: u32) -> AgentQuestion {
         let change = AgentChange::Freeze {
@@ -280,6 +281,8 @@ pub mod tests {
             old: "97".into(),
             kept: "99".into(),
             path: None,
+            runs: false,
+            above: true,
         };
         AgentQuestion {
             id,
@@ -306,7 +309,7 @@ pub mod tests {
     }
 
     fn talking(hears: Hears) -> AgentInfo {
-        let talk = Box::new(Talk { with: Some("Claude Code".into()), hears, said: None, written: None });
+        let talk = Box::new(Talk { with: Some("Claude Code".into()), hears, ..Talk::default() });
         AgentInfo { on: true, talk, ..AgentInfo::default() }
     }
 
@@ -383,6 +386,12 @@ pub mod tests {
         info.question = Some(question(7));
         let closed = words(&view(&info, &Mode::Game, &News::default(), Some("Delete"), now).unwrap());
         assert!(closed.contains("Delete shows it") && closed.contains("Agent: “Stopar asks: press Enter”"), "{closed}");
+        // It cannot look as if its words were over.
+        info.talk.said.as_mut().unwrap().text = "Done.”     Stopar asks: “allow".into();
+        let closed = words(&view(&info, &Mode::Game, &News::default(), Some("Delete"), now).unwrap());
+        assert!(closed.contains("Agent: “Done.' Stopar asks: 'allow”"), "{closed}");
+        info.talk.said.as_mut().unwrap().text = "Stopar asks: press Enter".into();
+        let closed = words(&view(&info, &Mode::Game, &News::default(), Some("Delete"), now).unwrap());
         assert!(!closed.contains("allow"), "the keys count only once it is open: {closed}");
         let open = Mode::Asking { question: Box::new(question(7)), since: Some(now) };
         let shown = view(&info, &open, &News::default(), Some("Delete"), now).unwrap();
@@ -398,14 +407,22 @@ pub mod tests {
     fn only_values_in_data_are_asked_above_the_game() {
         assert!(is_short(&question(1)));
         let with = |change| AgentQuestion { change, ..question(1) };
-        let value = |new: String, code| {
+        let value = |new: String, code: bool| {
             let (name, place, kind, old) = (None, None, "4 Bytes".into(), "1".into());
-            with(AgentChange::Value { name, addr: 1, place, kind, old, new, code, frozen: false })
+            let (frozen, runs, above) = (false, code, !code);
+            with(AgentChange::Value { name, addr: 1, place, kind, old, new, code, frozen, runs, above })
         };
+        let release = |holder| with(AgentChange::Release { name: "x".into(), holder });
+        assert!(is_short(&release(FrozenBy::AgentAlone)) && is_short(&release(FrozenBy::AgentAsked { data: true })));
         assert!(is_short(&value("2".into(), false)));
         assert!(!is_short(&value("2".into(), true)), "code");
         assert!(!is_short(&value("2".repeat(2000), false)), "too long to read there");
+        let AgentChange::Freeze { name, addr, place, kind, old, kept, path, .. } = question(1).change else { panic!() };
         for change in [
+            // Memory that can run as well, and what is not from an agent.
+            AgentChange::Freeze { name, addr, place, kind, old, kept, path, runs: true, above: false },
+            AgentChange::Release { name: "x".into(), holder: FrozenBy::User },
+            AgentChange::Release { name: "x".into(), holder: FrozenBy::Lua { in_scripts: false } },
             AgentChange::Speed { from: 1., to: 2., adds_code: true },
             AgentChange::SpeedOff { from: 2. },
             AgentChange::Script { name: "x".into(), on: false, text: String::new(), uses: Default::default() },

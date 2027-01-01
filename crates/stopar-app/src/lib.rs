@@ -23,7 +23,7 @@ mod worker;
 
 pub use agent::{
     AgentChange, AgentClient, AgentInfo, AgentLine, AgentLineState, AgentQuestion, GuidedInfo, GuidedRound, Hears,
-    KeysWork, MOST_WRITTEN, PlayerKey, PlayerKeys, Said, Talk, Written,
+    KeysWork, MOST_WRITTEN, PlayerKey, PlayerKeys, Said, Talk, Unread, Written,
 };
 pub use freeze::{Held, Holder as FrozenBy, Taken};
 pub use lua::{
@@ -512,6 +512,8 @@ pub enum Command {
     /// A message that the player has written there.
     TellAgent {
         text: String,
+        /// When they have begun to write it. A number in it was true then.
+        begun: Option<Instant>,
     },
     /// Who is connected, what agents do, and the change they want.
     AgentInfo,
@@ -521,6 +523,11 @@ pub enum Command {
         id: u32,
         allow: bool,
         reason: String,
+    },
+    /// The same from the strip above the game. Only what [`AgentChange::fits_above`] can be allowed there.
+    AnswerAgentAbove {
+        id: u32,
+        allow: bool,
     },
     JobStatus,
     /// Waits for the running job, at most for `time`.
@@ -566,7 +573,8 @@ impl Command {
             | Command::EndGuided
             | Command::AgentStrip(_)
             | Command::TellAgent { .. }
-            | Command::AnswerAgent { .. } => Effect::Inject,
+            | Command::AnswerAgent { .. }
+            | Command::AnswerAgentAbove { .. } => Effect::Inject,
             Command::AttachWithHelper { .. } => Effect::Elevate,
             Command::NewTable | Command::OpenTable { .. } | Command::SaveTable { .. } => Effect::File,
             _ => Effect::Read,
@@ -1688,13 +1696,14 @@ impl Session {
                 self.agents.talk.key = key;
                 Ok(Reply::Done)
             }
-            Command::TellAgent { text } => done(self.agents.talk.write(&text)),
+            Command::TellAgent { text, begun } => done(self.agents.talk.write(&text, begun)),
             Command::AgentInfo => {
                 self.guide();
                 self.refresh_question();
                 Ok(Reply::Agents(self.agents.info()))
             }
-            Command::AnswerAgent { id, allow, reason } => done(self.answer_agent(id, allow, &reason)),
+            Command::AnswerAgent { id, allow, reason } => done(self.answer_agent(id, allow, &reason, false)),
+            Command::AnswerAgentAbove { id, allow } => done(self.answer_agent(id, allow, "", true)),
             Command::JobStatus => Ok(Reply::Job(self.scan.state())),
             Command::WaitJob { time } => {
                 let state = self.scan.wait(time);

@@ -10,7 +10,7 @@ mod tools;
 
 pub use change::AgentChange;
 pub use guided::{GuidedInfo, GuidedRound, KeysWork, PlayerKey, PlayerKeys};
-pub use talk::{Hears, MOST_WRITTEN, Said, Talk, Written};
+pub use talk::{Hears, MOST_WRITTEN, Said, Talk, Unread, Written};
 
 use crate::{Command, Config, Error, Key, Origin, scan::Scan, worker::Message};
 use change::Question;
@@ -142,6 +142,7 @@ fn may(command: &Command) -> May {
         | Command::TellAgent { .. }
         | Command::AgentInfo
         | Command::AnswerAgent { .. }
+        | Command::AnswerAgentAbove { .. }
         | Command::SetDiskLimit { .. }
         // Lua and what it does.
         | Command::LuaQuestion
@@ -679,6 +680,7 @@ mod tests {
             // Turning its own access on, and answering its own question.
             Command::AllowAgents { on: true },
             Command::AnswerAgent { id: 1, allow: true, reason: String::new() },
+            Command::AnswerAgentAbove { id: 1, allow: true },
             // Changing values without a question, and the keys of the player.
             Command::LetAgentChange { on: true },
             Command::AgentKeys(PlayerKeys::default()),
@@ -687,7 +689,7 @@ mod tests {
             Command::EndGuided,
             // Speaking for the player.
             Command::AgentStrip(Some("x".into())),
-            Command::TellAgent { text: "yes, do it".into() },
+            Command::TellAgent { text: "yes, do it".into(), begun: None },
             // The choice of the game, with the list of programs and the warning about anti-cheat.
             Command::Attach { pid },
             Command::ListProcesses { root: None },

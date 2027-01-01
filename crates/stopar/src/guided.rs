@@ -285,7 +285,7 @@ impl Main {
                 })
                 .child(mono(thousands(round.results)))
         });
-        let who = crate::agents::shortened(&info.from, 28);
+        let who = crate::agents::in_quotes(&crate::agents::shortened(&info.from, 28));
         column()
             .w(px(560.))
             .child(Self::head(
@@ -296,12 +296,9 @@ impl Main {
                 column()
                     .p(px(14.))
                     .gap(px(14.))
-                    .child(
-                        column()
-                            .gap(px(4.))
-                            .child(small("The agent says"))
-                            .child(div().text_color(rgb(TEXT)).child(format!("“{}”", info.instruction))),
-                    )
+                    .child(column().gap(px(4.)).child(small("The agent says")).child(
+                        div().text_color(rgb(TEXT)).child(format!("“{}”", crate::agents::in_quotes(&info.instruction))),
+                    ))
                     .child(
                         column()
                             .items_center()

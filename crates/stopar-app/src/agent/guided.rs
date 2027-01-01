@@ -10,6 +10,9 @@
 //!
 //! **A number from the player** is a round of its own in the same search, as if it were a key pressed when they wrote it.
 //! It is used only while it is sure to be the one in the game: not once they have pressed the key for a change since.
+//! Agents answer late, so what counts is when the player began to write, not when the agent calls. Everything that was
+//! read up to [`HUMAN`] before that may be from the middle of a change. One such round is taken back; when there are
+//! more, or the first values themselves are among them, the search begins again from the number.
 
 use crate::{
     Command, Error, JobState, Origin, Rule, Selection, Session,
@@ -173,6 +176,8 @@ pub(super) struct Summary {
     pub rounds: Vec<GuidedRound>,
     /// Why a number from the player was not used.
     pub unused: Option<&'static str>,
+    /// The number from which the search has begun again.
+    pub again: Option<String>,
     /// How long the first scan took, and what it takes on the disk.
     pub first: Option<(Duration, u64, u64)>,
 }
@@ -232,6 +237,10 @@ pub(crate) struct Guided {
     /// When they were read, for as long as a key can still show that they were read at a wrong time. Only after that the
     /// player hears the sound, so whoever waits for it is never too early.
     first_ended: Option<Instant>,
+    /// When the first values and then each round that counts were read, for a number that comes late.
+    read: Vec<Instant>,
+    /// It has begun again from this number.
+    again: Option<String>,
     first: Option<(Duration, u64, u64)>,
     rounds: Vec<GuidedRound>,
     done: u64,
@@ -292,6 +301,7 @@ impl Guided {
             scan.take_back()?;
         }
         let Some(last) = self.last.take() else { return Ok(None) };
+        self.read.pop();
         if self.rounds.last().is_some_and(|r| r.number == self.last_round) {
             self.rounds.pop();
         }
@@ -318,6 +328,7 @@ impl super::Agents {
                 end,
                 rounds: guided.rounds,
                 unused: guided.unused,
+                again: guided.again,
                 first: guided.first,
             }));
         }
@@ -352,6 +363,8 @@ impl Session {
             unused: None,
             begun: false,
             first_ended: None,
+            read: Vec::new(),
+            again: None,
             first: None,
             rounds: Vec::new(),
             done: 0,
@@ -384,6 +397,7 @@ impl Session {
     fn read_first_again(&mut self, guided: &mut Guided, number: Option<String>) -> Result<(), Error> {
         guided.plan.value = number;
         (guided.begun, guided.first_ended, guided.results) = (false, None, None);
+        guided.read.clear();
         self.first_guided_scan(guided)
     }
 
@@ -411,7 +425,7 @@ impl Session {
     /// new number from the player is its next round.
     pub(super) fn go_on_guided(&mut self, plan: Plan) -> Result<(), Error> {
         self.guide();
-        let heard = self.agents.talk.heard;
+        let (heard, begun) = self.agents.talk.heard.unzip();
         let Some(guided) = &mut self.agents.guided else { return Ok(()) };
         if (plan.change, &plan.value_type) != (guided.plan.change, &guided.plan.value_type) {
             return Err(Error::Agent(
@@ -428,17 +442,13 @@ impl Session {
         (guided.plan.instruction, guided.plan.until) = (plan.instruction, plan.until);
         let Some(number) = number else { return Ok(()) };
         guided.unused = None;
-        if guided.results == Some(0) {
-            guided.unused = Some("nothing was left any more when it came");
-            return Ok(());
-        }
         if guided.changed.is_some_and(|changed| heard.is_some_and(|heard| changed >= heard)) {
             guided.unused = Some("the player has said since then that the value has changed");
             return Ok(());
         }
         let Some(mut guided) = self.agents.guided.take() else { return Ok(()) };
         guided.number = Some(number.clone());
-        let result = self.next_round(&mut guided, Round::of_number(number), heard.unwrap_or_else(Instant::now));
+        let result = self.number_round(&mut guided, number, begun.unwrap_or_else(Instant::now));
         self.keep_guided(guided, result);
         Ok(())
     }
@@ -465,6 +475,34 @@ impl Session {
         }
         (guided.pending, guided.last) = (left, None);
         Ok(true)
+    }
+
+    /// The player has begun to write this number at that time.
+    fn number_round(&mut self, guided: &mut Guided, number: String, at: Instant) -> Result<(), Error> {
+        let spoiled = guided.read.iter().filter(|read| at < **read + HUMAN).count();
+        // The one before the last is kept only for one step back, and a scan that still runs is another step.
+        let can_go_back = spoiled == 1 && guided.read.len() > 1 && guided.last.is_some() && guided.running.is_none();
+        // When nothing is left, one of the rounds was wrong, and the number is what is known for sure.
+        if !guided.begun || guided.results == Some(0) || spoiled > 0 && !can_go_back {
+            return self.begin_again(guided, number);
+        }
+        match self.next_round(guided, Round::of_number(number.clone()), at) {
+            // The results before it had to make room.
+            Err(Error::StepDropped) => self.begin_again(guided, number),
+            result => result,
+        }
+    }
+
+    /// From the number alone, without anything that was compared before.
+    fn begin_again(&mut self, guided: &mut Guided, number: String) -> Result<(), Error> {
+        if guided.running.take().is_some() {
+            self.scan.cancel();
+        }
+        (guided.last, guided.pending, guided.given_up) = (None, None, false);
+        guided.rounds.clear();
+        (guided.last_round, guided.stalled) = (0, 0);
+        guided.again = Some(number.clone());
+        self.read_first_again(guided, Some(number))
     }
 
     /// `at` is when the player pressed the key or wrote the number.
@@ -556,7 +594,13 @@ impl Session {
         let Some(round) = guided.running.take() else { return Ok(()) };
         let before = guided.results.replace(summary.results);
         if !guided.begun {
+            if summary.results == 0 && guided.again.is_some() && guided.plan.value.is_some() {
+                // It is not of this type, for example. Then it must not end the search.
+                (guided.unused, guided.again) = (Some("no address had it"), None);
+                return self.read_first_again(guided, None);
+            }
             guided.begun = true;
+            guided.read = vec![Instant::now()];
             guided.first_ended = Some(Instant::now());
             guided.first = Some((summary.elapsed, summary.stats.bytes_read, self.scan.info().disk_used));
             return Ok(());
@@ -580,6 +624,7 @@ impl Session {
             let (number, keys) = (guided.last_round, round.keys.clone());
             guided.rounds.push(GuidedRound { number, keys, what, results: summary.results });
         }
+        guided.read.push(Instant::now());
         guided.last = Some(Last { round, ended: Instant::now(), results: before, stalled });
         Ok(())
     }

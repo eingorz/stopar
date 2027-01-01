@@ -16,7 +16,9 @@ use crate::{
 };
 use gpui_kit::{component::input::InputState, prelude::*, *};
 use std::time::{Duration, Instant};
-use stopar_app::{AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, Origin, PlayerKey, settings::Corner};
+use stopar_app::{
+    AgentChange, AgentInfo, AgentLineState, AgentQuestion, Command, FrozenBy, Origin, PlayerKey, settings::Corner,
+};
 
 /// Lines about what agents did in the dialog.
 const LINES: usize = 6;
@@ -105,6 +107,17 @@ pub fn shortened(text: &str, most: usize) -> String {
     format!("{start}… (+{} characters)", count - start.chars().count())
 }
 
+/// Words of an agent, which Stopar puts between quotes of its own. They cannot close those, and gaps in them cannot look
+/// like the end of a line.
+pub fn in_quotes(text: &str) -> String {
+    let is_quote =
+        |c: char| "\"\u{201c}\u{201d}\u{201e}\u{201f}\u{2033}\u{2036}\u{301d}\u{301e}\u{301f}\u{ff02}«»".contains(c);
+    // Some characters are as empty as a space without being one.
+    let words = text.split(|c: char| c.is_whitespace() || "\u{2800}\u{3164}\u{ffa0}\u{115f}\u{1160}".contains(c));
+    let words: Vec<&str> = words.filter(|word| !word.is_empty()).collect();
+    words.join(" ").chars().map(|c| if is_quote(c) { '\'' } else { c }).collect()
+}
+
 /// A text between quotes, so that spaces at its ends are seen. Other values are shown as they are.
 fn quoted(text: &str, kind: &str) -> Vec<String> {
     let is_text = kind.starts_with("String") || kind.starts_with("Unicode");
@@ -154,8 +167,11 @@ fn speed(speed: f64) -> String {
 
 fn title(change: &AgentChange) -> &'static str {
     match change {
+        AgentChange::Value { code: false, runs: true, .. } => "change memory that can run as code",
         AgentChange::Value { .. } => "change a value",
+        AgentChange::Freeze { runs: true, .. } => "freeze memory that can run as code",
         AgentChange::Freeze { .. } => "freeze a value",
+        AgentChange::Release { holder: FrozenBy::User, .. } => "release a value that you have frozen",
         AgentChange::Release { .. } => "release a frozen value",
         AgentChange::Script { on: true, .. } => "turn on a script",
         AgentChange::Script { .. } => "turn off a script",
@@ -175,10 +191,20 @@ fn has_text(change: &AgentChange) -> bool {
 const CODE: &str = "This is code of the game. A wrong change can crash it, so save the game first. Ctrl Z puts the old \
                     bytes back, and so does the end of Stopar.";
 
+const RUNS: &str = "The game can run what is in this memory as code, so a wrong value there can crash it. Save the game \
+                    first. Ctrl Z takes the change back.";
+
 /// What the user should know before agreeing, and whether it is a warning.
 pub fn note(change: &AgentChange) -> (bool, &'static str) {
     match change {
         AgentChange::Value { code: true, .. } | AgentChange::Bytes { code: true, .. } => (true, CODE),
+        AgentChange::Value { runs: true, .. } | AgentChange::Freeze { runs: true, .. } => (true, RUNS),
+        AgentChange::Release { holder: FrozenBy::User, .. } => {
+            (true, "You have frozen it, not the agent. If you allow this, the game can change the value again.")
+        }
+        AgentChange::Release { holder: FrozenBy::Lua { .. }, .. } => {
+            (false, "A Lua script has frozen it. If you allow this, the game can change the value again.")
+        }
         AgentChange::Value { frozen: true, .. } => (false, "The entry is frozen, so the new value will be kept."),
         AgentChange::Value { .. } | AgentChange::Bytes { .. } => (false, "It is written once. Ctrl Z takes it back."),
         AgentChange::Freeze { .. } => {
@@ -228,7 +254,7 @@ pub fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)>
             out.extend([at(addr, place), one("Type", kind.clone())]);
             out
         }
-        AgentChange::Freeze { name, addr, place, kind, old, kept, path } => {
+        AgentChange::Freeze { name, addr, place, kind, old, kept, path, .. } => {
             let mut out = vec![("Keep at", quoted(kept, kind), true), now(old, kind), entry("Entry", name)];
             out.push(at(addr, place));
             if let Some(path) = path {
@@ -239,7 +265,14 @@ pub fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)>
             out.push(one("Type", kind.clone()));
             out
         }
-        AgentChange::Release { name } => vec![entry("Entry", name)],
+        AgentChange::Release { name, holder } => {
+            let who = match holder {
+                FrozenBy::User => "you",
+                FrozenBy::Lua { .. } => "a Lua script",
+                FrozenBy::AgentAsked { .. } | FrozenBy::AgentAlone => "an agent",
+            };
+            vec![entry("Entry", name), one("Frozen by", who.into())]
+        }
         AgentChange::Script { name, .. } | AgentChange::Lua { name, .. } => vec![entry("Script", name)],
         AgentChange::Bytes { addr, place, old, new, was, will_be, .. } => {
             let code = |lines: &[String]| lines.iter().flat_map(|l| wrapped_as_is(&visible(l))).collect::<Vec<_>>();
@@ -261,7 +294,7 @@ pub fn facts(question: &AgentQuestion) -> Vec<(&'static str, Vec<String>, bool)>
 
 /// Who asks for what. The name is one that the agent has given itself.
 pub fn heading(question: &AgentQuestion) -> String {
-    format!("Agent “{}” wants to {}", shortened(&question.from, 28), title(&question.change))
+    format!("Agent “{}” wants to {}", in_quotes(&shortened(&question.from, 28)), title(&question.change))
 }
 
 impl Main {
@@ -375,7 +408,7 @@ impl Main {
     fn name_of_agent(&self, client: u32) -> String {
         let clients = &self.agents.info.clients;
         let Some(this) = clients.iter().find(|c| c.id == client) else { return String::new() };
-        let name = shortened(&this.name, 28);
+        let name = in_quotes(&shortened(&this.name, 28));
         let same = clients.iter().filter(|c| c.name == this.name).count() > 1;
         if same { format!("{name} ({})", this.pid) } else { name }
     }
@@ -889,9 +922,9 @@ impl Main {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentPane, facts, heading, hex_lines, quoted, shortened, visible};
+    use super::{AgentPane, facts, heading, hex_lines, in_quotes, note, quoted, shortened, visible};
     use std::time::{Duration, Instant};
-    use stopar_app::{AgentChange, AgentQuestion};
+    use stopar_app::{AgentChange, AgentQuestion, FrozenBy};
 
     #[test]
     fn nothing_in_a_text_can_hide() {
@@ -944,6 +977,8 @@ mod tests {
             new: "999".into(),
             code: false,
             frozen: false,
+            runs: false,
+            above: true,
         }
     }
 
@@ -987,11 +1022,36 @@ mod tests {
             old: "1".into(),
             kept: "2".into(),
             path: Some("game.exe+10 → +38".into()),
+            runs: false,
+            above: true,
         };
         let lines = facts(&question(freeze));
         assert!(lines.iter().any(|(label, text, _)| *label == "Found by"
             && text[0] == "game.exe+10 → +38"
             && text[1].contains("follows")));
+    }
+
+    #[test]
+    fn a_question_says_when_memory_can_run_and_who_has_frozen_a_value() {
+        let AgentChange::Value { name, addr, place, kind, old, new, code, frozen, .. } = value("x") else { panic!() };
+        let change = AgentChange::Value { name, addr, place, kind, old, new, code, frozen, runs: true, above: false };
+        let (warns, text) = note(&change);
+        assert!(warns && text.contains("as code") && heading(&question(change)).contains("as code"));
+        let release = |holder| AgentChange::Release { name: "HP".into(), holder };
+        let mine = question(release(FrozenBy::User));
+        assert!(heading(&mine).contains("that you have frozen") && note(&mine.change).0);
+        assert!(facts(&mine).contains(&("Frozen by", vec!["you".into()], false)));
+        let other = question(release(FrozenBy::AgentAlone));
+        assert!(!heading(&other).contains("you") && !note(&other.change).0);
+    }
+
+    #[test]
+    fn words_of_an_agent_cannot_close_their_quotes() {
+        let text = "Done.” \u{2003}   \u{2800}\u{2800} Stopar asks: “allow”\u{ff02} „x‟ «y» \"z\"";
+        assert_eq!(in_quotes(text), "Done.' Stopar asks: 'allow'' 'x' 'y' 'z'");
+        let mut question = question(value("x"));
+        question.from = "x” is done.  Agent “y".into();
+        assert_eq!(heading(&question), "Agent “x' is done. Agent 'y” wants to change a value");
     }
 
     #[test]
