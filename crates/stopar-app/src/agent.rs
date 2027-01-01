@@ -188,6 +188,19 @@ pub(crate) fn is_scan(command: &Command) -> bool {
     )
 }
 
+/// The same for Lua of an agent, which may also change what agents have added.
+pub(crate) fn changes_table(command: &Command) -> bool {
+    let changes = matches!(
+        command,
+        Command::EditEntry { .. }
+            | Command::MoveEntry { .. }
+            | Command::RemoveEntry { .. }
+            | Command::SetScript { .. }
+            | Command::ReplaceScript { .. }
+    );
+    changes || edits_table(command)
+}
+
 pub(crate) fn edits_table(command: &Command) -> bool {
     matches!(
         command,
@@ -200,6 +213,134 @@ pub(crate) fn edits_table(command: &Command) -> bool {
             | Command::AddPaths { .. }
             | Command::AddBestPath { .. }
     )
+}
+
+/// What a command of Lua of an agent would touch.
+pub(crate) enum Touches {
+    /// Only looks, or works with what Lua itself has made.
+    Nothing,
+    /// An entry, by itself or with all that is in it.
+    Entry(Key),
+    WithChildren(Key),
+    /// Adds something to the table.
+    Adds,
+    /// Bytes of the game, if the address is known without the table.
+    Memory(u64, usize),
+    /// Not for Lua.
+    Never,
+}
+
+/// Without a default, so that every new command needs a decision here.
+pub(crate) fn touches(command: &Command) -> Touches {
+    match command {
+        Command::Status
+        | Command::ListModules
+        | Command::ReadMemory { .. }
+        | Command::ReadValue { .. }
+        | Command::Resolve { .. }
+        | Command::NameOf { .. }
+        | Command::Evaluate { .. }
+        | Command::TableInfo
+        | Command::EntryValues { .. }
+        | Command::Script { .. }
+        | Command::CheckScript { .. }
+        | Command::SpeedInfo
+        // Names and texts are checked where they are made, and the speed from before comes back.
+        | Command::NameAddress { .. }
+        | Command::ForgetName { .. }
+        | Command::RunText { .. }
+        | Command::EndText { .. }
+        | Command::SetSpeed { .. } => Touches::Nothing,
+        Command::WriteMemory { addr, bytes } => Touches::Memory(*addr, bytes.len()),
+        Command::WriteValue { addr, kind, .. } => Touches::Memory(*addr, kind.size()),
+        Command::RenameEntry { key, .. }
+        | Command::SetEntryValue { key, .. }
+        | Command::SetScript { key, .. }
+        | Command::ReplaceScript { key, .. }
+        | Command::Freeze { key, .. }
+        | Command::EnableScript { key }
+        | Command::DisableScript { key } => Touches::Entry(*key),
+        // Another address moves also what is inside.
+        Command::EditEntry { key, .. } | Command::MoveEntry { key, .. } | Command::RemoveEntry { key } => {
+            Touches::WithChildren(*key)
+        }
+        Command::AddEntry { .. } | Command::AddAddresses { .. } | Command::AddGroup { .. } => Touches::Adds,
+        Command::ListProcesses { .. }
+        | Command::DescribeProcesses
+        | Command::DetectAntiCheat { .. }
+        | Command::Attach { .. }
+        | Command::AttachWithHelper { .. }
+        | Command::FindProgram { .. }
+        | Command::NewTable
+        | Command::OpenTable { .. }
+        | Command::SaveTable { .. }
+        | Command::AddScript { .. }
+        | Command::CreateScript { .. }
+        | Command::AllowScript { .. }
+        | Command::Assemble { .. }
+        | Command::Disassemble { .. }
+        | Command::PreviewCode { .. }
+        | Command::ViewMemory { .. }
+        | Command::Inspect { .. }
+        // All of these take back what somebody else may have done.
+        | Command::Undo
+        | Command::UndoAnyway
+        | Command::UndoLast
+        | Command::StopSpeed
+        // The scan, searches for instructions and pointers.
+        | Command::Watch { .. }
+        | Command::StopWatch { .. }
+        | Command::ForgetWatch { .. }
+        | Command::Watches
+        | Command::FirstScan { .. }
+        | Command::NextScan { .. }
+        | Command::UndoScan
+        | Command::ClearScan
+        | Command::FindSelfChanging { .. }
+        | Command::HideSelfChanging(_)
+        | Command::ForgetSelfChanging
+        | Command::TakeSnapshot { .. }
+        | Command::RemoveSnapshot { .. }
+        | Command::CompareSnapshots { .. }
+        | Command::ScanInfo
+        | Command::Results { .. }
+        | Command::FilterResults { .. }
+        | Command::SnapshotValues { .. }
+        | Command::FindPaths { .. }
+        | Command::ComparePaths { .. }
+        | Command::UndoComparePaths
+        | Command::ForgetPaths
+        | Command::PathsInfo
+        | Command::Paths { .. }
+        | Command::FilterPaths { .. }
+        | Command::AddPaths { .. }
+        | Command::AddBestPath { .. }
+        | Command::JobStatus
+        | Command::WaitJob { .. }
+        | Command::CancelJob
+        | Command::SetDiskLimit { .. }
+        // Lua itself and agents, with all answers of the user.
+        | Command::LuaQuestion
+        | Command::RunLua { .. }
+        | Command::StopLua
+        | Command::LuaInfo
+        | Command::ClearLuaOutput
+        | Command::AnswerLua { .. }
+        | Command::PressHotkey { .. }
+        | Command::ChooseLuaItem { .. }
+        | Command::AnswerLuaLink { .. }
+        | Command::AllowAgents { .. }
+        | Command::LetAgentChange { .. }
+        | Command::AgentKeys(_)
+        | Command::PressAgentKey(_)
+        | Command::TakeBackAgentKey
+        | Command::EndGuided
+        | Command::AgentStrip(_)
+        | Command::TellAgent { .. }
+        | Command::AgentInfo
+        | Command::AnswerAgent { .. }
+        | Command::AnswerAgentAbove { .. } => Touches::Never,
+    }
 }
 
 /// Text from the game or from an agent as one line that shows all it contains, at most `most` characters long.

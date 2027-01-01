@@ -2106,6 +2106,14 @@ fn a_script_is_shown_whole_and_stays_foreign() {
         let e = agent.call("add_script", json!({"text": bad, "description": "x"})).unwrap_err();
         assert!(e.contains(why), "{bad:?}: {e}");
     }
+    // Also with a space in it, it is asked about as Lua, with all it may do.
+    let spaced = json!({"text": "[ENABLE]\n{$lua }\nwriteInteger(1, 2)\n{$asm}\n[DISABLE]\n", "description": "x"});
+    let added = agent.call("add_script", spaced).unwrap();
+    let id = agent.start("toggle_script", json!({"entry": added["entry"], "on": true}));
+    let third = user.question(second.id);
+    assert!(matches!(&third.change, AgentChange::Lua { .. }), "{third:?}");
+    user.answer(third.id, false).unwrap();
+    assert!(agent.wait(id).unwrap().is_err());
     // Lua that the user has in the table already.
     let lua = "[ENABLE]\n{$lua}\nprint(1)\n{$asm}\n[DISABLE]\n".to_owned();
     let add = Command::AddScript { parent: None, description: "lua".into(), text: lua };
@@ -2371,4 +2379,23 @@ fn an_answer_above_the_game_is_only_for_memory_that_holds_just_data() {
     unsafe { (page as *mut u32).write_volatile(9) };
     sleep(Duration::from_millis(100));
     assert_eq!(read(page), 9, "it was written where it can run now");
+}
+
+/// What the recipes say about a search that runs has to be what the tools do.
+#[test]
+fn the_recipes_know_how_a_running_search_goes_on() {
+    let recipes = include_str!("../../../skills/stopar/references/recipes.md");
+    let text = recipes.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!text.contains("always begins anew") && text.contains("While one runs, `next_scan` is refused"));
+    let user = User::with_agents("recipes");
+    let game = Game::start("recipes");
+    user.open(&game);
+    let mut agent = user.agent();
+    let search = json!({"instruction": "Fire", "change": "decreased"});
+    let id = agent.start("search_with_player", search);
+    user.sound();
+    let exact = json!({"compare": "exact", "value": 1});
+    assert!(agent.call("next_scan", exact).unwrap_err().contains("with the player"));
+    agent.call("cancel_job", json!({})).unwrap();
+    agent.wait(id).unwrap().unwrap();
 }

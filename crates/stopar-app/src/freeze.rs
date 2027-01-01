@@ -29,8 +29,10 @@ pub enum Holder {
     User,
     /// Never into memory that can run, not even if it is also for values. With `in_scripts` except for memory of scripts
     /// that are on, see [`Places::in_script_memory`].
+    /// With `of_agent` neither over a value the user has frozen.
     Lua {
         in_scripts: bool,
+        of_agent: bool,
     },
     /// An agent, and the user has agreed to exactly this. With `data` they have agreed to it in memory that is only for
     /// values, so it never goes anywhere else, also when a pointer leads elsewhere later or the memory changes.
@@ -127,8 +129,9 @@ fn overlap(a: &Range<u64>, b: &Range<u64>) -> bool {
 }
 
 impl Shared {
-    /// `maps` are of this round, and so is `of_others`: what an agent must leave alone when it was not agreed to.
-    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>, of_others: &[Range<u64>]) {
+    /// `maps` are of this round, and so are `of_others`, what an agent must leave alone when it was not agreed to, and
+    /// `of_user`, what the user has frozen.
+    fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>, of_others: &[Range<u64>], of_user: &[Range<u64>]) {
         let Ok(addr) = follow(&f.held.path, &self.places) else {
             f.paused = None;
             return;
@@ -136,10 +139,15 @@ impl Shared {
         let len = f.held.bytes.len();
         // For a script or an agent it is decided each time, because memory at the same address can become code later.
         f.paused = match f.held.holder {
-            Holder::Lua { in_scripts } => match maps.is_none_or(|maps| holds_code(maps, addr, len, true)) {
+            Holder::Lua { of_agent: true, .. } if of_user.iter().any(|other| overlap(other, &range(addr, len))) => {
+                Some(Paused::OfTheUser)
+            }
+            Holder::Lua { in_scripts, of_agent } => match maps.is_none_or(|maps| holds_code(maps, addr, len, true)) {
                 false => None,
                 // Lua may keep values in memory of a script while it is on.
-                true if in_scripts && self.places.in_script_memory(addr, len, || self.write(f, addr)).is_some() => {
+                true if in_scripts
+                    && self.places.in_script_memory(addr, len, of_agent, || self.write(f, addr)).is_some() =>
+                {
                     f.paused = None;
                     return;
                 }
@@ -184,6 +192,12 @@ impl Shared {
         }
     }
 
+    /// Where the values are that the user has frozen.
+    fn of_user(&self, state: &State) -> Vec<Range<u64>> {
+        let frozen = state.frozen.iter().filter(|f| f.held.holder == Holder::User);
+        frozen.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len()))).collect()
+    }
+
     fn round(&self, state: &mut State) {
         let each_time = |h: Holder| h.is_lua() || matches!(h, Holder::AgentAlone | Holder::AgentAsked { data: true });
         let maps = state.frozen.iter().any(|f| each_time(f.held.holder));
@@ -195,7 +209,9 @@ impl Shared {
                 others.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len())));
             of_others = places.chain(state.of_user.iter().cloned()).collect();
         }
-        state.frozen.iter_mut().for_each(|f| self.hold(f, maps.as_deref(), &of_others));
+        let of_agent = |f: &Frozen| matches!(f.held.holder, Holder::Lua { of_agent: true, .. });
+        let of_user = if state.frozen.iter().any(of_agent) { self.of_user(state) } else { Vec::new() };
+        state.frozen.iter_mut().for_each(|f| self.hold(f, maps.as_deref(), &of_others, &of_user));
     }
 
     fn run(&self) {
@@ -273,6 +289,11 @@ impl Freezer {
     /// Entries that no agent has frozen.
     pub fn keys_but_of_agents(&self) -> Vec<Key> {
         self.state().frozen.iter().filter(|f| !f.held.holder.is_agent()).map(|f| f.key).collect()
+    }
+
+    /// Where the values are that the user has frozen.
+    pub fn of_user(&self) -> Vec<Range<u64>> {
+        self.shared.of_user(&self.state())
     }
 
     /// Lets go of everything that scripts have frozen.

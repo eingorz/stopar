@@ -422,7 +422,7 @@ pub mod tests {
             // Memory that can run as well, and what is not from an agent.
             AgentChange::Freeze { name, addr, place, kind, old, kept, path, runs: true, above: false },
             AgentChange::Release { name: "x".into(), holder: FrozenBy::User },
-            AgentChange::Release { name: "x".into(), holder: FrozenBy::Lua { in_scripts: false } },
+            AgentChange::Release { name: "x".into(), holder: FrozenBy::Lua { in_scripts: false, of_agent: false } },
             AgentChange::Speed { from: 1., to: 2., adds_code: true },
             AgentChange::SpeedOff { from: 2. },
             AgentChange::Script { name: "x".into(), on: false, text: String::new(), uses: Default::default() },

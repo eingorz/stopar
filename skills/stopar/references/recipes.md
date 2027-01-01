@@ -84,5 +84,6 @@ Try one thing at a time, and say what you try.
 - Ask for the number they have now and give it to the search. Nothing rules out more.
 - More rounds of both keys. Each **End** rules out what changes on its own.
 - `find_fluctuating` while the person does nothing hides values that change by themselves.
-- `next_scan` with `unchanged`, `decreased` or a number goes on from the results that are there. `search_with_player`
-  always begins anew.
+- `next_scan` with `unchanged`, `decreased` or a number goes on from the results that are there. After the end
+  of a search with the player, `search_with_player` begins anew. While one runs, `next_scan` is refused, and a number goes
+  to `search_with_player`, which compares it in the same search.

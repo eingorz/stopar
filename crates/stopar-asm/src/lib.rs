@@ -14,7 +14,7 @@ mod parse;
 pub use access::{Accessor, Base, Code, Moment, Registers, Sure, accessor};
 pub use back::{needed, starts_before};
 pub use link::{Alloc, Area, Chunk, Game, Known, Linked, Resolved, Uses, assemble};
-pub use lua::{Expanded, Piece, commands, pieces};
+pub use lua::{Expanded, Piece, commands, contains_lua, pieces};
 pub use moved::{Moved, move_start};
 pub use paint::{Paint, paint};
 pub use parse::{MAX_SCRIPT, Pattern, Problem, Script, pattern};

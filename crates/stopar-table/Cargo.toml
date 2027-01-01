@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 libc.workspace = true
+stopar-asm.workspace = true
 stopar-core.workspace = true
 
 [dev-dependencies]

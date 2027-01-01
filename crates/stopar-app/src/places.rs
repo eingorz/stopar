@@ -39,8 +39,8 @@ pub(crate) struct Places {
     /// The program itself, for `$process`.
     program: String,
     /// What `alloc` of scripts that are on has given them, each allocation on its own. Only there may Lua write to
-    /// memory that can run.
-    memory: RwLock<Vec<(Owner, Range<u64>)>>,
+    /// memory that can run, and Lua of an agent only where the last one says so.
+    memory: RwLock<Vec<(Owner, Range<u64>, bool)>>,
 }
 
 /// Whose a script or a name is.
@@ -60,6 +60,8 @@ pub(crate) struct Symbol {
     pub addr: u64,
     /// Lua has given it, or a script that Lua has turned on. Only those can Lua change.
     pub by_lua: bool,
+    /// Lua of an agent, or its script. It can change only those, and they go with it.
+    pub by_agent: bool,
 }
 
 /// A name that cannot be taken for a number, a part of an expression or a file. Dots and colons are common in names
@@ -89,22 +91,26 @@ impl Places {
         }
     }
 
-    /// A script has been turned on.
-    pub fn add_memory(&self, owner: Owner, allocations: &[Range<u64>]) {
-        self.memory.write().unwrap().extend(allocations.iter().map(|range| (owner, range.clone())));
+    /// A script has been turned on. `by_agent` if it belongs to Lua of an agent that runs.
+    pub fn add_memory(&self, owner: Owner, allocations: &[Range<u64>], by_agent: bool) {
+        self.memory.write().unwrap().extend(allocations.iter().map(|range| (owner, range.clone(), by_agent)));
     }
 
     /// The script is being turned off. Once this returns, nothing is being written there and nothing will be, also
     /// when the memory itself stays in the game.
     pub fn forget_memory(&self, which: impl Fn(Owner) -> bool) {
-        self.memory.write().unwrap().retain(|(owner, _)| !which(*owner));
+        self.memory.write().unwrap().retain(|(owner, ..)| !which(*owner));
     }
 
-    /// Runs `write` only if all of the bytes lie in one allocation of a script that is on, and stays so meanwhile.
-    pub fn in_script_memory<T>(&self, addr: u64, len: usize, write: impl FnOnce() -> T) -> Option<T> {
+    /// Runs `write` only if all of the bytes lie in one allocation of a script that is on, and stays so meanwhile. With
+    /// `for_agent` only one that belongs to Lua of the agent.
+    pub fn in_script_memory<T>(&self, addr: u64, len: usize, for_agent: bool, write: impl FnOnce() -> T) -> Option<T> {
         let memory = self.memory.read().unwrap();
         let end = addr.checked_add(len as u64)?;
-        let inside = len > 0 && memory.iter().any(|(_, range)| range.start <= addr && end <= range.end);
+        let inside = len > 0
+            && memory
+                .iter()
+                .any(|(_, range, by_agent)| range.start <= addr && end <= range.end && (*by_agent || !for_agent));
         inside.then(write)
     }
 
@@ -129,8 +135,9 @@ impl Places {
 
     /// Whether Lua may give the name to the address: `true` if it has to be added, `false` if somebody else has given
     /// it to the same address already, which stays theirs. Otherwise why not. `own` is the script that names it.
-    /// Entries of the table, frozen values and scripts of the user count on what names and addresses mean now.
-    pub fn check_lua_name(&self, name: &str, addr: u64, own: Option<Owner>) -> Result<bool, String> {
+    /// Entries of the table, frozen values and scripts of the user count on what names and addresses mean now. For Lua of
+    /// an agent, also names from Lua of the user are of somebody else.
+    pub fn check_lua_name(&self, name: &str, addr: u64, own: Option<Owner>, agent: bool) -> Result<bool, String> {
         let modules: Vec<(String, u64)> =
             self.known.read().unwrap().iter().map(|k| (k.module.name.clone(), k.module.base)).collect();
         let same = |n: &str| n.eq_ignore_ascii_case(name);
@@ -150,7 +157,10 @@ impl Places {
             return Err(format!("{name} is the beginning of the module {module}, Lua cannot give it to an address"));
         }
         let symbols = self.symbols.read().unwrap();
-        let foreign = |s: &&Symbol| same(&s.name) && !s.by_lua && (own.is_none() || s.owner != own);
+        let foreign = |s: &&Symbol| {
+            let theirs = if agent { s.by_agent } else { s.by_lua };
+            same(&s.name) && !theirs && (own.is_none() || s.owner != own)
+        };
         match symbols.iter().rev().find(foreign) {
             Some(s) if s.addr == addr => Ok(false),
             Some(_) => Err(format!("{name} is a name of a script in the table, Lua cannot change it")),
@@ -159,14 +169,14 @@ impl Places {
     }
 
     /// Removes a name that Lua has given. One of somebody else is an error, one that does not exist is not.
-    pub fn forget_lua_name(&self, name: &str) -> Result<(), String> {
+    pub fn forget_lua_name(&self, name: &str, agent: bool) -> Result<(), String> {
         let module = |k: &Known| k.module.name.eq_ignore_ascii_case(name);
         if name.eq_ignore_ascii_case("$process") || self.known.read().unwrap().iter().any(module) {
             return Err(format!("{name} is a module, Lua cannot change it"));
         }
         let mut symbols = self.symbols.write().unwrap();
         let same = |s: &Symbol| s.name.eq_ignore_ascii_case(name);
-        if symbols.iter().any(|s| same(s) && !s.by_lua) {
+        if symbols.iter().any(|s| same(s) && !(if agent { s.by_agent } else { s.by_lua })) {
             return Err(format!("{name} is a name of a script in the table, Lua cannot change it"));
         }
         symbols.retain(|s| !same(s));

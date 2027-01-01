@@ -52,7 +52,7 @@ pub use watch::{LastOffset, WatchInfo, WatchRow, WatchState};
 pub(crate) use worker::Answer;
 pub use worker::{Remote, Worker};
 
-use agent::{Agents, guided};
+use agent::{Agents, Touches, guided};
 use allowed::Allowed;
 use freeze::{Freezer, Holder};
 use lua::{Lua, host::Request, search::Search};
@@ -1113,6 +1113,14 @@ impl Session {
         }
     }
 
+    /// The same before a command. Lua may end with it, for example because the game has ended, and then the command that
+    /// it is waiting for is not carried out any more.
+    fn settle_for(&mut self, origin: Origin) -> Result<(), Error> {
+        let ran = self.lua.is_running();
+        self.settle();
+        if origin == Origin::Lua && ran && !self.lua.is_running() { Err(Error::LuaStopped) } else { Ok(()) }
+    }
+
     /// Takes over what finished in the background.
     fn settle(&mut self) {
         self.scan.settle();
@@ -1124,6 +1132,13 @@ impl Session {
         if self.target.as_ref().is_some_and(|t| !t.memory.is_alive()) {
             self.agents.game_ended();
             self.end_lua_of_agent("the game has ended");
+        }
+        // Its timers and keys must not go on when its code is gone. For everything else it is enough to learn that with
+        // the next change.
+        if self.lua.of_agent().is_some()
+            && let Some(e) = self.helper.as_mut().and_then(Client::crash)
+        {
+            self.helper_failed(e);
         }
         if self.speed.as_ref().is_some_and(Speed::has_returned)
             && let Err(e) = self.restore_time()
@@ -1184,7 +1199,7 @@ impl Session {
     }
 
     pub fn execute(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
-        self.settle();
+        self.settle_for(origin)?;
         if origin == Origin::Agent {
             agent::check(&command)?;
             if agent::edits_table(&command) {
@@ -1193,6 +1208,9 @@ impl Session {
         }
         if origin == Origin::Lua {
             self.check_lua_of_agent(&command)?;
+            if self.lua.of_agent().is_some() && agent::changes_table(&command) {
+                self.forget_lua_consent();
+            }
             match self.effect_for(origin, &command) {
                 Effect::Elevate | Effect::File => return Err(Error::UserOnly),
                 Effect::Inject if !self.lua_may(&command) => return Err(Error::UserOnly),
@@ -1420,7 +1438,8 @@ impl Session {
                 let bytes = self.read_value(addr, kind)?;
                 let path = self.table.path_of(key).ok_or(stopar_table::Error::NoEntry)?;
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                let holder = if origin == Origin::Lua { Holder::Lua { in_scripts } } else { Holder::User };
+                let of_agent = self.lua.of_agent().is_some();
+                let holder = if origin == Origin::Lua { Holder::Lua { in_scripts, of_agent } } else { Holder::User };
                 target.freezer.freeze(key, path, kind, bytes, holder);
                 Ok(Reply::Done)
             }
@@ -1540,11 +1559,16 @@ impl Session {
                 Ok(Reply::Bytes(stopar_asm::assemble(&text, addr, &view).map_err(Error::Script)?))
             }
             Command::SetSpeed { speed } => {
+                let now = self.speed.as_ref().map(Speed::info).filter(|info| info.state == SpeedState::On);
                 self.set_speed(speed)?;
+                if origin == Origin::Lua && !self.lua.speed {
+                    self.lua.speed_before = now.map(|info| info.speed);
+                }
                 self.lua.speed = origin == Origin::Lua;
                 Ok(Reply::Done)
             }
             Command::StopSpeed => {
+                self.lua.speed = false;
                 if let Some(speed) = &mut self.speed {
                     speed.stop();
                 }
@@ -1635,15 +1659,16 @@ impl Session {
                 if places.count_symbols() >= MAX_SYMBOLS {
                     return Err(Error::Lua("there are too many names".into()));
                 }
-                if places.check_lua_name(&name, addr, None).map_err(Error::Lua)? {
+                let agent = self.lua.of_agent().is_some();
+                if places.check_lua_name(&name, addr, None, agent).map_err(Error::Lua)? {
                     places.keep_symbols(|s| !s.name.eq_ignore_ascii_case(&name));
-                    places.add_symbol(Symbol { owner: Some(Owner::Lua(0)), name, addr, by_lua: true });
+                    places.add_symbol(Symbol { owner: Some(Owner::Lua(0)), name, addr, by_lua: true, by_agent: agent });
                 }
                 Ok(Reply::Done)
             }
             Command::ForgetName { name } => {
                 if let Some(target) = &self.target {
-                    target.places.forget_lua_name(name.trim()).map_err(Error::Lua)?;
+                    target.places.forget_lua_name(name.trim(), self.lua.of_agent().is_some()).map_err(Error::Lua)?;
                 }
                 Ok(Reply::Done)
             }
@@ -1913,7 +1938,9 @@ impl Session {
 
     /// Whether the bytes lie in one allocation of a script that is on.
     fn in_script(&self, addr: u64, len: usize) -> bool {
-        self.target.as_ref().is_some_and(|t| t.places.in_script_memory(addr, len, || ()).is_some())
+        self.target
+            .as_ref()
+            .is_some_and(|t| t.places.in_script_memory(addr, len, self.lua.of_agent().is_some(), || ()).is_some())
     }
 
     /// Where the value of an entry is, and how long it is.
@@ -1930,7 +1957,9 @@ impl Session {
         }
         let places = self.target()?.places.clone();
         let len = bytes.len();
-        places.in_script_memory(addr, len, || self.write(Origin::Lua, addr, bytes)).unwrap_or(Err(Error::UserOnly))
+        let agent = self.lua.of_agent().is_some();
+        let write = || self.write(Origin::Lua, addr, bytes);
+        places.in_script_memory(addr, len, agent, write).unwrap_or(Err(Error::UserOnly))
     }
 
     fn write_value(&mut self, origin: Origin, addr: u64, bytes: Vec<u8>) -> Result<Reply, Error> {
@@ -2001,6 +2030,7 @@ impl Session {
             threads: self.threads,
             hidden: self.scripts.memory(),
             speed: self.speed_ranges(),
+            of_user: Vec::new(),
             cancel: Arc::default(),
         })
     }
@@ -2054,7 +2084,7 @@ impl Session {
 
     /// `seen` is a text the user has agreed to just now, for this one time.
     fn script_job_seen(&mut self, origin: Origin, command: &Command, seen: Option<&str>) -> Result<Option<Job>, Error> {
-        self.settle();
+        self.settle_for(origin)?;
         let by_lua = origin == Origin::Lua;
         if by_lua {
             self.check_lua_of_agent(command)?;
@@ -2079,6 +2109,8 @@ impl Session {
         if self.scripts.is_on(key) == enable {
             return Ok(None);
         }
+        let from_lua = by_lua || self.scripts.enabled.iter().any(|e| e.key == key && e.by_lua);
+        let of_agent = self.lua.of_agent().or(self.lua.ending).is_some_and(|own| from_lua || key == Owner::Entry(own));
         let view = self.view()?;
         if let Some(on) = self.scripts.enabled.iter().find(|e| e.key == key) {
             // What was turned on is what has to be turned off, even if the text has changed since.
@@ -2090,7 +2122,7 @@ impl Session {
             // Patterns in this part may be in the memory of the script.
             let view = View { hidden: Vec::new(), ..view };
             let (expanded, is_seen) = (expanded(&source), false);
-            return Ok(Some(Job { key, name, expanded, source, enable, by_lua, is_seen, known, view }));
+            return Ok(Some(Job { key, name, expanded, source, enable, by_lua, of_agent, is_seen, known, view }));
         }
         let (name, source) = match (key, command) {
             (Owner::Entry(key), _) => {
@@ -2115,11 +2147,22 @@ impl Session {
         };
         let expanded = expanded(&source);
         let is_seen = matches!(key, Owner::Entry(_)) && self.is_allowed(&source);
-        Ok(Some(Job { key, name, source, expanded, enable, by_lua, is_seen, known: Default::default(), view }))
+        Ok(Some(Job {
+            key,
+            name,
+            source,
+            expanded,
+            enable,
+            by_lua,
+            of_agent,
+            is_seen,
+            known: Default::default(),
+            view,
+        }))
     }
 
     /// The second half of turning a script on or off.
-    pub(crate) fn finish_script(&mut self, prepared: Prepared) -> Result<Reply, Error> {
+    pub(crate) fn finish_script(&mut self, mut prepared: Prepared) -> Result<Reply, Error> {
         let (key, enable) = (prepared.job.key, prepared.job.enable);
         // The game, the table or the script may be another one since the script was prepared.
         let same_game = self.target.as_ref().is_some_and(|t| Arc::ptr_eq(&t.memory, &prepared.job.view.memory));
@@ -2129,6 +2172,18 @@ impl Session {
         };
         if !same_game || !same_text || self.scripts.is_on(key) == enable {
             return Err(Error::ScriptChanged);
+        }
+        if prepared.job.of_agent {
+            let Some(own) = self.lua.of_agent().or(self.lua.ending) else { return Err(Error::LuaStopped) };
+            // As it is now, because the user may have frozen something or turned it on since.
+            if let Owner::Entry(key) = key
+                && prepared.job.by_lua
+            {
+                self.lua_may_touch(key)?;
+            }
+            let mut of_user = self.target()?.freezer.of_user();
+            of_user.extend(self.scripts.memory_of_user(own));
+            prepared.job.view.of_user = of_user;
         }
         let (source, pid) = (prepared.job.source.clone(), prepared.job.view.memory.pid());
         let result = if enable { self.enable(prepared) } else { self.disable(prepared) };
@@ -2244,13 +2299,20 @@ impl Session {
         }
     }
 
-    /// Lua of an agent may use the whole table, but it may change only what agents have added. Whoever has agreed to it
-    /// has not given their own scripts and values away.
+    /// Lua of an agent may use the whole table, but it may change only what agents have added, and not even that while the
+    /// user holds it: a value that they have frozen or a script that is on without this Lua. Whoever has agreed to it has
+    /// not given their own scripts and values away.
     pub(crate) fn lua_may_touch(&self, key: Key) -> Result<(), Error> {
-        if self.lua.of_agent().is_none() || self.agents.is_author(key) {
+        let Some(own) = self.lua.of_agent() else { return Ok(()) };
+        let why = if !self.agents.is_author(key) {
+            "this entry belongs to the user, and Lua of an agent can change or turn on only those of agents"
+        } else if self.target.as_ref().and_then(|t| t.freezer.held(key)).is_some_and(|h| h.holder == Holder::User) {
+            "the user has frozen this entry, so Lua of an agent cannot change or release it"
+        } else if key != own && self.scripts.enabled.iter().any(|e| e.key == Owner::Entry(key) && !e.by_lua) {
+            "this script was turned on without this Lua, so it cannot change it or turn it off"
+        } else {
             return Ok(());
-        }
-        let why = "this entry belongs to the user, and Lua of an agent can change or turn on only those of agents";
+        };
         Err(Error::Lua(why.into()))
     }
 
@@ -2258,21 +2320,33 @@ impl Session {
         if self.lua.of_agent().is_none() {
             return Ok(());
         }
-        match command {
-            Command::EditEntry { key, .. }
-            | Command::RenameEntry { key, .. }
-            | Command::MoveEntry { key, .. }
-            | Command::SetScript { key, .. }
-            | Command::ReplaceScript { key, .. }
-            | Command::EnableScript { key }
-            | Command::DisableScript { key }
-            | Command::Freeze { key, .. } => self.lua_may_touch(*key),
-            // With all that is in it.
-            Command::RemoveEntry { key } => {
-                self.with_children(*key).into_iter().try_for_each(|key| self.lua_may_touch(key))
+        let free = |addr: u64, len: usize| {
+            let end = addr.saturating_add(len as u64);
+            let held = self.target.as_ref().map(|t| t.freezer.of_user()).unwrap_or_default();
+            if held.iter().any(|r| r.start < end && addr < r.end) {
+                let why = "the user has frozen a value there, so Lua of an agent cannot change it";
+                return Err(Error::Lua(why.into()));
             }
-            command if agent::edits_table(command) => self.check_agent_edit(command),
-            _ => Ok(()),
+            Ok(())
+        };
+        match agent::touches(command) {
+            Touches::Nothing => Ok(()),
+            Touches::Entry(key) => {
+                self.lua_may_touch(key)?;
+                match (command, self.entry_place(key)) {
+                    // Another entry of the user may lead to the same place.
+                    (Command::SetEntryValue { .. } | Command::Freeze { on: true, .. }, Some((addr, len))) => {
+                        free(addr, len)
+                    }
+                    _ => Ok(()),
+                }
+            }
+            Touches::WithChildren(key) => {
+                self.with_children(key).into_iter().try_for_each(|key| self.lua_may_touch(key))
+            }
+            Touches::Adds => self.check_agent_edit(command),
+            Touches::Memory(addr, len) => free(addr, len),
+            Touches::Never => Err(Error::UserOnly),
         }
     }
 
@@ -2533,17 +2607,24 @@ impl Session {
             return Err(Error::Agent(why.into()));
         }
         self.check_agent_edit(command)?;
+        self.forget_lua_consent();
+        Ok(())
+    }
+
+    /// The table is no longer the one for which the user has allowed its Lua.
+    fn forget_lua_consent(&mut self) {
         self.lua.consented = false;
         self.lua.covered.clear();
-        Ok(())
     }
 
     /// Ends Lua and all that it holds in the game. Returns whether it ran.
     pub(crate) fn stop_lua(&mut self) -> bool {
-        let agent = self.lua.of_agent().map(Owner::Entry);
+        let own = self.lua.of_agent();
+        let agent = own.map(Owner::Entry);
         if !self.lua.end() {
             return false;
         }
+        self.lua.ending = own;
         if let Some(target) = &self.target {
             target.freezer.release_lua();
         }
@@ -2564,10 +2645,20 @@ impl Session {
                 Err(e) => self.lua.board().say(LineKind::Error, format!("“{name}” is still on: {e}")),
             }
         }
-        if std::mem::take(&mut self.lua.speed)
-            && let Some(speed) = self.speed.as_mut().filter(|s| s.is_on())
-        {
-            speed.stop();
+        self.lua.ending = None;
+        if agent.is_some() {
+            // Also those whose `[DISABLE]` was not carried out. Entries of the user may use the same names.
+            if let Some(target) = &self.target {
+                target.places.keep_symbols(|s| !s.by_agent);
+            }
+        }
+        let before = self.lua.speed_before.take();
+        if std::mem::take(&mut self.lua.speed) && self.speed.as_ref().is_some_and(Speed::is_on) {
+            // The one that the user had set before.
+            let is_back = before.is_some_and(|speed| self.set_speed(speed).is_ok());
+            if !is_back {
+                self.speed.iter_mut().for_each(Speed::stop);
+            }
         }
         true
     }
@@ -2588,6 +2679,7 @@ impl Session {
             let mut keep = self.history.iter().map(|h| h.patch.is_none());
             self.written.retain(|_| keep.next().unwrap_or(true));
             self.history.retain(|h| h.patch.is_none());
+            let of_agent = self.lua.of_agent().is_some_and(|own| self.scripts.is_on(Owner::Entry(own)));
             for script in std::mem::take(&mut self.scripts.enabled) {
                 if let Owner::Entry(key) = script.key {
                     self.scripts.failed.insert(key, "turned off, because the helper has ended".into());
@@ -2596,6 +2688,10 @@ impl Session {
                     target.places.keep_symbols(|s| s.owner != Some(script.key));
                     target.places.forget_memory(|owner| owner == script.key);
                 }
+            }
+            if of_agent {
+                // Its entry is off now, and nothing of it stays without that.
+                self.end_lua_of_agent(&format!("its script is off: {e}"));
             }
         }
         e.into()
@@ -2816,6 +2912,29 @@ fn done(result: Result<(), Error>) -> Result<Reply, Error> {
 mod tests {
     use super::*;
 
+    /// Everything that Lua of an agent asks for while the game ends comes after the end of that Lua.
+    #[test]
+    fn nothing_is_done_for_lua_that_has_just_ended() {
+        let mut game = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        session.execute(Origin::User, Command::Attach { pid: game.id() as i32 }).unwrap();
+        let mut add = |origin| {
+            let group = Command::AddGroup { parent: None, description: "before".into() };
+            let Ok(Reply::Added(keys)) = session.execute(origin, group) else { panic!("not added") };
+            keys[0]
+        };
+        let (mine, own) = (add(Origin::User), add(Origin::Agent));
+        session.lua.pretend_agent(own, LuaUses::default());
+        let rename = |key| Command::RenameEntry { key, description: "after".into() };
+        session.execute(Origin::Lua, rename(own)).unwrap();
+        assert!(matches!(session.execute(Origin::Lua, rename(mine)), Err(Error::Lua(_))));
+        game.kill().unwrap();
+        game.wait().unwrap();
+        let late = session.execute(Origin::Lua, rename(mine));
+        assert!(matches!(late, Err(Error::LuaStopped)), "{late:?}");
+        assert_eq!(session.table.table.entry(mine).unwrap().description, "before");
+    }
+
     #[test]
     fn scripts_must_not_touch_files() {
         let mut session = Session::default();
@@ -2914,8 +3033,8 @@ mod tests {
         let (first, second) = (Owner::Entry(keys[0]), Owner::Lua(3));
         // Two allocations next to each other are still two.
         let places = session.target().unwrap().places.clone();
-        places.add_memory(first, &[code..code + 16, code + 16..code + 32]);
-        places.add_memory(second, std::slice::from_ref(&(code + 0x100..code + 0x104)));
+        places.add_memory(first, &[code..code + 16, code + 16..code + 32], false);
+        places.add_memory(second, std::slice::from_ref(&(code + 0x100..code + 0x104)), false);
         let write = |addr| Command::WriteMemory { addr, bytes: vec![1, 0, 0, 0] };
         let all_ways = |addr, key| {
             [
@@ -3022,9 +3141,10 @@ mod tests {
             name: "health".into(),
             addr: 0x100,
             by_lua: false,
+            by_agent: false,
         };
         places.add_symbol(of_user);
-        places.add_symbol(Symbol { owner: None, name: "shared".into(), addr: 0x200, by_lua: false });
+        places.add_symbol(Symbol { owner: None, name: "shared".into(), addr: 0x200, by_lua: false, by_agent: false });
         let name = |name: &str, addr| Command::NameAddress { name: name.into(), addr };
         for taken in ["Health", "shared", &program.name, "$process"] {
             assert!(matches!(session.execute(Origin::Lua, name(taken, 5)), Err(Error::Lua(_))), "{taken}");
@@ -3048,7 +3168,7 @@ mod tests {
         let (mut session, _) = session_with(&[]);
         let places = session.target().unwrap().places.clone();
         let owner = Some(Owner::Entry(Key::from_number(7)));
-        places.add_symbol(Symbol { owner, name: "health".into(), addr: 0x100, by_lua: false });
+        places.add_symbol(Symbol { owner, name: "health".into(), addr: 0x100, by_lua: false, by_agent: false });
         let name = |addr| Command::NameAddress { name: "Health".into(), addr };
         // It changes nothing, so it is no error, but the name does not become one of Lua either.
         session.execute(Origin::Lua, name(0x100)).unwrap();

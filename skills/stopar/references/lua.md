@@ -35,7 +35,9 @@ Take assembly when both would do. Lua writes a value now and then, so the game c
 
 Your Lua runs alone. If Lua of the user is running, ask whether they want to stop it; you cannot. Only one of your scripts
 with Lua can be on at a time, so put what belongs together into one. It may use all entries of the table, but change, turn
-on or freeze only those that agents have added. It ends when it is turned off, when Lua is stopped, and with the game.
+on or freeze only those that agents have added. What the user has frozen or turned on stays as it is, also in such an
+entry: a write there is an error, in memory as well. Names from `registersymbol` must not be in use by another script, so
+choose some of your own; they go away with your Lua, and the speed that the user had comes back. It ends when it is turned off, when Lua is stopped, and with the game.
 
 Once the user has saved the table, it is a script like any other there: they turn it on by themselves, after one question.
 
@@ -47,6 +49,8 @@ Once the user has saved the table, it is a script like any other there: they tur
 - A name for addresses, never a number: one from `registersymbol` in the same script, or an entry of the table that is
   found through a pointer. `will_not_last` names the others.
 - A check before each use: `readInteger` gives `nil` where nothing can be read, for example in a menu of the game.
+- **A check of the object before each write to a remembered address.** The game frees objects and puts others there. Read
+  what only this object has, such as a team, a type or the address of its class, and write only when it is right.
 - Keys that the game does not need. The game gets them too. `Home`, `End` and `Delete` belong to Stopar during a search.
   Letters and digits work only together with Ctrl or Alt.
 - Nothing that it does not need. Each function adds to what the question lists.
@@ -55,7 +59,9 @@ Once the user has saved the table, it is a script like any other there: they tur
 
 ### A key that fills the health, 64-bit
 
-The assembly remembers the player whenever somebody is hurt, and `F7` then fills up their health.
+The assembly remembers the player whenever they are hurt, and `F7` then fills up their health. After a death or in a new
+level, something else may lie at the remembered address, and a number written into that can crash the game. So the key
+first looks for what makes it the player, here the same `1` that the assembly compares, and writes nothing without it.
 
 ```lua
 [ENABLE]
@@ -91,6 +97,8 @@ fillKey = createHotkey(function()
   local player = readPointer('player')
   if not player or player == 0 then
     print('Get hurt once first')
+  elseif readInteger(player + 4) ~= 1 then
+    print('The player is somewhere else now, get hurt once more')
   elseif writeInteger(player + 8, 1000) then
     print('Health filled')
   end
@@ -147,6 +155,8 @@ fillKey = createHotkey(function()
   local player = readPointer('player')
   if not player or player == 0 then
     print('Get hurt once first')
+  elseif readInteger(player + 4) ~= 1 then
+    print('The player is somewhere else now, get hurt once more')
   elseif writeInteger(player + 8, 1000) then
     print('Health filled')
   end
@@ -169,8 +179,9 @@ dealloc(mem)
 
 ### Two values that fill up by themselves, 64-bit and 32-bit
 
-It needs two entries of the table with these names, added with `add_address` or `add_pointer` before. Twice a second, it
-fills what has fallen below half.
+It needs two entries of the table with these names, added before with `add_address` for an address in a module, or with
+`add_pointer`, so that they follow the object. Never use entries with a plain address in memory of the game: another object
+may lie there later. Twice a second, it fills what has fallen below half, but only a number that such a value can have.
 
 ```lua
 [ENABLE]
@@ -184,7 +195,7 @@ refill.OnTimer = function()
   for name, most in pairs(full) do
     local entry = list.getMemoryRecordByDescription(name)
     local now = entry and tonumber(entry.Value)
-    if now and now < most / 2 then
+    if now and now > 0 and now < most / 2 then
       entry.Value = tostring(most)
       print(name .. ' filled')
     end

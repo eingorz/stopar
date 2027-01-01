@@ -212,6 +212,15 @@ impl Client {
         }
     }
 
+    /// Why the helper has ended, if it has, without waiting. Between requests it says nothing else.
+    pub fn crash(&mut self) -> Option<Error> {
+        match self.receive(Some(Duration::ZERO)) {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => None,
+            Ok((other, _)) => Some(unexpected(other)),
+            Err(e) => Some(e),
+        }
+    }
+
     fn call(&mut self, request: &Request) -> Result<(Response, Option<OwnedFd>)> {
         if let Err(e) = protocol::send(&self.socket, request, &[]) {
             if e.kind() == io::ErrorKind::InvalidInput {

@@ -118,7 +118,7 @@ Then call `search_with_player` with:
 
 **A number in the middle of the search** ("its 7 now") is worth more than a key. Call `search_with_player` again with it, as
 in step 2. Stopar uses it only if they have not pressed the key for a change since, and only if it fits an address that is
-left; otherwise `number_not_used` at the end says why, and nothing is lost. Do not tell them that numbers are not needed.
+left; otherwise `number_not_used` at the end says why, and nothing is lost. `began_again_from` means that an earlier round was wrong, and that Stopar has begun again from the number. Do not tell them that numbers are not needed.
 
 `ended` in the answer says why it is over, `rounds` what each key did:
 
@@ -181,7 +181,7 @@ from which value to which, and why, and wait for their answer:
 > Two places show your ammo, 42. I'd like to set the first to 40 to see which one is real. All right?
 
 With the strip, a change of a value is asked there: the person opens the question with the key from `player_strip` and
-allows it with Enter. Scripts with or without Lua, bytes, code and the speed, and long values, are asked only in the window of Stopar. Say
+allows it with Enter. That is only for values in plain data, and for releasing what an agent has frozen. Scripts with or without Lua, bytes, code and the speed, and long values, are asked only in the window of Stopar. Say
 that before you call the tool, because they have to leave the game for it. Without the strip, all questions are there.
 
 - `freeze` with a `value` sets and keeps it in one question. It needs an entry of the table, so call `add_address`

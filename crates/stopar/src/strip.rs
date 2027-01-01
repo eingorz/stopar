@@ -89,7 +89,7 @@ impl Strip {
             let mut next = Instant::now();
             loop {
                 match from.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                    Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(Input::End) | Err(RecvTimeoutError::Disconnected) => return runner.end(),
                     Ok(input) => runner.take(input),
                     Err(RecvTimeoutError::Timeout) => {}
                 }
@@ -273,6 +273,13 @@ impl Runner {
         if self.told.as_ref() != Some(&key) {
             self.told = Some(key.clone());
             self.session.send(Origin::User, Command::AgentStrip(key), |_| {});
+        }
+    }
+
+    /// Nobody sees any more what an agent says, so the session has to know.
+    fn end(&mut self) {
+        if self.told.take().flatten().is_some() {
+            self.session.send(Origin::User, Command::AgentStrip(None), |_| {});
         }
     }
 
@@ -681,6 +688,20 @@ mod tests {
             self.info().question.is_some()
         }
 
+        /// Opens the question. The strip learns about it a moment after the session has it, and until then the key opens
+        /// the line, which is not as high.
+        fn open_question(&self) {
+            self.until("the question in the strip", |p| {
+                p.x.press(&["key", "Delete", "sleep", "0.15"]);
+                let height = |w| p.x.x.get_geometry(w).unwrap().reply().unwrap().height;
+                let is_open = p.window().is_some_and(|w| height(w) > 200);
+                if !is_open {
+                    p.x.press(&["key", "Escape", "sleep", "0.1"]);
+                }
+                is_open
+            });
+        }
+
         /// The keyboard belongs to the game again.
         fn free(&self) {
             self.until("the keyboard", |p| p.x.press(&["key", "b"]).1 == 1);
@@ -697,9 +718,9 @@ mod tests {
         let mut agent = player.agent();
         call(&mut agent, 1, "set_value", &format!(r#"{{"entry": {entry}, "value": 99}}"#));
         player.until("the question", Player::has_question);
-        thread::sleep(Duration::from_millis(600));
+        player.open_question();
         // It is pressed after the question is open and before it may be allowed.
-        player.x.press(&["key", "Delete", "sleep", "0.3", "keydown", "Return", "sleep", "2.5"]);
+        player.x.press(&["keydown", "Return", "sleep", "2.5"]);
         assert!(player.has_question() && get() == 7, "a held key has allowed it");
         player.x.press(&["keyup", "Return", "sleep", "0.2"]);
         assert!(player.has_question() && get() == 7);
@@ -719,6 +740,7 @@ mod tests {
         player.free();
         let mut agent = player.agent();
         player.until("the agent", |p| p.info().talk.with.is_some());
+        thread::sleep(Duration::from_millis(500));
         player.x.press(&["key", "Delete", "sleep", "0.2", "key", "Return"]);
         call(&mut agent, 1, "wait_for_player", "{}");
         assert!(answer(&mut agent).contains("[\"my ammo\"]"));
@@ -743,16 +765,33 @@ mod tests {
         let Some(mut player) = Player::new("strip-key") else { return };
         let key = |p: &Player| p.info().talk.key;
         player.until("the key", |p| key(p).is_some());
+        // A program that another test starts in this moment holds the lock of the socket for an instant.
+        let allow = |p: &Player| {
+            p.until("the access", |p| {
+                let (sender, reply) = channel();
+                p.worker
+                    .send(Origin::User, Command::AllowAgents { on: true }, move |r| sender.send(r.is_ok()).unwrap());
+                reply.recv().unwrap()
+            });
+        };
         // The access is off for a moment, and the strip stays.
         player.ask(Command::AllowAgents { on: false });
-        player.ask(Command::AllowAgents { on: true });
+        allow(&player);
         player.until("the key again", |p| key(p).is_some());
         // The user turns the strip off while nobody has access.
         player.ask(Command::AllowAgents { on: false });
         player.strip = Strip::start(Some(player.x.display.clone()), player.worker.sender());
+        allow(&player);
+        player.until("no key", |p| key(p).is_none());
         thread::sleep(Duration::from_millis(600));
-        player.ask(Command::AllowAgents { on: true });
         assert_eq!(key(&player), None, "an agent would write to nobody");
+        // Also when the strip goes while the access stays.
+        let key_of = Combination::of(&[0x2e]).unwrap();
+        let pid = std::process::id();
+        player.strip.set(Some(Wanted { pid, key: key_of, of_lua: Vec::new(), corner: Corner::TopRight }));
+        player.until("the key of the next strip", |p| key(p).is_some());
+        player.strip = Strip::start(Some(player.x.display.clone()), player.worker.sender());
+        player.until("no key after its end", |p| key(p).is_none());
     }
 
     /// A window that lies partly outside of the screen shows only a part of the strip, if that were not noticed.
@@ -773,11 +812,13 @@ mod tests {
         player.until("the strip on the screen", |p| {
             strip(p).is_some_and(|(x, y, w, _)| x >= 600 && y >= 500 && i32::from(x) + i32::from(w) <= 1280)
         });
+        player.open_question();
+        player.x.press(&["key", "Return"]);
+        assert!(player.has_question());
         // The question is higher than what is left of the game, so it never counts as read.
         let at = ConfigureWindowAux::new().x(600).y(700);
         player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();
-        thread::sleep(Duration::from_millis(300));
-        player.x.press(&["key", "Delete", "sleep", "1.6", "key", "Return", "sleep", "0.3"]);
+        player.x.press(&["sleep", "1.6", "key", "Return", "sleep", "0.3"]);
         assert!(player.has_question(), "nobody could read it");
         let at = ConfigureWindowAux::new().x(0).y(0);
         player.x.x.configure_window(player.game, &at).unwrap().check().unwrap();

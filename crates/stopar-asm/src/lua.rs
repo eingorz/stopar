@@ -173,6 +173,11 @@ pub fn pieces(source: &str, enable: bool) -> Vec<Piece> {
     out
 }
 
+/// Whether any part of a script is Lua, as it is when the script runs. Only this decides what the user is asked.
+pub fn contains_lua(script: &str) -> bool {
+    [true, false].into_iter().any(|enable| pieces(script, enable).iter().any(|p| !matches!(p, Piece::Text { .. })))
+}
+
 fn before_comment(line: &str) -> &str {
     let mut quote = None;
     for (at, c) in line.char_indices() {
@@ -221,6 +226,17 @@ mod tests {
 
     fn block(line: usize, code: &str) -> Piece {
         Piece::Block { line, code: code.into() }
+    }
+
+    /// The same answer as when the script runs, however it is written.
+    #[test]
+    fn lua_is_known_however_it_is_written() {
+        for lua in ["{$lua}", "{$lua }", "{$ LuaCode }", "x: {$LUA}", "LuaCall (f())", "{$lua}"] {
+            assert!(contains_lua(&format!("[ENABLE]\nnop\n[DISABLE]\n{lua}\n")), "{lua}");
+        }
+        for none in ["// {$lua}", "/* {$lua} */", "{ luacall(x) }", "db '{$lua}'", "{$asm}", "{$luax}"] {
+            assert!(!contains_lua(&format!("[ENABLE]\n{none}\n[DISABLE]\n")), "{none}");
+        }
     }
 
     #[test]

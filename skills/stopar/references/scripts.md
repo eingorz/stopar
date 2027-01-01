@@ -298,6 +298,11 @@ good for the player anyway, such as endless ammo for everybody, say so and let t
 An entry cannot be changed by you once it is there. Add the better script under the same name with a number, and tell the
 person which one to delete.
 
+All examples change a value only through the register that holds the object at that moment, so it is always the right one.
+**An address that a script remembers for later is not,** because the game frees objects: whoever writes there has to look
+first whether it is still the same one, as the examples in [lua.md](lua.md) do. An entry of the table does not look, so use
+one with such an address for reading, and do not freeze it.
+
 A script can also keep an address for the table: in `mem:`, it writes the register with the object into memory of its own
 under a registered name, and an entry with the address `[name]+offset` follows it. That works after each restart once the
 script is on.

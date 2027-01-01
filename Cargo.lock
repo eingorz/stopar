@@ -7096,6 +7096,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "libtest-mimic",
+ "stopar-asm",
  "stopar-core",
  "stopar-testprogs",
 ]

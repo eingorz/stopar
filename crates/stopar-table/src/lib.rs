@@ -14,6 +14,7 @@ pub use file::{MAX_FILE, Stamp, read, write};
 pub use value::{MAX_LEN, Style, ValueKind};
 
 use std::{collections::HashMap, fmt, io, ops::Range, sync::Arc};
+pub use stopar_asm::contains_lua;
 use stopar_core::Kind;
 use xml::{Index, Tree, escape};
 
@@ -655,14 +656,6 @@ impl Table {
         }
         self.apply(vec![(cut, Vec::new()), (range, new)], Some((block, to)))
     }
-}
-
-/// Whether an Auto Assembler script has a part in Lua.
-pub fn contains_lua(script: &str) -> bool {
-    let called =
-        |line: &str| line.trim_start().strip_prefix("luacall").is_some_and(|l| l.trim_start().starts_with('('));
-    let lower = script.to_ascii_lowercase();
-    lower.contains("{$lua}") || lower.contains("{$luacode}") || lower.lines().any(called)
 }
 
 fn unix_lines(text: &str) -> String {

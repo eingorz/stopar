@@ -746,6 +746,14 @@ pub fn examples_of_lua(kind: Kind) -> Outcome {
                     p.press_hotkey()?;
                     p.says(entry, "Health filled")?;
                     ensure!(p.units()?[1] == 1000, "{name}: {:?}", p.units()?);
+                    // Something else lies there now.
+                    let team = p.addr("units") + 12 + 4;
+                    p.rig.mem.write(team, &9u32.to_le_bytes())?;
+                    p.set_unit(1, 77)?;
+                    p.press_hotkey()?;
+                    p.says(entry, "somewhere else now")?;
+                    ensure!(p.units()?[1] == 77, "{name}: it has written into another object");
+                    p.rig.mem.write(team, &1u32.to_le_bytes())?;
                 }
                 "Two values that fill up by themselves" => {
                     for unit in [1, 2] {
@@ -1125,6 +1133,281 @@ pub fn scripts_last_in_the_file(kind: Kind) -> Outcome {
     for key in keys {
         ask(&p.worker, Command::DisableScript { key })?;
     }
+    code_unchanged(&p.rig, &before)?;
+    runs(&p.rig)
+}
+
+impl Player {
+    fn run(&self, command: Command) -> Outcome {
+        let what = format!("{command:?}");
+        ask(&self.worker, command).map(drop).map_err(|e| format!("{what}: {e}").into())
+    }
+
+    fn add_entry(&self, name: &str, address: String, parent: Option<Key>) -> Result<Key, Failed> {
+        let kind = ValueKind::Number(Number::Bytes4);
+        let fields = Fields { description: name.into(), address, offsets: vec![], kind };
+        match ask(&self.worker, Command::AddEntry { parent, fields })? {
+            Reply::Added(keys) => Ok(keys[0]),
+            other => Err(format!("{other:?}").into()),
+        }
+    }
+
+    /// A script of the user, which is on.
+    fn user_script(&self, name: &str, text: &str) -> Result<Key, Failed> {
+        let add = Command::AddScript { parent: None, description: name.into(), text: text.into() };
+        let Reply::Added(keys) = ask(&self.worker, add)? else { return Err("not added".into()) };
+        self.run(Command::EnableScript { key: keys[0] })?;
+        Ok(keys[0])
+    }
+
+    fn is_on(&self, key: Key) -> bool {
+        matches!(ask(&self.worker, Command::Script { key }), Ok(Reply::Script(info)) if info.on)
+    }
+
+    fn resolve(&self, text: &str) -> Option<u64> {
+        match ask(&self.worker, Command::Resolve { text: text.into() }) {
+            Ok(Reply::Evaluated(addr, _)) => Some(addr),
+            _ => None,
+        }
+    }
+
+    fn speed(&self) -> f64 {
+        match ask(&self.worker, Command::SpeedInfo) {
+            Ok(Reply::Speed(info)) if info.state == SpeedState::On => info.speed,
+            _ => 0.,
+        }
+    }
+
+    fn allow_lua(&self, entry: &Value) -> Result<Result<Value, String>, Failed> {
+        self.change("toggle_script", json!({"entry": entry, "on": true}), true, |_| true)
+    }
+
+    fn table_rows(&self) -> Result<Vec<Value>, Failed> {
+        Ok(self.agent.get("list_table", json!({}))?["rows"].as_array().cloned().unwrap_or_default())
+    }
+}
+
+/// Every way from Lua of an agent to what the user holds: their entries, what they have frozen or turned on although an
+/// agent has added it, what lies inside of it, the memory and the names of their scripts, and the speed.
+pub fn lua_leaves_the_user_alone(kind: Kind) -> Outcome {
+    let p = Player::start(kind, for_the_helper(kind), &[])?;
+    let units = p.addr("units");
+    let amount = |i: u64| units + 12 * i + 8;
+    let by_agent = |address: u64, name: &str| -> Result<Key, Failed> {
+        let args = json!({"address": format!("{address:X}"), "type": "4 bytes", "description": name});
+        let added = p.agent.get("add_address", args)?;
+        Ok(Key::from_number(u32::try_from(added["entry"].as_u64().ok_or("no entry")?)?))
+    };
+    let mine = p.add_entry("Mine", format!("{:X}", p.addr("health_int")), None)?;
+    let held = by_agent(amount(0), "Held")?;
+    let base = by_agent(units, "Base")?;
+    let inside = p.add_entry("Inside", "+14".into(), Some(base))?;
+    for key in [mine, held, inside] {
+        p.run(Command::Freeze { key, on: true })?;
+    }
+    let plain = "[ENABLE]\nglobalalloc(plainly,8)\n[DISABLE]\n";
+    let added = p.agent.get("add_script", json!({"text": plain, "description": "Plain"}))?;
+    let plain_key = Key::from_number(u32::try_from(added["entry"].as_u64().ok_or("no entry")?)?);
+    p.run(Command::AllowScript { key: plain_key, text: plain.into(), remember: false })?;
+    p.run(Command::EnableScript { key: plain_key })?;
+    let own = "[ENABLE]\nalloc(users,64)\nregistersymbol(users)\nusers:\n  dd 7\n[DISABLE]\n\
+               unregistersymbol(users)\ndealloc(users)\n";
+    let own = p.user_script("Own", own)?;
+    p.run(Command::SetSpeed { speed: 2. })?;
+    let users = p.resolve("users").ok_or("no name")?;
+    let (health, second) = (p.addr("health_int"), amount(1));
+    // Each of them is an error for the script.
+    let tries = [
+        "mine.Value = '1'".to_owned(),
+        "held.Value = '1'".into(),
+        "held.Description = 'x'".into(),
+        "held.destroy()".into(),
+        "base.Address = '10'".into(),
+        "base.appendToEntry(list.getMemoryRecordByDescription('Plain'))".into(),
+        "base.destroy()".into(),
+        "plain.Script = ''".into(),
+        "plain.destroy()".into(),
+        "registerSymbol('users', 0x1000)".into(),
+        "unregisterSymbol('users')".into(),
+        format!("assert(writeInteger(0x{health:X}, 1))"),
+        format!("assert(writeInteger(0x{second:X}, 1))"),
+        format!("assert(writeBytes(0x{:X}, 1, 2, 3))", second - 1),
+        "assert(writeInteger('users', 1))".into(),
+        format!("assert(autoAssemble([[[ENABLE]\n0{health:X}:\ndd 1\n[DISABLE]\n]]))"),
+        "assert(autoAssemble([[[ENABLE]\nusers:\ndd 1\n[DISABLE]\n]]))".into(),
+        "assert(autoAssemble([[[ENABLE]\nplainly:\ndd 1\n[DISABLE]\n]]))".into(),
+        "assert(autoAssemble([[[ENABLE]\nalloc(users,8)\nregistersymbol(users)\n[DISABLE]\n]]))".into(),
+    ];
+    let names = "local list = getAddressList()\nlocal function by(n) return list.getMemoryRecordByDescription(n) end\n\
+                 local mine, held, base, plain = by('Mine'), by('Held'), by('Base'), by('Plain')\n";
+    let all: String =
+        (tries.iter().enumerate()).map(|(i, text)| format!("print('{i}', pcall(function() {text} end))\n")).collect();
+    // These two are not errors in Cheat Engine either. The entry stays as it was.
+    let more = "mine.Active = true held.Active = true held.Active = false plain.Active = false mine.Active = false\n\
+                print('left', held.Active, plain.Active, mine.Active)\nspeedhack_setSpeed(3)\n";
+    // `[DISABLE]` may not do more.
+    let last = format!("[DISABLE]\n0{health:X}:\n  dd 1\n");
+    let text = format!("[ENABLE]\n{{$lua}}\nif syntaxcheck then return end\n{names}{all}{more}{{$asm}}\n{last}");
+    let entry = p.add(&text)?;
+    p.allow_lua(&entry)?.map_err(|e| format!("it failed: {e}"))?;
+    let said = p.output(&entry)?;
+    for (i, text) in tries.iter().enumerate() {
+        let fails = said.lines().any(|line| line.starts_with(&format!("{i} false")));
+        ensure!(fails, "{text} was done: {said}");
+    }
+    ensure!(said.contains("left true true true"), "{said}");
+    ensure!(p.speed() == 3., "{}", p.speed());
+    let unchanged = |when: &str| -> Outcome {
+        let rows = p.table_rows()?;
+        let row = |name: &str| rows.iter().find(|r| r["description"]["untrusted"] == name).cloned();
+        for (name, value) in [("Mine", "100"), ("Held", "100"), ("Inside", "1000")] {
+            let row = row(name).ok_or(format!("{when}: no {name}"))?;
+            ensure!(row["frozen"] == true && row["value"] == value && row.get("not_kept").is_none(), "{when}: {row}");
+        }
+        ensure!(p.is_on(own) && p.is_on(plain_key), "{when}: a script is off");
+        ensure!(p.rig.mem.read_u32(users)? == 7 && p.resolve("users") == Some(users), "{when}: memory or name");
+        Ok(())
+    };
+    unchanged("while it runs")?;
+    let off = p.agent.get("toggle_script", json!({"entry": entry, "on": false}))?;
+    ensure!(p.lua_is_off(), "{off}");
+    // They are still held, and the speed is the one of the user.
+    p.rig.mem.write(amount(0), &5u32.to_le_bytes())?;
+    p.rig.mem.write(health, &5u32.to_le_bytes())?;
+    sleep(Duration::from_millis(200));
+    unchanged("after its end")?;
+    ensure!(p.speed() == 2., "the speed of the user is gone: {}", p.speed());
+    // The user has changed the speed since, so nothing comes back.
+    let again = p.add(&with_lua("speedhack_setSpeed(4)", ""))?;
+    p.allow_lua(&again)??;
+    p.run(Command::SetSpeed { speed: 1.5 })?;
+    p.run(Command::StopLua)?;
+    ensure!(p.speed() == 1.5, "{}", p.speed());
+
+    // What an agent has added and the user has taken over while Lua held it stays theirs.
+    let taken = by_agent(amount(2), "Taken")?;
+    let hold = "getAddressList().getMemoryRecordByDescription('Taken').Active = true";
+    let holds = p.add(&with_lua(hold, ""))?;
+    p.allow_lua(&holds)??;
+    p.run(Command::Freeze { key: taken, on: true })?;
+    p.run(Command::StopLua)?;
+    let rows = p.table_rows()?;
+    ensure!(rows.iter().any(|r| r["description"]["untrusted"] == "Taken" && r["frozen"] == true), "{rows:?}");
+    p.run(Command::StopSpeed)?;
+    runs(&p.rig)
+}
+
+/// Lua finds entries by their names, so the consent for Lua of the user ends when Lua of an agent changes the table.
+pub fn lua_ends_the_consent_of_the_user(kind: Kind) -> Outcome {
+    let p = Player::start(kind, for_the_helper(kind), &[])?;
+    let edits = [
+        ("list.createMemoryRecord()", false),
+        ("own.Description = 'Ammo'", false),
+        ("own.Address = '10'", false),
+        ("own.Type = vtWord", false),
+        ("own.destroy()", false),
+        ("print(own.Description)", true),
+    ];
+    // From a file, because what the user writes in Stopar itself needs no consent.
+    let file = tmp().join(format!("agent-{}", p.rig.id)).join("lua.CT");
+    let text = with_lua("print('mine')", "");
+    p.run(Command::AddScript { parent: None, description: "Lua of the user".into(), text })?;
+    p.run(Command::SaveTable { path: Some(file.clone()), overwrite: true })?;
+    drop(p);
+    let p = Player::start(kind, for_the_helper(kind), &[])?;
+    p.run(Command::OpenTable { path: file })?;
+    let Reply::Table(table) = ask(&p.worker, Command::TableInfo)? else { return Err("no table".into()) };
+    let keys = [table.entries[0].key];
+    let mut entries = Vec::new();
+    for (edit, _) in edits {
+        p.agent.get("add_address", json!({"address": "10", "type": "4 bytes", "description": "Own"}))?;
+        let code = format!("local list = getAddressList() local own = list.getMemoryRecordByDescription('Own') {edit}");
+        entries.push(p.add(&with_lua(&code, ""))?);
+    }
+    for ((edit, stays), entry) in edits.into_iter().zip(&entries) {
+        let Reply::Question(question) = ask(&p.worker, Command::LuaQuestion)? else { return Err("no question".into()) };
+        p.run(Command::RunLua { mark: question.mark, seen: Box::new(question.uses), remember: false })?;
+        p.run(Command::StopLua)?;
+        p.allow_lua(entry)??;
+        p.agent.get("toggle_script", json!({"entry": entry, "on": false}))?;
+        let on = ask(&p.worker, Command::EnableScript { key: keys[0] });
+        match &on {
+            Ok(_) if stays => p.run(Command::StopLua)?,
+            Err(Error::LuaNotAllowed) if !stays => {}
+            _ => return Err(format!("{edit}: {on:?}").into()),
+        }
+        p.run(Command::StopLua)?;
+    }
+    runs(&p.rig)
+}
+
+/// Names that a script with Lua has given go with it, however it ends, and it cannot take those of others.
+pub fn lua_takes_its_names_along(kind: Kind) -> Outcome {
+    let p = Player::start(kind, for_the_helper(kind), &[])?;
+    let own = "[ENABLE]\nalloc(users,64)\nregistersymbol(users)\n[DISABLE]\nunregistersymbol(users)\ndealloc(users)\n";
+    p.user_script("Own", own)?;
+    let users = p.resolve("users");
+    let text = |name: &str| {
+        format!(
+            "[ENABLE]\nalloc(mem,64)\nglobalalloc(common,8)\nlabel({name})\nregistersymbol({name})\nmem:\n{name}:\n  \
+             dd 1\n{{$lua}}\nif syntaxcheck then return end\nregisterSymbol('by_call', 0x{:X})\n\
+             createTimer(300, function() if stops then closeCE() end end)\n{{$asm}}\n[DISABLE]\n{{$lua}}\n\
+             if syntaxcheck then return end\n{{$asm}}\nunregistersymbol({name})\n",
+            p.addr("hp")
+        )
+    };
+    let takes = p.add(&text("users"))?;
+    let e = p.allow_lua(&takes)?.err().ok_or("it has taken the name of the user")?;
+    ensure!(e.contains("name of a script") && p.resolve("users") == users && p.lua_is_off(), "{e}");
+    let names = ["mine_only", "by_call", "common"];
+    let has = |p: &Player| names.map(|name| p.resolve(name).is_some());
+    for (stops, by) in [(false, "StopLua"), (true, "closeCE"), (false, "toggle_script")] {
+        let text = text("mine_only").replace("if stops", if stops { "if true" } else { "if false" });
+        let entry = p.add(&text)?;
+        p.allow_lua(&entry)??;
+        ensure!(stops || has(&p) == [true; 3], "{by}: {:?}", has(&p));
+        match by {
+            "StopLua" => p.run(Command::StopLua)?,
+            "closeCE" => wait_until("the end of the script", || p.lua_is_off())?,
+            _ => drop(p.agent.get(by, json!({"entry": entry, "on": false}))?),
+        }
+        ensure!(has(&p) == [false; 3] && p.resolve("users") == users, "{by}: {:?}", has(&p));
+    }
+    runs(&p.rig)
+}
+
+/// The helper puts the code back when it ends, and so the entry is off. Its timers must not go on without it.
+pub fn lua_ends_with_the_helper(kind: Kind) -> Outcome {
+    let rig = start_game(kind, for_the_helper(kind), &[]);
+    let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
+    // A copy of its own, so that no helper of another test is meant.
+    let helper = folder.join("stopar-helper");
+    fs::copy(HELPER, &helper)?;
+    let worker = Worker::start(Config { helper: helper.clone(), ..config });
+    ask(&worker, Command::Attach { pid: rig.pid })?;
+    ask(&worker, Command::AllowAgents { on: true })?;
+    let p = Player { agent: Agent::start(&folder)?, rig, worker };
+    let before = code(&p.rig)?;
+    let text = "[ENABLE]\naobscanmodule(shot,$process,8B 01 29 D0 89 01 0F 1F 84)\nshot+2:\n  nop 2\n{$lua}\n\
+                if syntaxcheck then return end\ncreateTimer().OnTimer = print\n{$asm}\n[DISABLE]\nshot+2:\n  db 29 D0\n";
+    let entry = p.add(text)?;
+    p.allow_lua(&entry)??;
+    ensure!(!site_is_original(&p.rig) && !p.lua_is_off(), "it is not on");
+    for process in stopar_target::process::list() {
+        if fs::read_link(format!("/proc/{}/exe", process.pid)).is_ok_and(|exe| exe == helper) {
+            // SAFETY: only the copy of this test.
+            unsafe { libc::kill(process.pid, libc::SIGKILL) };
+            break;
+        }
+    }
+    wait_until("the original code", || site_is_original(&p.rig))?;
+    wait_until("the end of its Lua", || p.lua_is_off())?;
+    let shown = p.agent.get("show_script", json!({"entry": entry}))?;
+    ensure!(shown.get("on").is_none() && shown["lua"]["runs"] == false, "{shown}");
+    // The next one starts another helper.
+    p.allow_lua(&entry)??;
+    ensure!(!site_is_original(&p.rig), "it is not on again");
+    p.agent.get("toggle_script", json!({"entry": entry, "on": false}))?;
     code_unchanged(&p.rig, &before)?;
     runs(&p.rig)
 }

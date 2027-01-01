@@ -831,6 +831,7 @@ impl Session {
                 self.lua.speed = false;
             }
             Act::SpeedOff => {
+                self.lua.speed = false;
                 self.speed.iter_mut().for_each(Speed::stop);
                 let note = "Time returns to the real one step by step, then the original code comes back.";
                 return Ok(json!({ "done": true, "note": note }));

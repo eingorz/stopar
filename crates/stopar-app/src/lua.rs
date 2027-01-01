@@ -394,6 +394,11 @@ pub(crate) struct Lua {
     pub covered: HashSet<String>,
     /// Lua has set the speed last, so it does not stay without it.
     pub speed: bool,
+    /// The one from before that, which comes back. `None` when time was the real one.
+    pub speed_before: Option<f64>,
+    /// The entry of an agent whose Lua has just ended, while what it has turned on goes off. Its `[DISABLE]` may do no more
+    /// than its Lua.
+    pub ending: Option<Key>,
     /// What the user has allowed: the last question, and what they have changed in the scripts themselves since.
     pub shown: Uses,
     /// Names of functions that the scripts of the table defined then.
@@ -437,6 +442,12 @@ impl Lua {
     }
 
     /// Lua that seems to run, for tests of what it may do.
+    #[cfg(test)]
+    pub fn pretend_agent(&mut self, key: Key, uses: Uses) {
+        self.pretend(uses);
+        self.run.iter_mut().for_each(|run| run.agent = Some(key));
+    }
+
     #[cfg(test)]
     pub fn pretend(&mut self, uses: Uses) {
         self.run = Some(Run { id: 1, inbox: Arc::new(Inbox::new().unwrap()), switch: Switch::default(), agent: None });

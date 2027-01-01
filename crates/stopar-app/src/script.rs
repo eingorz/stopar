@@ -12,7 +12,7 @@ use crate::{
 };
 use memchr::memmem;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     sync::{
         Arc, Mutex,
@@ -51,6 +51,8 @@ pub(crate) struct View {
     pub hidden: Vec<Range<u64>>,
     /// Code that the speed control has replaced.
     pub speed: Vec<Range<u64>>,
+    /// What belongs to the user, for a script of Lua of an agent: values they have frozen and memory of other scripts.
+    pub of_user: Vec<Range<u64>>,
     /// Set when nobody waits for the result any more, for example after Lua was stopped.
     pub cancel: Arc<AtomicBool>,
 }
@@ -163,6 +165,10 @@ impl View {
         Ok(found)
     }
 
+    fn is_of_user(&self, range: &Range<u64>) -> bool {
+        self.of_user.iter().any(|r| r.start < range.end && range.start < r.end)
+    }
+
     fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
@@ -194,6 +200,8 @@ impl Game for View {
     }
 }
 
+const OF_USER: &str = "this belongs to the user, who has frozen the value or turned on the script there";
+
 /// What has to be done for one script, on any thread. It changes nothing.
 pub(crate) struct Job {
     pub key: Owner,
@@ -205,6 +213,8 @@ pub(crate) struct Job {
     pub enable: bool,
     /// Lua turns it on, so it goes off together with Lua.
     pub by_lua: bool,
+    /// It is the script of an agent with Lua, or that Lua turns it on.
+    pub of_agent: bool,
     /// The user has allowed exactly this text, so it may change names that it has given itself before.
     pub is_seen: bool,
     /// Names from enabling, for the other part.
@@ -284,6 +294,8 @@ pub(crate) type Shared = HashMap<String, Range<u64>>;
 pub(crate) struct Scripts {
     pub enabled: Vec<Enabled>,
     pub shared: Shared,
+    /// Names of those that Lua of an agent has made and nobody else uses. They stay in the game after its end.
+    pub shared_of_agent: HashSet<String>,
     /// Why a script could not be turned on, until it is changed or tried again.
     pub failed: HashMap<Key, String>,
 }
@@ -371,6 +383,13 @@ impl Scripts {
         self.enabled.iter().flat_map(|e| &e.memory).chain(self.shared.values()).cloned().collect()
     }
 
+    /// The same without what belongs to Lua of an agent, whose entry is `own`.
+    pub fn memory_of_user(&self, own: Key) -> Vec<Range<u64>> {
+        let others = self.enabled.iter().filter(|e| !e.by_lua && e.key != Owner::Entry(own)).flat_map(|e| &e.memory);
+        let shared = self.shared.iter().filter(|(name, _)| !self.shared_of_agent.contains(*name)).map(|(_, r)| r);
+        others.chain(shared).cloned().collect()
+    }
+
     /// Makes all changes of a script, or none.
     pub fn enable(&mut self, prepared: Prepared, client: &mut Client) -> Result<(), Failed> {
         let Prepared { job, place, resolved } = prepared;
@@ -383,7 +402,7 @@ impl Scripts {
         match result {
             Ok(mut enabled) => {
                 enabled.memory = blocks.iter().filter(|(_, shared)| !shared).map(|(r, _)| r.clone()).collect();
-                job.view.places.add_memory(enabled.key, &enabled.allocations);
+                job.view.places.add_memory(enabled.key, &enabled.allocations, job.of_agent);
                 self.enabled.push(enabled);
                 Ok(())
             }
@@ -445,9 +464,16 @@ impl Scripts {
                     None => {
                         let block = take(alloc.size, true, client)?;
                         self.shared.insert(alloc.name.clone(), block.clone());
+                        if job.of_agent {
+                            self.shared_of_agent.insert(alloc.name.clone());
+                        }
                         block
                     }
                 };
+                if !job.of_agent {
+                    // From now on, a script of the user counts on it as well.
+                    self.shared_of_agent.remove(&alloc.name);
+                }
                 known.insert(alloc.name.clone(), block.start);
             }
         }
@@ -464,13 +490,19 @@ impl Scripts {
         let mut names: Vec<Symbol> = shared
             .map(|(name, addr)| (None, name, addr))
             .chain(linked.registered.iter().map(|(name, addr)| (Some(job.key), name, addr)))
-            .map(|(owner, name, addr)| Symbol { owner, name: name.clone(), addr: *addr, by_lua: job.by_lua })
+            .map(|(owner, name, addr)| Symbol {
+                owner,
+                name: name.clone(),
+                addr: *addr,
+                by_lua: job.by_lua || job.of_agent,
+                by_agent: job.of_agent,
+            })
             .collect();
-        if job.by_lua {
-            let own = job.is_seen.then_some(job.key);
+        if job.by_lua || job.of_agent {
+            let own = (job.is_seen || !job.by_lua).then_some(job.key);
             let mut wrong = Vec::new();
             names.retain(|s| {
-                view.places.check_lua_name(&s.name, s.addr, own).unwrap_or_else(|text| {
+                view.places.check_lua_name(&s.name, s.addr, own, job.of_agent).unwrap_or_else(|text| {
                     wrong.push(Problem { line: 1, text });
                     false
                 })
@@ -569,7 +601,7 @@ impl Scripts {
                 }
                 Err(e) => {
                     // It is still on.
-                    view.places.add_memory(job.key, &self.enabled[at].allocations);
+                    view.places.add_memory(job.key, &self.enabled[at].allocations, job.of_agent);
                     return Err(e.into());
                 }
             }
@@ -586,6 +618,10 @@ impl Scripts {
             }
             let same = view.read(chunk.addr, chunk.bytes.len()).is_some_and(|now| now == chunk.bytes);
             if same {
+                continue;
+            }
+            if view.is_of_user(&chunk.range()) {
+                notes.push(format!("[DISABLE] (line {}): {OF_USER}.", chunk.line));
                 continue;
             }
             if view.mapping(chunk.addr).is_some_and(|m| m.write && !m.exec) {
@@ -629,6 +665,9 @@ fn replace(chunk: &Chunk, view: &View, changes: &mut Vec<Change>, replaced: &mut
     let range = chunk.range();
     if view.speed.iter().any(|s| s.start < range.end && range.start < s.end) {
         return Err(Failed::Speed);
+    }
+    if view.is_of_user(&range) {
+        return Err(problem(OF_USER.into()));
     }
     let original = view.read(chunk.addr, chunk.bytes.len());
     let original = original.ok_or_else(|| problem(format!("nothing can be read at {:X}", chunk.addr)))?;
@@ -681,6 +720,7 @@ mod tests {
             threads: 4,
             hidden: Vec::new(),
             speed: Vec::new(),
+            of_user: Vec::new(),
             cancel: Arc::default(),
         }
     }
