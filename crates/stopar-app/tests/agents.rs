@@ -798,7 +798,7 @@ fn the_player_and_the_agent_talk_in_the_game() {
     // With the access, the talk ends too.
     write("bye").unwrap();
     user.allow(false);
-    assert_eq!(user.info().talk, Talk::default());
+    assert_eq!(*user.info().talk, Talk::default());
 }
 
 #[test]

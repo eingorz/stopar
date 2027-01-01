@@ -291,7 +291,7 @@ pub struct AgentInfo {
     /// Why the last one has ended, and how many addresses were left.
     pub guided_end: Option<(&'static str, Option<u64>)>,
     /// What the player and the agent tell each other.
-    pub talk: Talk,
+    pub talk: Box<Talk>,
 }
 
 /// The scan, search for pointers or snapshot an agent has started and that still runs.
@@ -430,7 +430,7 @@ impl Agents {
             guided: self.guided.as_ref().map(|g| Box::new(g.show())),
             guided_ended: self.guided_ended,
             guided_end: self.guided_end,
-            talk: self.talk.show(|client| self.name(client)),
+            talk: Box::new(self.talk.show(|client| self.name(client))),
         }
     }
 

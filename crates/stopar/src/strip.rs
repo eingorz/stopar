@@ -196,7 +196,7 @@ impl Runner {
                 self.asked = None;
                 if self.wanted.is_some() {
                     // What was before that is not new, only that an agent is there.
-                    let talk = Talk { with: None, hears: Hears::Nobody, ..info.talk.clone() };
+                    let talk = Box::new(Talk { with: None, hears: Hears::Nobody, ..(*info.talk).clone() });
                     let before = self.info.take().unwrap_or_else(|| AgentInfo { talk, ..(*info).clone() });
                     self.news.learn(&before, &info, now);
                     self.info = Some(*info);

@@ -79,12 +79,13 @@ The plugin needs `stopar-mcp` on your `PATH`. Other clients take
 sees only this game.
 
 You do not have to leave the game for it: fire a shot, press `Home`, and Stopar compares the memory right away and plays a
-sound; `End` means that nothing has happened. Stopar asks you before each change, unless you let the agent change values by
+sound; `End` means that nothing has happened. A strip in a corner of the game shows what the agent says, and `Delete` opens a
+line to write to it. Stopar asks you before each change, unless you let the agent change values by
 itself.
 
 ![The question of Stopar: an agent wants to change the health from 61 to 500, and Refuse is the default](docs/screens/13-agent-2-question.png)
 
-![The overview of a search with the player: 5 addresses are left, Home means that the value went down, End that nothing happened](docs/screens/14-player-1-search.png)
+![The strip above a test game: Stopar asks whether an agent may freeze the ammunition at 99, Enter allows it and Esc refuses](docs/screens/15-strip-question.png)
 
 ## Good to know
 

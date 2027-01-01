@@ -290,7 +290,7 @@ pub mod tests {
     }
 
     fn talking(hears: Hears) -> AgentInfo {
-        let talk = Talk { with: Some("Claude Code".into()), hears, said: None, written: None };
+        let talk = Box::new(Talk { with: Some("Claude Code".into()), hears, said: None, written: None });
         AgentInfo { on: true, talk, ..AgentInfo::default() }
     }
 
