@@ -1,7 +1,6 @@
 ---
 name: stopar
 description: Find, change or freeze a value in a running single-player game (health, ammo, money, timers) with the Stopar MCP server, together with the person who plays. Use when somebody wants to find a value in a game, keep one, find the code that writes it, or make it last over a restart.
-allowed-tools: mcp__stopar__* mcp__plugin_stopar_stopar__*
 ---
 
 # Finding values with Stopar
@@ -30,11 +29,15 @@ Call `status`. If there is no access or no game, tell the person what it says an
 **With `player_strip` on,** the person stays in the game from now on. They see a strip in its corner and not this chat,
 so all you have to say goes there, and your turn goes on as long as they play.
 
-1. Write one sentence here: they can go to the game, the strip there says what to do, and the key from `player_strip`
+1. In Claude Code, say here first: before they go to the game, they should allow the tools of Stopar once under
+   `/permissions`, or you will be waiting in the terminal. Name the rule: `mcp__plugin_stopar_stopar__*` with the plugin,
+   `mcp__stopar__*` with a server added by hand. It allows all tools of Stopar; a prompt covers only what it names. Stopar still asks about
+   changes by itself, unless they have chosen otherwise under "Agents".
+2. Write one sentence here: they can go to the game, the strip there says what to do, and the key from `player_strip`
    writes to you. If you expect anything besides changes of values, say that questions about it wait in the window.
-2. If you know what they want, call `search_with_player` right away. Its `instruction` is the first thing they read
+3. If you know what they want, call `search_with_player` right away. Its `instruction` is the first thing they read
    there. Otherwise call `wait_for_player` with a question, such as "What should I look for?".
-3. After that, in the game:
+4. After that, in the game:
 
 | You want to | Use |
 |---|---|
@@ -78,7 +81,8 @@ they have to know the keys before the search runs. For ammunition and the usual 
 - Say what you will change at the end only if they have asked for a change.
 - The sentence about "Agents" belongs there once, and only if `changes` says that Stopar asks. It is their choice: do
   not recommend it, and do not bring it up again when a question is refused or late.
-- If your program asks people before it uses a tool, add that they should allow this one before they go to the game.
+- If your program asks people before it uses a tool, add that they should allow the tools of Stopar before they go to
+  the game, as in step 1 above.
 
 ## 3. Search while they play
 

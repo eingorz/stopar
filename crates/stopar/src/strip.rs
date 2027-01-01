@@ -197,10 +197,13 @@ impl Runner {
                 if self.wanted.is_some() {
                     // What was before that is not new, only that an agent is there.
                     let talk = Box::new(Talk { with: None, hears: Hears::Nobody, ..(*info.talk).clone() });
+                    if self.info.is_none() && info.talk.hears == Hears::Nobody {
+                        self.news.nobody_yet();
+                    }
                     let before = self.info.take().unwrap_or_else(|| AgentInfo { talk, ..(*info).clone() });
                     self.news.learn(&before, &info, now);
                     self.info = Some(*info);
-                    self.follow_question(now);
+                    self.follow_question();
                 }
             }
             Input::Told(Told::Pressed(_)) => self.open(),
@@ -210,7 +213,7 @@ impl Runner {
                     self.draft = line;
                 }
             }
-            Input::Failed(text) => self.news.note(text, CHANGED, now),
+            Input::Failed(text) => self.news.note(text, CHANGED),
             Input::End => {}
         }
     }
@@ -291,7 +294,7 @@ impl Runner {
         if self.keyboard.is_none() {
             // Nobody could type, nor close it.
             self.close();
-            self.news.note("The keyboard cannot be read here. Use the window of Stopar.", CHANGED, Instant::now());
+            self.news.note("The keyboard cannot be read here. Use the window of Stopar.", CHANGED);
         }
     }
 
@@ -334,14 +337,14 @@ impl Runner {
     }
 
     /// The question on the screen may be over, or the value that is there now is another one.
-    fn follow_question(&mut self, now: Instant) {
+    fn follow_question(&mut self) {
         let Mode::Asking { question, .. } = &mut self.mode else { return };
         match self.info.as_ref().and_then(|info| info.question.as_ref()) {
             // What is promised stays the same under one number. See `refresh_question` in the session.
             Some(current) if current.id == question.id => **question = current.clone(),
             _ => {
                 self.close();
-                self.news.note("That question is over, and nothing has changed through it here.", CHANGED, now);
+                self.news.note("That question is over, and nothing has changed through it here.", CHANGED);
             }
         }
     }
@@ -360,6 +363,7 @@ impl Runner {
             }
             return;
         };
+        self.news.seen(now);
         if self.shown.as_ref().is_some_and(|(old, at)| *old == view && *at == place) {
             return;
         }
@@ -572,7 +576,7 @@ mod tests {
     #[test]
     fn the_player_writes_to_the_agent_above_the_game() {
         let Some(player) = Player::new("strip-talk") else { return };
-        assert!(player.window().is_none(), "there is nothing to say yet");
+        player.until("it says that nobody has called yet", |p| p.window().is_some());
         let mut agent = player.agent();
         call(&mut agent, 1, "wait_for_player", "{}");
         player.until("the strip", |p| p.window().is_some());

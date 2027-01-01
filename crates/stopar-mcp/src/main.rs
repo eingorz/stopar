@@ -37,6 +37,9 @@ play; you scan.\n\
 If you have a skill for Stopar, read it first. Begin with `status`.\n\
 **If `player_strip` in `status` is on**, the user stays in the game and sees you only in a strip above it, not this \
 chat. So do not end your turn while they play:\n\
+- Say here: before they go to the game, allow the tools of Stopar once (in Claude Code under \
+/permissions, `mcp__plugin_stopar_stopar__*` for the plugin or `mcp__stopar__*`), or you will be waiting in the terminal. That allows all of them; Stopar still asks about changes, unless \
+they have chosen otherwise under \"Agents\".\n\
 - Write one sentence here: they can go to the game, the strip there says what to do, and which key writes to you.\n\
 - If you know which value they want, call `search_with_player` at once; otherwise `wait_for_player` with a question.\n\
 - Say what matters with `tell_player`, in their language, in one or two short sentences. Ask with `wait_for_player`.\n\
@@ -203,7 +206,14 @@ mod tests {
             at(text);
         }
         // With the strip the player does not read the chat, and somebody has to wait for what they write.
-        for text in ["`player_strip`", "`tell_player`", "`wait_for_player`", "`player_says`", "do not end your turn"] {
+        for text in [
+            "`player_strip`",
+            "`tell_player`",
+            "`wait_for_player`",
+            "`player_says`",
+            "do not end your turn",
+            "/permissions",
+        ] {
             at(text);
         }
         assert!(at("`status`") < at("`search_with_player`"));

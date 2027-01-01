@@ -78,6 +78,11 @@ The plugin needs `stopar-mcp` on your `PATH`. Other clients take
 `skills/stopar`. Then open a game in Stopar, turn on "Agents" in the title bar, and write "find my ammo" to the agent. It
 sees only this game.
 
+Before you go to the game, allow the tools of Stopar once in Claude Code: under `/permissions`, add the rule
+`mcp__plugin_stopar_stopar__*` (`mcp__stopar__*` for a server added by hand). It allows all tools of Stopar, while "don't
+ask again" in a prompt covers only what it names. Otherwise Claude waits for you in the terminal. Stopar itself still asks about changes, unless you have chosen otherwise under
+"Agents".
+
 You do not have to leave the game for it: fire a shot, press `Home`, and Stopar compares the memory right away and plays a
 sound; `End` means that nothing has happened. A strip in a corner of the game shows what the agent says, and `Delete` opens a
 line to write to it. Stopar asks you before each change, unless you let the agent change values by

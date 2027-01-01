@@ -37,12 +37,28 @@ pub enum Mode {
 pub struct News {
     said: Option<Instant>,
     written: Option<Instant>,
-    note: Option<(String, u32, Instant)>,
+    /// Goes away some time after the player could see it.
+    note: Option<(String, u32, Option<Instant>)>,
 }
 
 impl News {
-    pub fn note(&mut self, text: impl Into<String>, color: u32, now: Instant) {
-        self.note = Some((text.into(), color, now + NOTE));
+    pub fn note(&mut self, text: impl Into<String>, color: u32) {
+        self.note = Some((text.into(), color, None));
+    }
+
+    /// The strip is on the screen now.
+    pub fn seen(&mut self, now: Instant) {
+        if let Some((_, _, until @ None)) = &mut self.note {
+            *until = Some(now + NOTE);
+        }
+    }
+
+    /// Nobody has called Stopar yet, for example because the agent waits for a permission.
+    pub fn nobody_yet(&mut self) {
+        self.note(
+            "No agent has called Stopar yet. If yours runs, look there: it may wait for your permission.",
+            CHANGED,
+        );
     }
 
     /// Compares what the session says now with what it has said before.
@@ -61,19 +77,19 @@ impl News {
             && let Some((why, left)) = info.guided_end
         {
             let left = left.map(|n| format!(": {}", addresses(n))).unwrap_or_default();
-            self.note(format!("The search is over because {why}{left}."), TEXT, now);
+            self.note(format!("The search is over because {why}{left}."), TEXT);
         }
         if info.changes != before.changes
             && let Some(last) = info.changes.last()
         {
-            self.note(format!("Done: {last}"), OK, now);
+            self.note(format!("Done: {last}"), OK);
         }
         match (old.hears, talk.hears) {
             (before, Hears::Nobody) if before != Hears::Nobody => {
-                self.note("The agent has left. Go back to where it runs.", CHANGED, now);
+                self.note("The agent has left. Go back to where it runs.", CHANGED);
             }
-            (Hears::Nobody, now_hears) if now_hears != Hears::Nobody => self.note("", TEXT_2, now),
-            (before, Hears::Quiet) if before != Hears::Quiet => self.note("", CHANGED, now),
+            (Hears::Nobody, now_hears) if now_hears != Hears::Nobody => self.note("", TEXT_2),
+            (before, Hears::Quiet) if before != Hears::Quiet => self.note("", CHANGED),
             _ => {}
         }
     }
@@ -118,7 +134,7 @@ pub fn view(info: &AgentInfo, mode: &Mode, news: &News, write: Option<&str>, now
     let open = writing.is_some();
     let said = talk.said.as_ref().filter(|said| open || said.asks || fresh(&news.said));
     let written = talk.written.as_ref().filter(|w| !open && (fresh(&news.written) || !w.read));
-    let note = news.note.as_ref().filter(|(.., until)| now < *until);
+    let note = news.note.as_ref().filter(|(.., until)| until.is_none_or(|until| now < until));
     let guided = info.guided.as_deref();
     let question = info.question.as_ref();
     if !open && said.is_none() && written.is_none() && note.is_none() && guided.is_none() && question.is_none() {
@@ -156,7 +172,7 @@ pub fn view(info: &AgentInfo, mode: &Mode, news: &News, write: Option<&str>, now
         let more = match talk.hears {
             Hears::AtOnce => "",
             Hears::Later => "   It is busy and reads this after that.",
-            Hears::Quiet => "   It may have stopped. If nothing happens, look where it runs.",
+            Hears::Quiet => "   It may not read this. Look where it runs.",
             Hears::Nobody => "   Nobody would read this. Go back to where the agent runs.",
         };
         blocks.push(small(vec![
@@ -168,7 +184,7 @@ pub fn view(info: &AgentInfo, mode: &Mode, news: &News, write: Option<&str>, now
         ]));
     } else if let Some(write) = write.filter(|_| !asks && talk.hears != Hears::Nobody) {
         let quiet = talk.hears == Hears::Quiet;
-        let more = if quiet { "   Nothing from it for a while. Look where it runs." } else { "" };
+        let more = if quiet { "   It may wait for your permission where it runs." } else { "" };
         blocks.push(small(vec![key(write), text(" write to the agent", TEXT_2), text(more, CHANGED)]));
     }
     Some(View {
@@ -188,7 +204,7 @@ fn head(info: &AgentInfo, guided: Option<&GuidedInfo>) -> Block {
     let (state, color) = match talk.hears {
         Hears::AtOnce => ("listening", OK),
         Hears::Later => ("working", ACCENT),
-        Hears::Quiet => ("quiet", CHANGED),
+        Hears::Quiet => ("not listening", CHANGED),
         Hears::Nobody => ("not connected", CHANGED),
     };
     let mut left = match &talk.with {
@@ -303,7 +319,10 @@ pub mod tests {
         // Somebody has come, and after a while the strip goes away.
         news.learn(&AgentInfo::default(), &quiet, now);
         assert!(words(&show(&quiet, &news, now).unwrap()).contains("Delete write to the agent"));
+        // It waits until the player is in the game to see it.
         let later = now + Duration::from_secs(60);
+        assert!(show(&quiet, &news, later).is_some());
+        news.seen(now);
         assert!(show(&quiet, &news, later).is_none());
         let mut said = quiet.clone();
         said.talk.said = Some(Said { number: 1, text: "Found it".into(), asks: false });
@@ -320,6 +339,14 @@ pub mod tests {
         let gone = AgentInfo { on: true, ..AgentInfo::default() };
         news.learn(&quiet, &gone, later);
         assert!(words(&show(&gone, &news, later).unwrap()).contains("Go back to where it runs"));
+        // It asks for a permission in the terminal, or never got so far as to call Stopar.
+        let silent = talking(Hears::Quiet);
+        news.learn(&quiet, &silent, later);
+        let shown = words(&show(&silent, &news, later).unwrap());
+        assert!(shown.contains("not listening") && shown.contains("wait for your permission"), "{shown}");
+        news.nobody_yet();
+        let shown = words(&show(&AgentInfo::default(), &news, later).unwrap());
+        assert!(shown.contains("not connected") && shown.contains("wait for your permission"), "{shown}");
     }
 
     #[test]
