@@ -1,0 +1,12 @@
+{
+  "name": "stopar",
+  "description": "Plugins for the memory scanner Stopar",
+  "owner": { "name": "eingorz" },
+  "plugins": [
+    {
+      "name": "stopar",
+      "source": "./skills/stopar",
+      "description": "Find, change and freeze values in single-player games on Linux together with the player"
+    }
+  ]
+}

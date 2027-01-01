@@ -1,0 +1,12 @@
+{
+  "name": "stopar",
+  "displayName": "Stopar",
+  "description": "Find, change and freeze values in single-player games on Linux together with the player. Needs Stopar installed.",
+  "author": { "name": "eingorz" },
+  "homepage": "https://github.com/eingorz/stopar",
+  "repository": "https://github.com/eingorz/stopar",
+  "license": "MIT",
+  "mcpServers": {
+    "stopar": { "command": "stopar-mcp" }
+  }
+}

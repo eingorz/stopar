@@ -11,7 +11,7 @@ install -Dm755 -s target/release/{stopar,stopar-mcp,stopar-lua,stopar-helper} -t
 install -Dm644 packaging/io.github.eingorz.stopar.policy -t "$dir"
 install -Dm644 packaging/README-archive.md "$dir/README.md"
 install -Dm644 CHANGELOG.md -t "$dir"
-install -Dm644 skills/stopar/SKILL.md -t "$dir/skills/stopar"
+git ls-files .claude-plugin skills | while read -r file; do install -Dm644 "$file" "$dir/$file"; done
 install -Dm644 LICENSE assets/fonts/Inter-LICENSE.txt assets/fonts/JetBrainsMono-OFL.txt design/LICENSE-LUCIDE.txt \
   -t "$dir/licenses"
 python3 packaging/licenses.py "$dir/licenses/THIRD-PARTY-LICENSES.txt"

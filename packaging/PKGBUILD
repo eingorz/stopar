@@ -52,7 +52,10 @@ package() {
   install -Dm755 target/release/stopar-lua target/release/stopar-helper -t "$pkgdir/usr/lib/stopar"
   install -Dm644 "packaging/$id.policy" -t "$pkgdir/usr/share/polkit-1/actions"
   install -Dm644 "packaging/$id.desktop" -t "$pkgdir/usr/share/applications"
-  install -Dm644 skills/stopar/SKILL.md -t "$pkgdir/usr/share/stopar/skills/stopar"
+  # Also a marketplace with the plugin for Claude Code, in the same version as the program.
+  git ls-files .claude-plugin skills | while read -r file; do
+    install -Dm644 "$file" "$pkgdir/usr/share/stopar/$file"
+  done
   install -Dm644 assets/icon.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/$id.svg"
   install -Dm644 LICENSE assets/fonts/Inter-LICENSE.txt assets/fonts/JetBrainsMono-OFL.txt \
     design/LICENSE-LUCIDE.txt target/THIRD-PARTY-LICENSES.txt -t "$licenses"
