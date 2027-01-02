@@ -2717,3 +2717,67 @@ fn many_changes_of_an_agent_leave_the_undo_of_the_user_alone() {
     user.ask(Command::UndoLast).unwrap();
     assert!(user.table().is_empty(), "what the user did before");
 }
+
+/// Bytes of this process that are nowhere else, twice.
+fn rare_bytes() -> (&'static [u8; 64], u64) {
+    let mut bytes = Box::new([0u8; 64]);
+    let rare = |i: u8| 0xa5u8.wrapping_mul(i.wrapping_add(std::process::id() as u8)).wrapping_add(0x3b) | 1;
+    for at in [0, 32] {
+        (0..12).for_each(|i| bytes[at + i] = rare(i as u8));
+    }
+    bytes[32 + 5] ^= 0xff;
+    let bytes = Box::leak(bytes);
+    (bytes, bytes.as_ptr() as u64)
+}
+
+#[test]
+fn a_pattern_is_found_without_touching_the_scan() {
+    let user = User::with_agents("pattern");
+    let mut agent = user.agent();
+    let (bytes, at) = rare_bytes();
+    let scan = json!({"type": "4 bytes", "compare": "exact", "value": 123456});
+    let _kept = Cell::new(123456);
+    agent.call("first_scan", scan).unwrap();
+    agent.call("next_scan", json!({"compare": "unchanged"})).unwrap();
+    // Steps and results as they were found. What is in memory now changes by itself.
+    let kept = |agent: &mut Agent| {
+        let mut results = agent.call("scan_results", json!({})).unwrap();
+        for row in results["rows"].as_array_mut().unwrap() {
+            row.as_object_mut().unwrap().remove("now");
+        }
+        results
+    };
+    let results = kept(&mut agent);
+
+    let hex =
+        |range: std::ops::Range<usize>| bytes[range].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+    // With `??` both places fit.
+    let pattern = format!("{} ?? {}", hex(0..5), hex(6..12));
+    let found = agent.call("find_pattern", json!({"pattern": pattern})).unwrap();
+    let places: Vec<String> =
+        found["places"].as_array().unwrap().iter().map(|p| p["address"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(found["count"], 2, "{found}");
+    assert_eq!(places, [format!("{at:X}"), format!("{:X}", at + 32)]);
+    // In a module only what lies there. The beginning of each ELF file is such a pattern.
+    let program = std::env::current_exe().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
+    for module in [program.as_str(), "$process"] {
+        let found = agent.call("find_pattern", json!({"pattern": pattern, "module": module})).unwrap();
+        assert_eq!((&found["count"], found["places"].as_array().unwrap().len()), (&json!(0), 0), "{found}");
+        let found = agent.call("find_pattern", json!({"pattern": "7F 45 4C 46 02 01 01", "module": module})).unwrap();
+        assert!(found["count"].as_u64().unwrap() >= 1, "{found}");
+        assert_eq!(found["places"][0]["module"]["untrusted"], format!("{program}+0"), "{found}");
+    }
+    // Many are counted, and only the first ones come.
+    let found = agent.call("find_pattern", json!({"pattern": "00 00"})).unwrap();
+    assert!(found["count"].as_u64().unwrap() > 1000 && found["places"].as_array().unwrap().len() == 20);
+    for (args, why) in [
+        (json!({"pattern": "8B 01", "module": "missing.dll"}), "not loaded"),
+        (json!({"pattern": "8B 0G"}), "not a byte"),
+        (json!({"pattern": "?? ??"}), "at least one known byte"),
+        (json!({"pattern": ""}), "pattern"),
+    ] {
+        let e = agent.call("find_pattern", args.clone()).unwrap_err();
+        assert!(e.contains(why), "{args}: {e}");
+    }
+    assert_eq!(kept(&mut agent), results);
+}

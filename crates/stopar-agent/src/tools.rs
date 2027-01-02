@@ -123,6 +123,11 @@ tools! {
         "The program and its libraries. An address in a module stays the same after a restart.";
     "disassemble" Disassemble(Disassemble) Reads "Instructions around an address. `comment` says what is known about them.";
 
+    "find_pattern" FindPattern(FindPattern) Reads
+        "Counts where a pattern of bytes is and returns the first 20 places, with `module` only in that library. It leaves \
+         the results of the scan alone. Use it to see whether a pattern for aobscanmodule fits exactly once, instead of \
+         reading the file of the game.";
+
     "find_access" FindAccess(FindAccess) Shares
         "Finds the instructions that write to a value or access it, with the registers at that moment. Ask the player to \
          change the value while it waits. It ends early once something is found, and the search goes on until \
@@ -452,6 +457,13 @@ args! {
         #[serde(default = "sixteen")]
         count: u32,
     }
+    struct FindPattern {
+        /// Hexadecimal with `??` for any byte, such as `8B 01 ?? D0 89 4?`.
+        pattern: String,
+        /// The whole name, such as `engine.dll`, or `$process` for the program itself. Without it, all memory is searched.
+        #[serde(default)]
+        module: Option<String>,
+    }
     struct FindAccess {
         /// Hexadecimal such as `7F3A10C0`, `game.exe+1A2B`, or `[game.exe+1A2B]+38` through a pointer.
         address: AddressText,
@@ -617,6 +629,7 @@ impl Tool {
             Tool::ReadMemory(a) => short(&a.address),
             Tool::ReadValues(a) => a.addresses.len() <= 50 && a.addresses.iter().all(|a| short(a)),
             Tool::Disassemble(a) => short(&a.address),
+            Tool::FindPattern(a) => a.pattern.len() <= 4 * MAX_TEXT && some(&a.module),
             Tool::FindAccess(a) => short(&a.address),
             Tool::FindPointers(a) => short(&a.address) && short(&a.name),
             Tool::AddAddress(a) => {

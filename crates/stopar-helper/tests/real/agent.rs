@@ -1477,6 +1477,13 @@ pub fn library_loaded_later(kind: Kind) -> Outcome {
                 let name = found["module"]["untrusted"].as_str();
                 ensure!(name == Some(format!("{library}+{at:X}").as_str()), "{found}");
             }
+            let bytes: [u8; 10] = p.rig.mem.read_array(function)?;
+            let pattern = bytes.map(|b| format!("{b:02X}")).join(" ");
+            let found = p.agent.get("find_pattern", json!({"pattern": pattern, "module": library}))?;
+            ensure!(
+                found["count"] == 1 && found["places"][0]["address"] == format!("{function:X}").as_str(),
+                "{found}"
+            );
             let code = p.agent.get("disassemble", json!({"address": format!("{library}+{code:X}"), "count": 2}))?;
             ensure!(code["module"]["untrusted"].as_str().is_some_and(|m| m.starts_with(&library)), "{code}");
             // And back: an address in it gets its name.

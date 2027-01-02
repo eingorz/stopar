@@ -14,10 +14,14 @@ use crate::{
     WatchState, Watching,
     core::{Compare, Encoding, FloatMatch, Kind, Relation, Value as Found, ValueType},
     lua::NewErrors,
+    script::MANY,
 };
 use serde_json::{Map, Value, json};
 use std::{
-    sync::mpsc::{Receiver, RecvTimeoutError, channel},
+    sync::{
+        atomic::Ordering,
+        mpsc::{Receiver, RecvTimeoutError, channel},
+    },
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -35,6 +39,8 @@ const MAX_ROWS: u32 = 100;
 /// So few results come with the answer to a scan.
 const FEW: u64 = 10;
 const MAX_LEN: u32 = 256;
+/// Places of a pattern that are returned. All of them are counted.
+const PLACES: usize = 20;
 /// Longest text from the game or from a table, in characters.
 const MAX_TEXT: usize = 120;
 const SCRIPT_LINES: usize = 200;
@@ -188,6 +194,10 @@ fn describe(tool: &Tool) -> String {
         Tool::Inspect(a) => format!("Looks at {}", a.address),
         Tool::ListModules(_) => "Lists modules".into(),
         Tool::Disassemble(a) => format!("Disassembles {}", a.address),
+        Tool::FindPattern(a) => {
+            let within = a.module.as_ref().map(|name| format!(" in {name}")).unwrap_or_default();
+            format!("Looks for a pattern{within}: {}", a.pattern)
+        }
         Tool::FindAccess(a) => format!("Finds what {} {}", a.access.text(), a.address),
         Tool::AccessResults(a) => format!("Reads what search {} has found", a.watch),
         Tool::StopWatch(a) => format!("Stops search {}", a.watch),
@@ -1054,6 +1064,7 @@ impl Tools<'_> {
             Tool::Inspect(wish) => self.with(move |session| inspect(session, &wish)),
             Tool::ListModules(wish) => self.with(move |session| modules(session, &wish)),
             Tool::Disassemble(wish) => self.with(move |session| code(session, &wish)),
+            Tool::FindPattern(wish) => self.find_pattern(wish),
             Tool::FindAccess(wish) => self.find_access(wish),
             Tool::AccessResults(wish) => self.with(move |session| {
                 let info = watches(session, wish.watch)?;
@@ -1220,6 +1231,52 @@ impl Tools<'_> {
             }
             sleep(POLL);
         }
+    }
+
+    /// The search runs on a thread of its own and has nothing to do with the scan, neither with its results nor with its
+    /// steps.
+    fn find_pattern(&self, wish: ask::FindPattern) -> Result<Value, Fail> {
+        let module = wish.module.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
+        let search =
+            self.caller.with(move |session| session.search(wish.pattern, module, String::new(), None, MANY))??;
+        let cancel = search.view.cancel.clone();
+        let (sender, answer) = channel();
+        let work = move || drop(sender.send(search.run()));
+        std::thread::Builder::new().name("pattern".into()).spawn(work).map_err(|_| Error::Internal)?;
+        let mut told = Instant::now();
+        let found = loop {
+            match answer.recv_timeout(POLL) {
+                Ok(found) => break found?,
+                Err(RecvTimeoutError::Disconnected) => return Err(Error::Internal.into()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            // Also when the access has ended meanwhile.
+            if self.call.is_cancelled() || self.caller.with(|_| ()).is_err() {
+                cancel.store(true, Ordering::Relaxed);
+                return Err(Fail::Failed("cancelled".into()));
+            }
+            if told.elapsed() >= TELL {
+                told = Instant::now();
+                self.call.progress(None, "Looking for the pattern");
+            }
+        };
+        self.with(move |session| {
+            let places = session.target()?.places.clone();
+            let maps = session.mapped()?.maps;
+            let row = |addr: &u64| {
+                let place = places.place(*addr, &maps);
+                object(json!({
+                    "address": hex(*addr),
+                    "module": self::place(&place.module),
+                    "region": untrusted(&place.region, MAX_TEXT),
+                }))
+            };
+            Ok(object(json!({
+                "count": found.len(),
+                "there_are_more": found.len() >= MANY,
+                "places": found.iter().take(PLACES).map(row).collect::<Vec<_>>(),
+            })))
+        })
     }
 
     fn find_access(&self, wish: ask::FindAccess) -> Result<Value, Fail> {
