@@ -57,7 +57,7 @@ use allowed::Allowed;
 use freeze::{Freezer, Holder};
 use lua::{Lua, host::Request, search::Search};
 use memory::{Mapped, Notes, Seen};
-use places::{Owner, Places, Symbol};
+use places::{Now, Owner, Places, REFRESH, Symbol};
 use pointers::{Game, Pointers};
 use scan::Scan;
 use script::{Failed, Job, Prepared, Scripts, View, when_free};
@@ -1011,6 +1011,8 @@ impl Target {
     fn maps(&mut self) -> Arc<Vec<Mapping>> {
         if self.maps.0.elapsed() > MAPS_FOR {
             self.maps = (Instant::now(), Arc::new(maps::read(self.memory.pid()).unwrap_or_default()));
+            // What is drawn gets new names for its addresses as well, not only what asks for a name.
+            self.places.look_again(Some(&self.maps.1), REFRESH);
         }
         self.maps.1.clone()
     }
@@ -1252,8 +1254,32 @@ impl Session {
         result
     }
 
+    /// Takes modules into account that the game has loaded or unloaded since the list was read.
+    pub(crate) fn look_at_modules(&mut self) {
+        if let Some(target) = &mut self.target
+            && let Ok(maps) = maps::read(target.memory.pid())
+        {
+            target.maps = (Instant::now(), Arc::new(maps));
+            target.places.look_again(Some(&target.maps.1), Duration::ZERO);
+        }
+    }
+
     /// The command itself, once it is clear that it may run.
     fn run(&mut self, origin: Origin, command: Command) -> Result<Reply, Error> {
+        // What works with the memory of modules, or keeps addresses by their names. Nothing of that is drawn again and
+        // again.
+        if matches!(
+            command,
+            Command::AddAddresses { .. }
+                | Command::FirstScan { .. }
+                | Command::NextScan { .. }
+                | Command::CompareSnapshots { .. }
+                | Command::FilterResults { .. }
+                | Command::FindPaths { .. }
+                | Command::ComparePaths { .. }
+        ) {
+            self.look_at_modules();
+        }
         match command {
             Command::ListProcesses { root } => {
                 let all = process::list();
@@ -1345,7 +1371,7 @@ impl Session {
                 let mut path = parent.and_then(|p| self.table.path_of(p)).unwrap_or_default();
                 path.push((fields.address, fields.offsets));
                 let target = self.target.as_mut().ok_or(Error::NotAttached)?;
-                let addr = freeze::follow(&path, &target.places)?;
+                let addr = freeze::follow(&path, &Now(&target.places))?;
                 let maps = target.maps();
                 let bytes = target.read(&maps, addr, fields.kind.size());
                 Ok(Reply::Evaluated(addr, bytes.map(|b| fields.kind.show(&b, Style::default()))))
@@ -1634,10 +1660,14 @@ impl Session {
             Command::FindProgram { program, file } => Ok(Reply::Descriptions(pointers::find_program(&program, &file))),
             Command::Resolve { text } => {
                 let places = &self.target()?.places;
-                Ok(Reply::Evaluated(stopar_table::resolve(&text, &[], None, &**places)?, None))
+                Ok(Reply::Evaluated(stopar_table::resolve(&text, &[], None, &Now(places))?, None))
             }
             Command::NameOf { addr } => {
                 let places = &self.target()?.places;
+                if places.module(addr).is_none() {
+                    // Lua may ask for thousands of them.
+                    places.look_again(None, Duration::from_millis(100));
+                }
                 let in_module = || places.module(addr).map(|(name, offset)| format!("{name}+{offset:X}"));
                 let name = places.symbol_at(addr).or_else(in_module);
                 Ok(Reply::Name(name.unwrap_or_else(|| format!("{addr:X}"))))
@@ -2028,10 +2058,12 @@ impl Session {
     /// The game as scripts see it.
     fn view(&self) -> Result<View, Error> {
         let target = self.target()?;
+        let maps = Arc::new(maps::read(target.memory.pid())?);
+        target.places.look_again(Some(&maps), Duration::ZERO);
         Ok(View {
             memory: target.memory.clone(),
             places: target.places.clone(),
-            maps: Arc::new(maps::read(target.memory.pid())?),
+            maps,
             bits: target.bits,
             threads: self.threads,
             hidden: self.scripts.memory(),
@@ -2744,7 +2776,7 @@ impl Session {
         let Some(target) = &self.target else { return Vec::new() };
         let entries = self.table.table.entries().iter().filter(|e| matches!(e.kind, EntryKind::Value(_)));
         let named = |e: &Entry| {
-            let addr = freeze::follow(&self.table.path_of(e.key)?, &target.places).ok()?;
+            let addr = freeze::follow(&self.table.path_of(e.key)?, &*target.places).ok()?;
             Some((addr, e.description.clone()))
         };
         entries.take(MAX_NAMES).filter_map(named).collect()
@@ -2848,7 +2880,7 @@ impl Session {
 
     fn entry_address(&self, key: Key) -> Result<u64, Error> {
         let path = self.table.path_of(key).ok_or(AddressError::Empty)?;
-        Ok(freeze::follow(&path, &self.target()?.places)?)
+        Ok(freeze::follow(&path, &Now(&self.target()?.places))?)
     }
 
     fn read_value(&self, addr: u64, kind: ValueKind) -> Result<Vec<u8>, Error> {

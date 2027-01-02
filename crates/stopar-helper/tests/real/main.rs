@@ -135,6 +135,7 @@ fn trials() -> Vec<Trial> {
         each("agent_goes_from_a_value_to_its_code", &perf, agent::finds_code);
         each("agent_keeps_pointers_over_a_restart", &None, agent::keeps_pointers);
         each("agent_and_window_killed", foreign, agent::killed);
+        each("agent_works_in_a_library_loaded_later", &None, agent::library_loaded_later);
         each("agent_script_examples", foreign, agent::examples_of_scripts);
         each("agent_lua_examples", with_lua, agent::examples_of_lua);
         each("agent_lua_runs_only_after_consent", with_lua, agent::lua_needs_consent);

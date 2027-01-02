@@ -8,13 +8,13 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
-use stopar_table::{AddressError, Key, ValueKind, resolve};
+use stopar_table::{AddressError, Key, Lookup, ValueKind, resolve};
 use stopar_target::{Mapping, Memory, maps};
 
 /// How to get to an address: the entry and its parents, the outermost one first.
 pub type Path = Vec<(String, Vec<String>)>;
 
-pub(crate) fn follow(path: &Path, places: &Places) -> Result<u64, AddressError> {
+pub(crate) fn follow(path: &Path, places: &dyn Lookup) -> Result<u64, AddressError> {
     let mut at = None;
     for (text, offsets) in path {
         at = Some(resolve(text, offsets, at, places)?);
@@ -134,7 +134,7 @@ impl Shared {
     ///
     /// Returns whether the value is in the game now.
     fn hold(&self, f: &mut Frozen, maps: Option<&[Mapping]>, of_others: &[Range<u64>], of_user: &[Range<u64>]) -> bool {
-        let Ok(addr) = follow(&f.held.path, &self.places) else {
+        let Ok(addr) = follow(&f.held.path, &*self.places) else {
             f.paused = None;
             return false;
         };
@@ -199,7 +199,7 @@ impl Shared {
     /// Where the values are that the user has frozen.
     fn of_user(&self, state: &State) -> Vec<Range<u64>> {
         let frozen = state.frozen.iter().filter(|f| f.held.holder == Holder::User);
-        frozen.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len()))).collect()
+        frozen.filter_map(|f| Some(range(follow(&f.held.path, &*self.places).ok()?, f.held.bytes.len()))).collect()
     }
 
     /// Writes the values that `which` chooses, as far as their holders may. Everything that keeps a value comes through
@@ -213,7 +213,7 @@ impl Shared {
         if any(&|h| h == Holder::AgentAlone) {
             let others = state.frozen.iter().filter(|f| !f.held.holder.is_agent());
             let places =
-                others.filter_map(|f| Some(range(follow(&f.held.path, &self.places).ok()?, f.held.bytes.len())));
+                others.filter_map(|f| Some(range(follow(&f.held.path, &*self.places).ok()?, f.held.bytes.len())));
             of_others = places.chain(state.of_user.iter().cloned()).collect();
         }
         let of_user =
@@ -286,7 +286,7 @@ impl Freezer {
         let is_there = self.shared.round(&mut state, |f| f.key == key);
         let Some(at) = state.frozen.iter().position(|f| f.key == key) else { return false };
         let held = state.frozen.remove(at).held;
-        let here = follow(&held.path, &self.shared.places) == Ok(addr);
+        let here = follow(&held.path, &*self.shared.places) == Ok(addr);
         is_there && here && self.shared.put(held.kind, before, addr)
     }
 
@@ -362,7 +362,7 @@ impl Freezer {
         let here = range(addr, bytes.len());
         // The game may have changed a frozen value since the last round. What `write` finds there is what was kept.
         let is_here = |f: &Frozen| {
-            let start = follow(&f.held.path, &self.shared.places);
+            let start = follow(&f.held.path, &*self.shared.places);
             start.is_ok_and(|start| overlap(&range(start, f.held.bytes.len()), &here))
         };
         self.shared.round(&mut state, is_here);
@@ -370,7 +370,7 @@ impl Freezer {
         let mut taken = Vec::new();
         for f in &mut state.frozen {
             let held = &mut f.held;
-            let Ok(start) = follow(&held.path, &self.shared.places) else { continue };
+            let Ok(start) = follow(&held.path, &*self.shared.places) else { continue };
             if !overlap(&range(start, held.bytes.len()), &here) {
                 continue;
             }

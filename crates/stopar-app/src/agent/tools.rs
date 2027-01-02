@@ -214,6 +214,8 @@ pub(super) fn run(caller: &Caller, call: &Call, tool: Tool) -> Result<Value, Str
     let (client, text) = (caller.client(), describe(&tool));
     let hears = matches!(tool, Tool::SearchWithPlayer(_) | Tool::WaitForPlayer(_));
     let line = caller.with(move |session| {
+        // Each call works with the modules as they are now.
+        session.look_at_modules();
         session.agents.talk.begin(client, hears);
         session.agents.begin(client, &text)
     })?;

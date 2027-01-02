@@ -69,6 +69,7 @@ A scan runs in parallel over blocks in the background, results lie in `mmap` fil
 
 - **The real game process:** we walk the process tree of the launcher (Steam, Heroic, Lutris) and pick the process that has the game's `.exe` in memory. Helper processes of Wine and the launcher are hidden; when in doubt, we offer a choice.
 - **Our own list of modules:** it is put together from `/proc/pid/maps`, PE headers in memory and the loader list in the PEB, 32-bit and 64-bit. It does not rely on the Windows API, which returned an empty list for 32-bit games under Wine. This is what makes `game.exe+offset` work.
+- **Libraries that come and go:** many games load a library only with a map, and unload it again. Names of modules are translated the same way everywhere: for agents, the table, pointers, scripts, Lua and the labels of results. Whoever asks for one address gets the modules as they are at that moment. What is drawn again and again reads the list at most every two seconds, and only if the maps of the process have changed. Before a module is used, its first bytes are compared with those that were found, so an address in a library that is gone or was loaded elsewhere is never used, not even for a moment. The same goes for a name that a script has given to an address in it.
 - **An empty scan** never ends with just a zero: the UI says how much memory was read and what failed, and suggests another value type.
 
 ## Rights to read memory

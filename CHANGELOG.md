@@ -16,6 +16,8 @@
 - A number you write to the agent in the middle of a search is used in that search
 - Plugin for Claude Code with the MCP server and a skill. The agent asks for the number you see, finds the value with you,
   and ends with a script in the table that you turn on again next time
+- Addresses such as `engine.dll+10` also work in a library that the game loads later, for example with a map, and never lead
+  to where it was before
 
 ## 0.1.0
 

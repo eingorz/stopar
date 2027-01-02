@@ -4,7 +4,13 @@
 //! through the TEB: it points to itself and to the PEB, so it can be found without ptrace.
 
 use crate::{Mapping, Memory, Result};
-use std::{collections::HashMap, fs::File, ops::Range, os::unix::fs::FileExt};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+    os::unix::fs::FileExt,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bits {
@@ -77,6 +83,8 @@ impl Module {
 struct LoaderEntry {
     name: String,
     path: String,
+    size: u64,
+    bits: Bits,
 }
 
 struct PeHeader {
@@ -120,7 +128,29 @@ pub fn list(mem: &Memory, maps: &[Mapping]) -> Vec<Module> {
             });
         }
     }
+    // Those without a header at the start of a mapping: it was overwritten, or the kernel has joined its memory with
+    // what lies before it.
+    let known: HashSet<u64> = modules.iter().map(|m| m.base).collect();
+    let others = loader.into_iter().filter(|(base, entry)| !known.contains(base) && entry.size > 0);
+    modules.extend(others.filter(|(base, _)| mem.read_array::<1>(*base).is_ok()).map(|(base, entry)| Module {
+        name: entry.name,
+        path: entry.path,
+        base,
+        size: entry.size,
+        kind: ModuleKind::Pe,
+        bits: entry.bits,
+        in_loader: true,
+    }));
     modules
+}
+
+/// A number that differs when a module may have been loaded or unloaded. Comparing it is much cheaper than [`list`].
+pub fn fingerprint(maps: &[Mapping]) -> u64 {
+    let mut state = DefaultHasher::new();
+    for m in maps.iter().filter(|m| m.read && m.offset == 0) {
+        (m.start, m.end, m.inode).hash(&mut state);
+    }
+    state.finish()
 }
 
 /// A module by name, ignoring case. One known to the loader takes precedence.
@@ -406,6 +436,7 @@ pub fn sections(mem: &Memory, module: &Module) -> Vec<(String, u64, u64)> {
 
 /// Layout of the TEB, PEB and loader entries for one bitness.
 struct Layout {
+    bits: Bits,
     pointer: u64,
     teb_self: u64,
     teb_peb: u64,
@@ -413,11 +444,13 @@ struct Layout {
     peb_ldr: u64,
     ldr_list: u64,
     entry_base: u64,
+    entry_size: u64,
     entry_full_name: u64,
     entry_base_name: u64,
 }
 
 const LAYOUT64: Layout = Layout {
+    bits: Bits::B64,
     pointer: 8,
     teb_self: 0x30,
     teb_peb: 0x60,
@@ -425,11 +458,13 @@ const LAYOUT64: Layout = Layout {
     peb_ldr: 0x18,
     ldr_list: 0x10,
     entry_base: 0x30,
+    entry_size: 0x40,
     entry_full_name: 0x48,
     entry_base_name: 0x58,
 };
 
 const LAYOUT32: Layout = Layout {
+    bits: Bits::B32,
     pointer: 4,
     teb_self: 0x18,
     teb_peb: 0x30,
@@ -437,6 +472,7 @@ const LAYOUT32: Layout = Layout {
     peb_ldr: 0x0c,
     ldr_list: 0x0c,
     entry_base: 0x18,
+    entry_size: 0x20,
     entry_full_name: 0x24,
     entry_base_name: 0x2c,
 };
@@ -499,7 +535,8 @@ impl Layout {
             let base = self.ptr(mem, entry, self.entry_base)?;
             let name = self.unicode_string(mem, entry, self.entry_base_name).unwrap_or_default();
             let path = self.unicode_string(mem, entry, self.entry_full_name).unwrap_or_default();
-            out.insert(base, LoaderEntry { name, path });
+            let size = entry.checked_add(self.entry_size).and_then(|at| mem.read_u32(at).ok()).unwrap_or(0).into();
+            out.insert(base, LoaderEntry { name, path, size, bits: self.bits });
             entry = self.ptr(mem, entry, 0)?;
         }
         Some(())

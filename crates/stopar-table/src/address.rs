@@ -13,6 +13,10 @@ pub trait Lookup {
     /// The longest known name `text` starts with and its length. Needed for names with `-` or spaces
     /// written without quotes.
     fn prefix(&self, text: &str) -> Option<(usize, u64)>;
+    /// A name is missing. Returns whether others may be known now, for example because a module has just been loaded.
+    fn renew(&self) -> bool {
+        false
+    }
     fn pointer(&self, addr: u64) -> Option<u64>;
 }
 
@@ -131,10 +135,10 @@ impl<'a> Parser<'a> {
         if let Some(rest) = self.rest.strip_prefix('"') {
             let (name, rest) = rest.split_once('"').ok_or_else(|| self.unexpected())?;
             self.rest = rest;
-            return self.lookup.name(name).ok_or_else(|| AddressError::UnknownName(name.to_owned()));
+            let again = || if self.lookup.renew() { self.lookup.name(name) } else { None };
+            return self.lookup.name(name).or_else(again).ok_or_else(|| AddressError::UnknownName(name.to_owned()));
         }
-        if let Some((len, addr)) = self.lookup.prefix(self.rest).filter(|(len, _)| ends_name(&self.rest[*len..])) {
-            self.rest = &self.rest[len..];
+        if let Some(addr) = self.known() {
             return Ok(addr);
         }
         let word = self.word();
@@ -146,9 +150,21 @@ impl<'a> Parser<'a> {
             return Ok(value);
         }
         if word.chars().all(|c| c.is_alphanumeric() || " _.-$@!?:'()&,".contains(c)) {
+            if self.lookup.renew()
+                && let Some(addr) = self.known()
+            {
+                return Ok(addr);
+            }
             return Err(AddressError::UnknownName(word.to_owned()));
         }
         Err(self.unexpected())
+    }
+
+    /// The address of the known name that comes next.
+    fn known(&mut self) -> Option<u64> {
+        let (len, addr) = self.lookup.prefix(self.rest).filter(|(len, _)| ends_name(&self.rest[*len..]))?;
+        self.rest = &self.rest[len..];
+        Some(addr)
     }
 
     /// Up to the next operator. The name of a program that is not loaded may contain `-`.

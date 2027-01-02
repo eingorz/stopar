@@ -621,7 +621,6 @@ impl Pointers {
         last: Option<i32>,
     ) -> Result<(), Error> {
         // Modules may have been loaded since the game was attached.
-        game.places.reload();
         if let Some((module, offset)) = game.places.module(addr) {
             return Err(Error::Static { module: module.to_string(), offset });
         }

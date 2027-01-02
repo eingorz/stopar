@@ -7,6 +7,7 @@
  *   --forever  also a thread that waits for something that never happens
  *   --time     also threads that ask for the time in all ways, and one that waits with a limit
  *   --silent   never asks for the time once it runs
+ *   --late=FILE  the library for the actions that load one
  *   --graph=N  also N thousand objects with pointers to each other, for measurements */
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +35,13 @@ static void free_pages(char *start, size_t size) {
 }
 #define THREAD(name) static DWORD WINAPI name(void *arg)
 #define SPAWN(name) CloseHandle(CreateThread(NULL, 0, name, NULL, 0, NULL))
+static void *open_library(const char *file) { return LoadLibraryA(file); }
+static void *find_in(void *library, const char *name) { return (void *)GetProcAddress(library, name); }
+static void close_library(void *library) { FreeLibrary(library); }
+/* So that the library has to go elsewhere. */
+static void *take_place(char *at) { return VirtualAlloc(at, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -58,6 +65,13 @@ static char *pages(size_t size) {
 }
 static void make_read_only(char *page) { mprotect(page, PAGE, PROT_READ); }
 static void free_pages(char *start, size_t size) { munmap(start, size); }
+static void *open_library(const char *file) { return dlopen(file, RTLD_NOW); }
+static void *find_in(void *library, const char *name) { return dlsym(library, name); }
+static void close_library(void *library) { dlclose(library); }
+static void *take_place(char *at) {
+    void *start = mmap(at, PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    return start == MAP_FAILED ? NULL : start;
+}
 #define THREAD(name) static void *name(void *arg)
 #define SPAWN(name) do { pthread_t t; pthread_create(&t, NULL, name, NULL); } while (0)
 #endif
@@ -336,8 +350,29 @@ static volatile unsigned short g_wide_name[] = {'S', 't', 'o', 'p', 'a', 'r', ' 
 static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0xfe, 0xca};
 static volatile int g_action;
 static volatile int g_actions;
-enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6, CHECK_WAITS = 7, FIGHT = 8 };
+enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6, CHECK_WAITS = 7, FIGHT = 8,
+    LOAD_LATE = 9, UNLOAD_LATE = 10, MOVE_LATE = 11, HIT_LATE = 12 };
 static char **g_argv;
+
+/* A library that is loaded only when a test asks for it, as games do with a map. Where its value and its function are,
+ * and a number for everything that went well. */
+static const char *g_late_file;
+static void *g_late_library;
+static volatile u64 g_late[3];
+
+static void load_late(void) {
+    g_late_library = open_library(g_late_file);
+    if (!g_late_library) return;
+    g_late[0] = (u64)(size_t)find_in(g_late_library, "late_value");
+    g_late[1] = (u64)(size_t)find_in(g_late_library, "late_hit");
+    g_late[2]++;
+}
+
+static void unload_late(void) {
+    close_library(g_late_library);
+    g_late_library = NULL;
+    g_late[2]++;
+}
 
 /* Four pages, the last one read-only. An int crosses the border of the first two pages and
  * another one the border of the writable part. */
@@ -474,6 +509,16 @@ static void act(void) {
         earn(&g_units[0], 10);
         hurt(&g_units[1], 7);
         hurt(&g_units[2], 7);
+    } else if (action == LOAD_LATE) {
+        load_late();
+    } else if (action == UNLOAD_LATE) {
+        unload_late();
+    } else if (action == MOVE_LATE) {
+        char *before = (char *)((size_t)g_late[0] & ~(size_t)(PAGE - 1));
+        unload_late();
+        if (take_place(before)) load_late();
+    } else if (action == HIT_LATE) {
+        ((void (*)(int))(size_t)g_late[1])(7);
     } else if (action == CHECK_WAITS) {
         check_waits();
     } else if (action == USE_UP_MEMORY) {
@@ -572,6 +617,7 @@ int main(int argc, char **argv) {
     g_argv = argv;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
+        if (!strncmp(argv[i], "--late=", 7)) g_late_file = argv[i] + 7;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);
         if (!strcmp(argv[i], "--world")) world = 1;
         if (!strcmp(argv[i], "--time")) times = 1;
@@ -627,7 +673,7 @@ int main(int argc, char **argv) {
            "poke_copy=%llx poke_call=%llx ",
            addr(&g_hot_hp), addr(&g_hot_every), addr(&g_poked[4]), addr(&g_pokers), addr(&g_call), addr(poke_write), addr(poke_read),
            addr(poke_add), addr(poke_copy), addr(poke_call));
-    fprintf(report, "checked=%llx units=%llx ", addr(g_checked), addr(g_units));
+    fprintf(report, "checked=%llx units=%llx late=%llx ", addr(g_checked), addr(g_units), addr(g_late));
     fprintf(report, "time=%llx backwards=%llx waits=%llx longest_wait=%llx ", addr(g_time), addr(&g_backwards),
            addr(&g_waits), addr(&g_longest_wait));
     fprintf(report, "player_health=%llx shown_health=%llx world=%llx engine=%llx object=%llx .\n",

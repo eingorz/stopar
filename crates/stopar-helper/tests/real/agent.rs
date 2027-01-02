@@ -1436,3 +1436,73 @@ pub fn lua_ends_with_the_helper(kind: Kind) -> Outcome {
     code_unchanged(&p.rig, &before)?;
     runs(&p.rig)
 }
+
+/// The program loads a library only after Stopar has opened it, as games do with a map, also after a restart. Names lead
+/// there and back at once, and never to where it was before.
+pub fn library_loaded_later(kind: Kind) -> Outcome {
+    const LOAD: u32 = 9;
+    const UNLOAD: u32 = 10;
+    const MOVE: u32 = 11;
+    let mut p = Player::start(kind, Via::Test, &[])?;
+    let library = Path::new(kind.late()?).file_name().and_then(|n| n.to_str()).ok_or("no name")?.to_owned();
+    for run in 0..2 {
+        if run > 0 {
+            p.restart(kind, Via::Test, &[])?;
+        }
+        // The user looks at a table full of addresses in it all the time.
+        let drawn = p.add_entry("Drawn", format!("{library}+10"), None)?;
+        let draw = || ask(&p.worker, Command::EntryValues { keys: vec![drawn] });
+        let missing = p.agent.call("read_memory", json!({"address": format!("{library}+3000"), "length": 4}))?;
+        ensure!(missing.as_ref().is_err_and(|e| e.contains("not loaded")), "{missing:?}");
+        draw()?;
+        let mut last = 0;
+        for action in [LOAD, MOVE, MOVE] {
+            let [value, function] = p.rig.late(action);
+            ensure!(value != last && value != 0, "the library is at the same place, {value:X}");
+            last = value;
+            draw()?;
+            let modules = p.agent.get("list_modules", json!({"name": library}))?;
+            let base = modules["rows"][0]["address"].as_str().ok_or(format!("{library} is not listed: {modules}"))?;
+            let base = u64::from_str_radix(base, 16)?;
+            let (at, code) = (value - base, function - base);
+            p.rig.mem.write(value, &1234u32.to_le_bytes())?;
+            // With and without quotes, which are two ways in the code.
+            for address in [format!("{library}+{at:X}"), format!("\"{library}\"+{at:X}")] {
+                let read = p.agent.get("read_values", json!({"addresses": [address], "type": "4 bytes"}))?;
+                ensure!(read["rows"][0]["address"] == format!("{value:X}").as_str(), "{address}: {read}");
+                ensure!(read["rows"][0]["value"] == "1234", "{address}: {read}");
+                let memory = p.agent.get("read_memory", json!({"address": address, "length": 4}))?;
+                ensure!(memory["lines"][0].as_str().is_some_and(|l| l.ends_with("D2 04 00 00")), "{memory}");
+                let found = p.agent.get("inspect", json!({"address": address}))?;
+                let name = found["module"]["untrusted"].as_str();
+                ensure!(name == Some(format!("{library}+{at:X}").as_str()), "{found}");
+            }
+            let code = p.agent.get("disassemble", json!({"address": format!("{library}+{code:X}"), "count": 2}))?;
+            ensure!(code["module"]["untrusted"].as_str().is_some_and(|m| m.starts_with(&library)), "{code}");
+            // And back: an address in it gets its name.
+            let found = p.agent.get("inspect", json!({"address": format!("{value:X}")}))?;
+            ensure!(found["module"]["untrusted"].as_str().is_some_and(|m| m.starts_with(&library)), "{found}");
+            let entry = json!({"address": format!("{value:X}"), "type": "4 bytes", "description": "Late"});
+            let entry = p.agent.get("add_address", entry)?;
+            ensure!(entry["value"] == "1234" && entry.get("problem").is_none(), "{entry}");
+            let entries = match ask(&p.worker, Command::TableInfo)? {
+                Reply::Table(table) => table.entries.clone(),
+                other => return Err(format!("{other:?}").into()),
+            };
+            let written = &entries.last().ok_or("no entry")?.address;
+            ensure!(written.contains(&library), "{written}");
+        }
+        // What the user sees follows by itself.
+        wait_until(
+            "the drawn entry",
+            || matches!(draw(), Ok(Reply::Values(all)) if all[0].address.is_some_and(|at| last.abs_diff(at) < 0x40000)),
+        )?;
+        p.rig.late(UNLOAD);
+        for address in [format!("{library}+3000"), format!("\"{library}\"+3000")] {
+            let gone = p.agent.call("read_memory", json!({"address": address, "length": 4}))?;
+            ensure!(gone.as_ref().is_err_and(|e| e.contains("not loaded")), "{gone:?}");
+        }
+        ensure!(matches!(draw()?, Reply::Values(all) if all[0].address.is_none()), "the old address is still used");
+    }
+    runs(&p.rig)
+}

@@ -71,9 +71,19 @@ impl Kind {
         }
     }
 
+    /// The library that the program loads only when it is told to, see [`Rig::load_late`].
+    pub fn late(self) -> programs::Program {
+        match (self.platform, self.bits) {
+            (Platform::Native, 64) => programs::late_linux64(),
+            (Platform::Native, _) => programs::late_linux32(),
+            (_, 64) => programs::late_win64(),
+            _ => programs::late_win32(),
+        }
+    }
+
     /// Why this variant cannot run here.
     pub fn missing(self) -> Option<String> {
-        if let Err(e) = self.program() {
+        if let Err(e) = self.program().and(self.late()) {
             return Some(e.to_owned());
         }
         match self.platform {
@@ -342,12 +352,14 @@ pub struct Options<'a> {
     pub fault: &'a str,
     /// Start through the imitation launcher.
     pub launcher: bool,
+    /// The 32-bit Windows program that does not say that its data cannot run.
+    pub old: bool,
     pub id: Option<String>,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { args: &["--hot"], fault: "", launcher: false, id: None }
+        Self { args: &["--hot"], fault: "", launcher: false, old: false, id: None }
     }
 }
 
@@ -357,7 +369,8 @@ impl Rig {
         let dir = tmp().join(&id);
         fs::create_dir_all(&dir).unwrap();
         let prefix = Prefix::take(kind.platform);
-        let (program, mut args) = (kind.program().unwrap(), Vec::new());
+        let program = if options.old { programs::old32() } else { kind.program() };
+        let (program, mut args) = (program.unwrap(), Vec::new());
         let program = if options.launcher {
             args.push(program);
             programs::launcher().unwrap()
@@ -369,6 +382,8 @@ impl Rig {
         let drive = if kind.platform == Platform::Native { "" } else { "Z:" };
         let report_arg = format!("--report={drive}{}", report.display());
         args.push(&report_arg);
+        let late_arg = format!("--late={drive}{}", kind.late().unwrap());
+        args.push(&late_arg);
         let game = command(kind, prefix.as_ref().map_or(&dir, |p| &p.dir), &id, program, &args);
         let log = dir.join("out.log");
         let out = File::create(&log).unwrap();
@@ -431,6 +446,21 @@ impl Rig {
     /// Writes the number of an action, see `target.c`.
     pub fn act(&self, action: u32) {
         self.mem.write(self.addr("action"), &action.to_le_bytes()).unwrap();
+    }
+
+    /// Lets the program load its library (9), unload it (10) or load it at another address (11). Returns where the value
+    /// and the function in it are now.
+    pub fn late(&self, action: u32) -> [u64; 2] {
+        let at = self.addr("late");
+        let done = |mem: &Memory| mem.read_u32(self.addr("actions")).unwrap();
+        let before = done(&self.mem);
+        self.act(action);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while done(&self.mem) == before {
+            assert!(Instant::now() < deadline, "the library was not loaded or unloaded");
+            sleep(Duration::from_millis(5));
+        }
+        [0, 8].map(|i| self.mem.read_u64(at + i).unwrap())
     }
 
     pub fn processes(&self) -> Vec<process::Process> {

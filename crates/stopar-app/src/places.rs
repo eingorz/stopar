@@ -7,10 +7,13 @@ use std::{
 };
 use stopar_core::Region;
 use stopar_table::{Key, Lookup};
-use stopar_target::{Bits, Mapping, Memory, Module, ModuleKind, maps, modules};
+use stopar_target::{Bits, Mapping, Memory, Module, ModuleKind, maps, modules, modules::fingerprint};
 
-/// A name that is missing makes the list be read again, but not more often than this.
-const REFRESH: Duration = Duration::from_secs(2);
+/// What is drawn again and again makes the list of modules be read again at most this often. Whoever asks for one address
+/// gets the list as it is now.
+pub(crate) const REFRESH: Duration = Duration::from_secs(2);
+/// Bytes at the start of a module that tell it from another one at the same address.
+const MARK: usize = 1024;
 
 /// Where an address lies.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -25,6 +28,57 @@ struct Known {
     module: Module,
     name: Arc<str>,
     sections: Vec<(String, u64, u64)>,
+    mark: Mark,
+}
+
+/// How a module begins. A game can unload it at any time and load another one there.
+#[derive(Clone, PartialEq, Eq)]
+struct Mark {
+    base: u64,
+    start: Vec<u8>,
+}
+
+impl Mark {
+    fn of(memory: &Memory, base: u64) -> Self {
+        let mut start = vec![0; MARK];
+        let got = memory.read_partial(base, &mut start);
+        start.truncate(got);
+        Self { base, start }
+    }
+
+    fn is_there(&self, memory: &Memory) -> bool {
+        let mut now = [0; MARK];
+        let got = memory.read_partial(self.base, &mut now);
+        got > 0 && now[..got] == self.start[..]
+    }
+}
+
+/// When the list of modules was read, and of what.
+struct LastRead {
+    at: Instant,
+    /// `None` when it has to be read again in any case.
+    of: Option<u64>,
+    /// How many times a module in it had no name yet.
+    unnamed: (u64, u8),
+}
+
+/// A module that is just being loaded gets its name a moment later, and nothing in the maps tells when. So it is looked
+/// for so many times more; some modules never get one.
+const WAIT_FOR_NAME: u8 = 5;
+
+impl LastRead {
+    fn of(of: u64, known: &[Known], before: (u64, u8)) -> Self {
+        let has_names = known.iter().all(|k| !k.name.starts_with("unknown_"));
+        let times = if has_names {
+            0
+        } else if before.0 == of {
+            before.1.saturating_add(1)
+        } else {
+            1
+        };
+        let is_done = has_names || times > WAIT_FOR_NAME;
+        Self { at: Instant::now(), of: is_done.then_some(of), unnamed: (of, times) }
+    }
 }
 
 /// Shared with the thread that freezes values.
@@ -33,9 +87,11 @@ pub(crate) struct Places {
     bits: Bits,
     /// Sorted by address.
     known: RwLock<Vec<Known>>,
-    read: Mutex<Instant>,
+    read: Mutex<LastRead>,
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicUsize,
     /// Names from scripts with the script they belong to; of two that are the same, the later one counts.
-    symbols: RwLock<Vec<Symbol>>,
+    symbols: RwLock<Vec<Named>>,
     /// The program itself, for `$process`.
     program: String,
     /// What `alloc` of scripts that are on has given them, each allocation on its own. Only there may Lua write to
@@ -64,6 +120,15 @@ pub(crate) struct Symbol {
     pub by_agent: bool,
 }
 
+/// A name with the module it leads into. Without that module, it leads nowhere.
+struct Named {
+    symbol: Symbol,
+    inside: Option<Mark>,
+}
+
+/// Names and addresses for somebody who asks for just this one: a missing module is looked for at once.
+pub(crate) struct Now<'a>(pub &'a Places);
+
 /// A name that cannot be taken for a number, a part of an expression or a file. Dots and colons are common in names
 /// such as `giveitem.main`.
 fn is_plain_name(name: &str) -> bool {
@@ -79,12 +144,15 @@ fn is_plain_name(name: &str) -> bool {
 impl Places {
     /// `program` is the file name of the program.
     pub fn new(memory: Arc<Memory>, bits: Bits, maps: &[Mapping], program: &str) -> Self {
-        let known = RwLock::new(read(&memory, maps));
+        let known = read(&memory, maps);
+        let read = Mutex::new(LastRead::of(fingerprint(maps), &known, (0, 0)));
         Self {
             game: memory,
             bits,
-            known,
-            read: Mutex::new(Instant::now()),
+            known: RwLock::new(known),
+            read,
+            #[cfg(test)]
+            reads: 1.into(),
             symbols: RwLock::default(),
             program: program.to_owned(),
             memory: RwLock::default(),
@@ -115,9 +183,10 @@ impl Places {
     }
 
     pub fn add_symbol(&self, symbol: Symbol) {
+        let inside = find(&self.known.read().unwrap(), symbol.addr).map(|k| k.mark.clone());
         let mut symbols = self.symbols.write().unwrap();
-        symbols.retain(|s| s.owner != symbol.owner || !s.name.eq_ignore_ascii_case(&symbol.name));
-        symbols.push(symbol);
+        symbols.retain(|n| n.symbol.owner != symbol.owner || !n.symbol.name.eq_ignore_ascii_case(&symbol.name));
+        symbols.push(Named { symbol, inside });
     }
 
     pub fn count_symbols(&self) -> usize {
@@ -125,12 +194,18 @@ impl Places {
     }
 
     pub fn keep_symbols(&self, keep: impl Fn(&Symbol) -> bool) {
-        self.symbols.write().unwrap().retain(keep);
+        self.symbols.write().unwrap().retain(|n| keep(&n.symbol));
     }
 
     fn symbol(&self, name: &str) -> Option<u64> {
         let symbols = self.symbols.read().unwrap();
-        symbols.iter().rev().find(|s| s.name.eq_ignore_ascii_case(name)).map(|s| s.addr)
+        let found = symbols.iter().rev().find(|n| n.symbol.name.eq_ignore_ascii_case(name))?;
+        self.leads_somewhere(found).then_some(found.symbol.addr)
+    }
+
+    /// Whether the module that the name leads into is still the same one.
+    fn leads_somewhere(&self, named: &Named) -> bool {
+        named.inside.as_ref().is_none_or(|mark| mark.is_there(&self.game))
     }
 
     /// Whether Lua may give the name to the address: `true` if it has to be added, `false` if somebody else has given
@@ -161,7 +236,7 @@ impl Places {
             let theirs = if agent { s.by_agent } else { s.by_lua };
             same(&s.name) && !theirs && (own.is_none() || s.owner != own)
         };
-        match symbols.iter().rev().find(foreign) {
+        match symbols.iter().rev().map(|n| &n.symbol).find(foreign) {
             Some(s) if s.addr == addr => Ok(false),
             Some(_) => Err(format!("{name} is a name of a script in the table, Lua cannot change it")),
             None => Ok(true),
@@ -176,17 +251,17 @@ impl Places {
         }
         let mut symbols = self.symbols.write().unwrap();
         let same = |s: &Symbol| s.name.eq_ignore_ascii_case(name);
-        if symbols.iter().any(|s| same(s) && !(if agent { s.by_agent } else { s.by_lua })) {
+        if symbols.iter().map(|n| &n.symbol).any(|s| same(s) && !(if agent { s.by_agent } else { s.by_lua })) {
             return Err(format!("{name} is a name of a script in the table, Lua cannot change it"));
         }
-        symbols.retain(|s| !same(s));
+        symbols.retain(|n| !same(&n.symbol));
         Ok(())
     }
 
     /// The name a script gave to the address.
     pub fn symbol_at(&self, addr: u64) -> Option<String> {
         let symbols = self.symbols.read().unwrap();
-        symbols.iter().rev().find(|s| s.addr == addr).map(|s| s.name.clone())
+        symbols.iter().rev().find(|n| n.symbol.addr == addr).map(|n| n.symbol.name.clone())
     }
 
     /// The module of the program itself.
@@ -204,27 +279,61 @@ impl Places {
         self.known.read().unwrap().iter().map(|k| &k.module).find(|m| m.base == base).cloned()
     }
 
-    fn refresh(&self) -> bool {
-        // Only one thread at a time, the others go on with what is known.
-        let Ok(mut last) = self.read.try_lock() else { return false };
-        if last.elapsed() < REFRESH {
+    /// Reads the list of modules again if one may have been loaded or unloaded and it was not read for `patience`.
+    /// Returns whether it was read.
+    pub fn look_again(&self, maps: Option<&[Mapping]>, patience: Duration) -> bool {
+        // Only one thread at a time. One that can wait goes on with what is known.
+        let mut last = match self.read.try_lock() {
+            Ok(last) => last,
+            Err(_) if !patience.is_zero() => return false,
+            Err(_) => self.read.lock().unwrap(),
+        };
+        if last.at.elapsed() < patience {
             return false;
         }
-        let found = maps::read(self.game.pid()).map(|maps| read(&self.game, &maps)).unwrap_or_default();
-        let changed = !found.is_empty();
-        if changed {
-            *self.known.write().unwrap() = found;
+        let new;
+        let maps = match maps {
+            Some(maps) => maps,
+            None => {
+                new = maps::read(self.game.pid()).unwrap_or_default();
+                &new
+            }
+        };
+        let of = fingerprint(maps);
+        last.at = Instant::now();
+        if last.of == Some(of) {
+            return false;
         }
-        *last = Instant::now();
-        changed
+        #[cfg(test)]
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let found = read(&self.game, maps);
+        if found.is_empty() {
+            return false;
+        }
+        *last = LastRead::of(of, &found, last.unnamed);
+        *self.known.write().unwrap() = found;
+        true
     }
 
-    /// Reads the list of modules again.
-    pub fn reload(&self) {
-        let found = maps::read(self.game.pid()).map(|maps| read(&self.game, &maps)).unwrap_or_default();
-        if !found.is_empty() {
-            *self.known.write().unwrap() = found;
+    /// Something that was known is no longer in the game, so the next look reads the list in any case.
+    fn is_gone(&self) {
+        if let Ok(mut last) = self.read.try_lock() {
+            last.of = None;
         }
+    }
+
+    /// Whether the module is still the one that was found.
+    fn is_there(&self, known: &Known) -> bool {
+        let there = known.mark.is_there(&self.game);
+        if !there {
+            self.is_gone();
+        }
+        there
+    }
+
+    /// The module at the address, if it is still there.
+    fn at<'a>(&self, known: &'a [Known], addr: u64) -> Option<&'a Known> {
+        find(known, addr).filter(|k| self.is_there(k))
     }
 
     /// Modules that their name leads to, sorted by address.
@@ -249,7 +358,7 @@ impl Places {
 
     pub fn module(&self, addr: u64) -> Option<(Arc<str>, u64)> {
         let known = self.known.read().unwrap();
-        find(&known, addr).map(|k| (k.name.clone(), addr - k.module.base))
+        self.at(&known, addr).map(|k| (k.name.clone(), addr - k.module.base))
     }
 
     /// Bitness of the module at the address.
@@ -260,7 +369,7 @@ impl Places {
     /// `maps` are passed in, so that many places need them only once.
     pub fn place(&self, addr: u64, maps: &[Mapping]) -> Place {
         let known = self.known.read().unwrap();
-        if let Some(k) = find(&known, addr) {
+        if let Some(k) = self.at(&known, addr) {
             let offset = addr - k.module.base;
             let section = k.sections.iter().find(|(_, start, size)| (*start..start + size).contains(&offset));
             let region = match section {
@@ -292,6 +401,7 @@ fn read(memory: &Memory, maps: &[Mapping]) -> Vec<Known> {
         .map(|module| Known {
             name: module.name.as_str().into(),
             sections: if module.kind == ModuleKind::Pe { modules::sections(memory, &module) } else { Vec::new() },
+            mark: Mark::of(memory, module.base),
             module,
         })
         .collect();
@@ -306,26 +416,38 @@ fn find(known: &[Known], addr: u64) -> Option<&Known> {
 
 impl Lookup for Places {
     fn name(&self, name: &str) -> Option<u64> {
-        let look = || {
-            let known = self.known.read().unwrap();
-            let hits = known.iter().map(|k| &k.module).filter(|m| m.name.eq_ignore_ascii_case(name));
-            // One known to the loader takes precedence, as in `modules::find`.
-            hits.min_by_key(|m| !m.in_loader).map(|m| m.base)
-        };
         if name.eq_ignore_ascii_case("$process") {
             return self.program().map(|m| m.base);
         }
-        self.symbol(name).or_else(look).or_else(|| if self.refresh() { look() } else { None })
+        self.symbol(name).or_else(|| {
+            let known = self.known.read().unwrap();
+            let hits = known.iter().filter(|k| k.module.name.eq_ignore_ascii_case(name) && self.is_there(k));
+            // One known to the loader takes precedence, as in `modules::find`.
+            hits.map(|k| &k.module).min_by_key(|m| !m.in_loader).map(|m| m.base)
+        })
+    }
+
+    fn renew(&self) -> bool {
+        self.look_again(None, REFRESH)
     }
 
     fn prefix(&self, text: &str) -> Option<(usize, u64)> {
         let known = self.known.read().unwrap();
         let starts = |m: &&Module| text.get(..m.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&m.name));
-        let longest = known.iter().map(|k| &k.module).filter(|m| !m.name.is_empty()).filter(starts);
+        let named = known.iter().filter(|k| !k.name.is_empty() && starts(&&k.module) && self.is_there(k));
+        let longest = named.map(|k| &k.module);
         let module = longest.max_by_key(|m| (m.name.len(), m.in_loader)).map(|m| (m.name.len(), m.base));
         let symbols = self.symbols.read().unwrap();
-        let starts = |s: &&Symbol| text.get(..s.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&s.name));
-        let symbol = symbols.iter().filter(starts).max_by_key(|s| s.name.len()).map(|s| (s.name.len(), s.addr));
+        let starts = |n: &&Named| {
+            let name = &n.symbol.name;
+            text.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name)) && self.leads_somewhere(n)
+        };
+        let symbol = symbols
+            .iter()
+            .filter(starts)
+            .map(|n| &n.symbol)
+            .max_by_key(|s| s.name.len())
+            .map(|s| (s.name.len(), s.addr));
         symbol.max(module)
     }
 
@@ -333,6 +455,165 @@ impl Lookup for Places {
         match self.bits {
             Bits::B64 => self.game.read_u64(addr).ok(),
             Bits::B32 => self.game.read_u32(addr).ok().map(u64::from),
+        }
+    }
+}
+
+impl Lookup for Now<'_> {
+    fn name(&self, name: &str) -> Option<u64> {
+        self.0.name(name)
+    }
+
+    fn prefix(&self, text: &str) -> Option<(usize, u64)> {
+        self.0.prefix(text)
+    }
+
+    fn renew(&self) -> bool {
+        self.0.look_again(None, Duration::ZERO)
+    }
+
+    fn pointer(&self, addr: u64) -> Option<u64> {
+        self.0.pointer(addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Command, Config, Error, Fields, Live, Origin, Reply, Selection, Session, ValueKind, core};
+    use std::ffi::{CStr, CString, c_void};
+
+    /// The library of the test program, loaded into this process like a map into a game.
+    struct Library(*mut c_void);
+
+    impl Library {
+        fn load() -> Self {
+            let file = CString::new(stopar_testprogs::late_linux64().unwrap()).unwrap();
+            // SAFETY: the library only has data and a function.
+            let library = unsafe { libc::dlopen(file.as_ptr(), libc::RTLD_NOW) };
+            assert!(!library.is_null());
+            Self(library)
+        }
+
+        fn at(&self, name: &CStr) -> u64 {
+            // SAFETY: the library is loaded.
+            unsafe { libc::dlsym(self.0, name.as_ptr()) as u64 }
+        }
+    }
+
+    impl Drop for Library {
+        fn drop(&mut self) {
+            // SAFETY: nothing uses it any more.
+            assert_eq!(unsafe { libc::dlclose(self.0) }, 0);
+        }
+    }
+
+    fn resolve(session: &mut Session, origin: Origin, text: &str) -> Option<u64> {
+        match session.execute(origin, Command::Resolve { text: text.into() }) {
+            Ok(Reply::Evaluated(addr, _)) => Some(addr),
+            Err(Error::Address(_)) => None,
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    /// Everything that turns a name into an address or back, with a library that comes and goes. In one test, because all
+    /// of them share this process.
+    #[test]
+    fn a_library_that_comes_later_is_found_everywhere() {
+        const INT: ValueKind = ValueKind::Number(core::Kind::Bytes4);
+        let mut session = Session::new(Config { allowed_scripts: None, ..Config::default() });
+        session.execute(Origin::User, Command::Attach { pid: std::process::id() as i32 }).unwrap();
+        let places = session.target().unwrap().places.clone();
+        let reads = || places.reads.load(std::sync::atomic::Ordering::Relaxed);
+        let name = "late64.so";
+        let add = |session: &mut Session, address: String| {
+            let fields = Fields { description: "x".into(), address, offsets: vec![], kind: INT };
+            match session.execute(Origin::User, Command::AddEntry { parent: None, fields }) {
+                Ok(Reply::Added(keys)) => keys[0],
+                other => panic!("{other:?}"),
+            }
+        };
+        let keys: Vec<Key> = (0..200).map(|i| add(&mut session, format!("{name}+{i:X}"))).collect();
+        let draw =
+            |session: &mut Session| match session.execute(Origin::User, Command::EntryValues { keys: keys.clone() }) {
+                Ok(Reply::Values(all)) => all,
+                other => panic!("{other:?}"),
+            };
+        // A table full of addresses in a library that is not there does not read the list each time it is drawn.
+        let (begin, before) = (Instant::now(), reads());
+        for _ in 0..200 {
+            assert!(
+                draw(&mut session).iter().all(|v| matches!(&v.live, Live::Problem(why) if why.contains("not loaded")))
+            );
+        }
+        let most = 1 + begin.elapsed().as_secs() as usize / REFRESH.as_secs() as usize;
+        assert!(reads() - before <= most, "{} times in {:?}", reads() - before, begin.elapsed());
+
+        let mut last = 0;
+        for _ in 0..3 {
+            for origin in [Origin::User, Origin::Agent, Origin::Lua] {
+                assert_eq!(resolve(&mut session, origin, &format!("{name}+10")), None, "{origin:?}");
+            }
+            let library = Library::load();
+            let value = library.at(c"late_value");
+            // Without a wait, however it is written and whoever asks.
+            let Ok(Reply::Modules(all)) = session.execute(Origin::User, Command::ListModules) else { panic!() };
+            let base = all.iter().find(|m| m.name == name).unwrap().base;
+            let offset = value - base;
+            for origin in [Origin::User, Origin::Agent, Origin::Lua] {
+                for text in [format!("{name}+{offset:X}"), format!("\"{name}\"+{offset:X}")] {
+                    assert_eq!(resolve(&mut session, origin, &text), Some(value), "{origin:?} {text}");
+                }
+                let Ok(Reply::Name(known)) = session.execute(origin, Command::NameOf { addr: value }) else { panic!() };
+                assert_eq!(known, format!("{name}+{offset:X}"));
+            }
+            let jump = Command::Assemble { addr: base, text: format!("jmp {name}+40") };
+            let Ok(Reply::Bytes(jump)) = session.execute(Origin::User, jump) else { panic!() };
+            assert_eq!(jump, [0xeb, 0x3e], "a script knows the name");
+            let exact = Command::FirstScan {
+                value_type: core::ValueType::Number(core::Kind::Bytes4),
+                compare: core::Compare::Exact("1000".into()),
+                float_match: core::FloatMatch::Rounded,
+                step: None,
+                selection: Selection { from: value, to: value + 4, ..Selection::default() },
+            };
+            session.execute(Origin::User, exact).unwrap();
+            session.execute(Origin::User, Command::WaitJob { time: Duration::from_secs(30) }).unwrap();
+            let Ok(Reply::Results(rows)) = session.execute(Origin::User, Command::Results { offset: 0, limit: 5 })
+            else {
+                panic!()
+            };
+            assert_eq!(rows[0].place.module, Some((name.into(), offset)));
+            // An address in it needs no pointer, and the table keeps it by its name.
+            let paths = Command::FindPaths { addr: value, kind: INT, name: "x".into(), options: None, last: None };
+            assert!(matches!(session.execute(Origin::User, paths), Err(Error::Static { .. })));
+            let kept = Command::AddAddresses { parent: None, addresses: vec![(value, INT)] };
+            session.execute(Origin::User, kept).unwrap();
+            assert_eq!(session.table.table.entries().last().unwrap().address, format!("\"{name}\"+{offset:X}"));
+            let start = Instant::now();
+            while draw(&mut session)[0].address.is_none() {
+                assert!(start.elapsed() < 2 * REFRESH, "the table does not follow");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let named = |addr| Symbol { owner: None, name: "late_symbol".into(), addr, by_lua: false, by_agent: false };
+            places.add_symbol(named(value));
+            assert_eq!(resolve(&mut session, Origin::User, "late_symbol+4"), Some(value + 4));
+
+            // Nobody gets the old address, not even what is drawn and what a script has named.
+            drop(library);
+            assert!(draw(&mut session).iter().all(|v| v.address.is_none()));
+            assert_eq!(resolve(&mut session, Origin::User, "late_symbol"), None);
+            assert_eq!(places.module(value), None);
+            places.keep_symbols(|_| false);
+            if last == 0 {
+                // So that it is loaded elsewhere.
+                // SAFETY: a new mapping at a free address.
+                unsafe {
+                    let how = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE;
+                    libc::mmap(base as *mut c_void, 4096, libc::PROT_READ, how, -1, 0);
+                }
+            }
+            last = value;
         }
     }
 }
