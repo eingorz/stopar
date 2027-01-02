@@ -18,6 +18,8 @@
   and ends with a script in the table that you turn on again next time
 - Addresses such as `engine.dll+10` also work in a library that the game loads later, for example with a map, and never lead
   to where it was before
+- Lua can write values in old 32-bit games in which all memory can run, and still not their code. The question before Lua
+  runs says what that means
 
 ## 0.1.0
 

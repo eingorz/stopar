@@ -144,9 +144,10 @@ impl Shared {
             Holder::Lua { of_agent: true, .. } if of_user.iter().any(|other| overlap(other, &range(addr, len))) => {
                 Some(Paused::OfTheUser)
             }
-            Holder::Lua { in_scripts, of_agent } => match maps.is_none_or(|maps| holds_code(maps, addr, len, true)) {
-                false => None,
-                true => {
+            Holder::Lua { in_scripts, of_agent } => {
+                if maps.is_some_and(|maps| self.places.closed_to_lua(maps, addr, len).is_none()) {
+                    None
+                } else {
                     // Lua may keep values in memory of a script while it is on.
                     let write = || self.write(f, addr);
                     let written = in_scripts.then(|| self.places.in_script_memory(addr, len, of_agent, write));
@@ -156,7 +157,7 @@ impl Shared {
                     }
                     Some(Paused::Code)
                 }
-            },
+            }
             Holder::AgentAlone => match maps {
                 Some(maps) if holds_only_data(maps, addr, len) => {
                     let here = range(addr, len);

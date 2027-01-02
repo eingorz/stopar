@@ -57,7 +57,7 @@ use allowed::Allowed;
 use freeze::{Freezer, Holder};
 use lua::{Lua, host::Request, search::Search};
 use memory::{Mapped, Notes, Seen};
-use places::{Now, Owner, Places, REFRESH, Symbol};
+use places::{Closed, Now, Owner, Places, REFRESH, Symbol};
 use pointers::{Game, Pointers};
 use scan::Scan;
 use script::{Failed, Job, Prepared, Scripts, View, when_free};
@@ -1168,6 +1168,12 @@ impl Session {
         result.map_err(|e| self.speed_failed(e))
     }
 
+    /// What the speed control has put into the game is not for Lua.
+    fn close_speed(&self) {
+        let (Some(speed), Some(target)) = (&self.speed, &self.target) else { return };
+        speed.memory(&target.memory, target.bits).into_iter().for_each(|range| target.places.add_own(range));
+    }
+
     fn speed_failed(&mut self, e: Error) -> Error {
         match e {
             Error::Helper(e) => self.helper_failed(e),
@@ -1200,6 +1206,7 @@ impl Session {
             let client = self.helper.as_mut().ok_or(Error::Internal)?;
             let result = Speed::install(&memory, bits, runtime, client, &taken);
             self.speed = Some(result.map_err(|e| self.speed_failed(e))?);
+            self.close_speed();
         }
         let client = self.helper.as_mut().filter(|_| needs_helper);
         let result = self.speed.as_mut().ok_or(Error::Internal)?.set(speed, client);
@@ -1305,7 +1312,7 @@ impl Session {
             }
             Command::ReadMemory { addr, len } => Ok(Reply::Bytes(self.memory()?.read_vec(addr, len)?)),
             Command::WriteMemory { addr, bytes } => {
-                if self.has_code(addr, bytes.len(), true) {
+                if self.is_closed(origin, addr, bytes.len()) {
                     return match origin {
                         Origin::User | Origin::Agent => self.write_code(origin, addr, bytes),
                         Origin::Lua => self.write_to_script(addr, bytes),
@@ -1788,7 +1795,7 @@ impl Session {
         self.effect_for(Origin::User, command)
     }
 
-    /// The same for somebody else. For Lua, whatever changes memory that can run adds code, also a value there.
+    /// The same for somebody else. For Lua, whatever changes memory that is closed to it adds code, also a value there.
     fn effect_for(&self, origin: Origin, command: &Command) -> Effect {
         let all = origin == Origin::Lua;
         let scripts = |which: &dyn Fn(Key) -> bool| self.scripts.entries().any(which);
@@ -1809,14 +1816,18 @@ impl Session {
                     || self.history.iter().any(|h| h.patch.is_some())
                     || self.speed.as_ref().is_some_and(Speed::is_on)
             }
-            Command::WriteMemory { addr, bytes } => self.has_code(*addr, bytes.len(), true),
-            Command::WriteValue { addr, kind, .. } => self.has_code(*addr, kind.size(), all),
+            Command::WriteMemory { addr, bytes } => self.is_closed(origin, *addr, bytes.len()),
+            Command::WriteValue { addr, kind, .. } if all => self.is_closed(origin, *addr, kind.size()),
+            Command::WriteValue { addr, kind, .. } => self.has_code(*addr, kind.size(), false),
             Command::Freeze { key, on: true } if all => {
-                self.entry_place(*key).is_some_and(|(addr, len)| self.has_code(addr, len, true))
+                self.entry_place(*key).is_some_and(|(addr, len)| self.is_closed(origin, addr, len))
             }
             Command::SetEntryValue { key, .. } => {
                 let place = self.table.kind_of(*key).zip(self.entry_address(*key).ok());
-                place.is_some_and(|((kind, _), addr)| self.has_code(addr, kind.size(), all))
+                place.is_some_and(|((kind, _), addr)| match all {
+                    true => self.is_closed(origin, addr, kind.size()),
+                    false => self.has_code(addr, kind.size(), false),
+                })
             }
             _ => false,
         };
@@ -1868,6 +1879,7 @@ impl Session {
             // Something that cannot be used is reported when a speed is to be set.
             self.speed = Speed::left(&memory, &t.maps(), bits, runtime).unwrap_or_default();
         }
+        self.close_speed();
         if let Some(target) = &self.target {
             self.pointers.attached(&target.game(), &self.scan);
         }
@@ -1958,10 +1970,32 @@ impl Session {
 
     /// Whether the bytes are code. For the user, also when they have agreed to a change of an agent, a value may lie in
     /// memory that is both code and data, which some games use for everything, and where scripts keep values for the
-    /// table. Lua may not write to anything that can run.
+    /// table. Lua may write only to what is surely not code.
     fn is_code(&self, origin: Origin, addr: u64, len: usize) -> Result<bool, Error> {
         self.target()?;
-        Ok(self.has_code(addr, len, origin == Origin::Lua))
+        Ok(if origin == Origin::Lua { self.is_closed(origin, addr, len) } else { self.has_code(addr, len, false) })
+    }
+
+    /// Whether the bytes are not only for values: for Lua as [`Places::closed_to_lua`] tells, for others when they can
+    /// run.
+    fn is_closed(&self, origin: Origin, addr: u64, len: usize) -> bool {
+        if origin == Origin::Lua { self.closed_to_lua(addr, len).is_some() } else { self.has_code(addr, len, true) }
+    }
+
+    /// Why Lua may not write there. The map is a new one, as in [`Self::has_code`].
+    pub(crate) fn closed_to_lua(&self, addr: u64, len: usize) -> Option<Closed> {
+        let target = self.target.as_ref()?;
+        match maps::read(target.memory.pid()) {
+            Ok(maps) => target.places.closed_to_lua(&maps, addr, len),
+            Err(_) => Some(Closed::Runs),
+        }
+    }
+
+    /// Whether the rights of memory in this game say nothing about code, so that a script that writes values could make
+    /// code of them.
+    pub(crate) fn all_memory_runs(&self) -> bool {
+        let Some(target) = &self.target else { return false };
+        maps::read(target.memory.pid()).is_ok_and(|maps| target.places.all_memory_runs(&maps))
     }
 
     /// `all` includes memory that is both code and data. The map is a new one, because an old one would not know
@@ -2039,6 +2073,8 @@ impl Session {
         let client = self.helper.as_mut().ok_or(Error::Internal)?;
         let result = when_free(|| client.patch(addr, &before, &bytes, &[]));
         let patch = Some(result.map_err(|e| self.helper_failed(e))?);
+        let range = addr..addr.saturating_add(bytes.len() as u64);
+        self.target()?.places.add_changed(None, range, false);
         self.remember(HistoryEntry { origin, addr, before, after: bytes, patch, freeze: None, taken: Vec::new() });
         Ok(Reply::Done)
     }
@@ -2425,7 +2461,8 @@ impl Session {
         let more = self.lua.board().other_keys.clone();
         let is_new = !more.iter().all(|key| uses.keys.contains(key) || self.lua.shown.keys.contains(key));
         uses.keys.extend(more);
-        LuaQuestion { remembered: self.allowed.has_mark(&mark) && !is_new, uses, scripts, mark }
+        let remembered = self.allowed.has_mark(&mark) && !is_new;
+        LuaQuestion { remembered, uses, scripts, mark, values_run: self.all_memory_runs() }
     }
 
     fn lua_opened(&self) -> Option<stopar_lua::protocol::Opened> {
@@ -2714,6 +2751,9 @@ impl Session {
     fn helper_failed(&mut self, e: stopar_helper::Error) -> Error {
         if !matches!(e, stopar_helper::Error::Failed { .. }) {
             self.helper = None;
+            if let Some(target) = &self.target {
+                target.places.all_taken_back();
+            }
             let mut keep = self.history.iter().map(|h| h.patch.is_none());
             self.written.retain(|_| keep.next().unwrap_or(true));
             self.history.retain(|h| h.patch.is_none());
@@ -2793,6 +2833,7 @@ impl Session {
         if let Some(patch) = entry.patch {
             let client = self.helper.as_mut().ok_or(Error::Internal)?;
             client.revert(patch).map_err(|e| self.helper_failed(e))?;
+            self.target()?.places.take_back(addr);
             self.forget(at);
             return Ok(Undone::Write { addr });
         }

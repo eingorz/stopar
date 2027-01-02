@@ -1144,6 +1144,14 @@ impl Speed {
         (0..LINES).map(left).max().unwrap_or(0)
     }
 
+    /// Memory of the code in the game, also while the functions do not lead to it.
+    pub fn memory(&self, memory: &Memory, bits: Bits) -> Vec<std::ops::Range<u64>> {
+        let (data, image) = (self.installed.data, payload(bits).image.len() as u64);
+        let pages = (0..3).filter_map(|i| memory.read_u64(data + at::PAGES + i * 8).ok()).filter(|page| *page != 0);
+        let pages = pages.map(|page| page..page.saturating_add(page::SIZE.into()));
+        pages.chain(std::iter::once(data.saturating_sub(image)..data + inject::DATA as u64)).collect()
+    }
+
     pub fn ranges(&self) -> impl Iterator<Item = std::ops::Range<u64>> + '_ {
         self.installed.sites.iter().filter(|_| self.keeper.is_some()).map(Site::range)
     }

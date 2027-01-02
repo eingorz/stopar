@@ -78,6 +78,8 @@ pub enum AgentChange {
         name: String,
         text: String,
         uses: Box<LuaUses>,
+        /// As in [`LuaQuestion::values_run`](crate::LuaQuestion::values_run).
+        values_run: bool,
     },
     Bytes {
         addr: u64,
@@ -511,7 +513,8 @@ impl Session {
             return Err(Error::Script(problems));
         }
         let uses = Box::new(self.uses_of_agent(key, &name, &text));
-        let change = AgentChange::Lua { name, text: text.clone(), uses: uses.clone() };
+        let change =
+            AgentChange::Lua { name, text: text.clone(), uses: uses.clone(), values_run: self.all_memory_runs() };
         Ok(Planned::Plan(Box::new(Plan { change, act: Act::Lua { key, text, uses } })))
     }
 

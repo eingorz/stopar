@@ -407,9 +407,11 @@ impl Scripts {
                 Ok(())
             }
             Err(mut e) => {
+                job.view.places.forget_memory(|owner| owner == job.key);
                 for (block, _) in blocks {
                     // Nothing leads there, so it is free at once. After a crash of the helper it stays.
                     match client.free(block.start) {
+                        Ok(()) => job.view.places.forget_own(block.start),
                         Err(crash)
                             if !matches!(crash, stopar_helper::Error::Failed { .. })
                                 && !matches!(e, Failed::Helper(_)) =>
@@ -442,6 +444,7 @@ impl Scripts {
                 let start = client.alloc(group.near, size)?;
                 let range = start..start + u64::from(size).next_multiple_of(PAGE);
                 blocks.push((range.clone(), shared));
+                view.places.add_own(range.clone());
                 Ok::<_, Failed>(range)
             };
             let own: Vec<&Alloc> = group.allocs.iter().copied().filter(|a| !a.global).collect();
@@ -537,6 +540,10 @@ impl Scripts {
         if changes.len() > MAX_CHANGES {
             let line = linked.chunks.last().map_or(1, |c| c.line);
             return most(line, format!("a script can change at most {MAX_CHANGES} places outside of its memory"));
+        }
+        // From now on, Lua does not take it for values.
+        for chunk in linked.chunks.iter().filter(|c| replaced.iter().any(|r| r.code && c.range().contains(&r.addr))) {
+            view.places.add_changed(Some(job.key), chunk.range(), chunk.values);
         }
         let patch = match changes.is_empty() {
             true => None,
@@ -643,7 +650,10 @@ impl Scripts {
         if freed && whole && !enabled.has_calls {
             for block in &enabled.memory {
                 match client.as_deref_mut().map(|c| c.free(block.start)) {
-                    Some(Ok(())) => view.places.keep_symbols(|s| !block.contains(&s.addr)),
+                    Some(Ok(())) => {
+                        view.places.forget_own(block.start);
+                        view.places.keep_symbols(|s| !block.contains(&s.addr));
+                    }
                     // While a thread may still be there, the memory stays until the game ends.
                     None | Some(Err(stopar_helper::Error::Failed { .. })) => {}
                     Some(Err(crash)) => return Err(Failed::Helper(crash)),

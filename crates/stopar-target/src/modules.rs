@@ -415,8 +415,21 @@ fn read_elf_functions(mem: &Memory, base: u64, bits: Bits, wanted: impl Fn(&str)
     Some(out)
 }
 
-/// Names of the sections of a PE module, such as `.data`, with their offsets and sizes.
-pub fn sections(mem: &Memory, module: &Module) -> Vec<(String, u64, u64)> {
+/// A part of a PE module, such as `.data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    /// From the start of the module.
+    pub offset: u64,
+    pub size: u64,
+    /// It is for values: the file says that it can be written and neither holds code nor runs.
+    pub is_data: bool,
+}
+
+pub fn sections(mem: &Memory, module: &Module) -> Vec<Section> {
+    const CODE: u64 = 0x20;
+    const EXECUTE: u64 = 0x2000_0000;
+    const WRITE: u64 = 0x8000_0000;
     let read = || {
         let pe = module.base.checked_add(mem.read_u32(module.base.checked_add(0x3c)?).ok()?.into())?;
         let count = mem.read_u16(pe.checked_add(6)?).ok()?.min(96);
@@ -427,11 +440,51 @@ pub fn sections(mem: &Memory, module: &Module) -> Vec<(String, u64, u64)> {
     let word = |h: &[u8; 40], at: usize| u64::from(u32::from_le_bytes([h[at], h[at + 1], h[at + 2], h[at + 3]]));
     let headers = headers.as_chunks::<40>().0.iter();
     headers
-        .map(|h| {
-            let name = h[..8].split(|b| *b == 0).next().unwrap_or_default();
-            (String::from_utf8_lossy(name).into_owned(), word(h, 12), word(h, 8))
+        .map(|h| Section {
+            name: String::from_utf8_lossy(h[..8].split(|b| *b == 0).next().unwrap_or_default()).into_owned(),
+            offset: word(h, 12),
+            size: word(h, 8),
+            is_data: word(h, 36) & (CODE | EXECUTE | WRITE) == WRITE,
         })
         .collect()
+}
+
+/// Libraries of Windows programs that nothing of a game lies in and that no game changes the rights of.
+const OF_WINE: [&str; 2] = ["ntdll.dll", "kernel32.dll"];
+
+/// Whether the rights of memory say nothing about code, because all of it can run.
+///
+/// Wine does that in a 32-bit program as soon as one of its modules does not say that it can do with data that cannot
+/// run (`IMAGE_DLLCHARACTERISTICS_NX_COMPAT`), and it stays so until the program ends. It is seen from the values of
+/// Wine's own libraries, which their files do not want to run.
+pub fn all_memory_runs(maps: &[Mapping], modules: &[(&Module, &[Section])]) -> bool {
+    let runs = |(module, sections): &(&Module, &[Section])| {
+        let mut data = sections.iter().filter(|s| s.is_data && s.size > 0).peekable();
+        data.peek().is_some()
+            && data.all(|s| {
+                let at = module.base.saturating_add(s.offset);
+                maps.get(maps.partition_point(|m| m.end <= at)).is_some_and(|m| m.contains(at) && m.write && m.exec)
+            })
+    };
+    let wine = |name: &str| {
+        let known =
+            |(m, _): &&(&Module, &[Section])| m.in_loader && m.bits == Bits::B32 && m.name.eq_ignore_ascii_case(name);
+        modules.iter().find(known)
+    };
+    OF_WINE.iter().all(|name| wine(name).is_some_and(runs))
+}
+
+/// PE images that lie in memory of the program without being a module, as some protections load them: each start with
+/// its size. Windows hands out memory at multiples of 64 kB.
+pub fn images_in(mem: &Memory, maps: &[Mapping]) -> Vec<Range<u64>> {
+    const GRANULARITY: u64 = 0x1_0000;
+    let memory = maps.iter().filter(|m| m.read && m.write && !m.is_file() && m.end <= 1 << 32);
+    let starts = memory.flat_map(|m| (m.start.next_multiple_of(GRANULARITY)..m.end).step_by(GRANULARITY as usize));
+    let image = |at: u64| {
+        let header = (mem.read_array::<2>(at).ok()? == *b"MZ").then(|| pe_header(mem, at))??;
+        Some(at..at.saturating_add(header.size))
+    };
+    starts.filter_map(image).collect()
 }
 
 /// Layout of the TEB, PEB and loader entries for one bitness.
@@ -677,6 +730,39 @@ mod tests {
         let vdso = maps.iter().find(|m| m.path == "[vdso]").unwrap();
         assert_eq!(elf_functions(&mem, vdso.start, Bits::B64, |n| n == "__vdso_gettimeofday").len(), 1);
         assert!(elf_functions(&mem, vdso.start + 0x10, Bits::B64, |_| true).is_empty());
+    }
+
+    /// The sections of Wine's own libraries tell whether rights say something, and one of them alone does not.
+    #[test]
+    fn a_program_whose_data_can_run_is_known_by_the_libraries_of_wine() {
+        let module = |name: &str, base: u64| Module {
+            name: name.into(),
+            path: String::new(),
+            base,
+            size: 0x3000,
+            kind: ModuleKind::Pe,
+            bits: Bits::B32,
+            in_loader: true,
+        };
+        let section = |offset, is_data| Section { name: "x".into(), offset, size: 0x1000, is_data };
+        let sections = [section(0x1000, false), section(0x2000, true)];
+        let (ntdll, kernel) = (module("ntdll.dll", 0x10000), module("KERNEL32.dll", 0x20000));
+        let both = [(&ntdll, &sections[..]), (&kernel, &sections[..])];
+        let maps = |first: &str, second: &str| {
+            parse(&format!(
+                "10000-12000 r-xp 0 0:0 0\n12000-13000 {first} 0 0:0 0\n20000-22000 r-xp 0 0:0 0\n22000-23000 {second} 0 0:0 0\n"
+            ))
+        };
+        assert!(all_memory_runs(&maps("rwxp", "rwxp"), &both));
+        for (first, second) in [("rw-p", "rw-p"), ("rwxp", "rw-p"), ("rw-p", "rwxp")] {
+            assert!(!all_memory_runs(&maps(first, second), &both));
+        }
+        assert!(!all_memory_runs(&maps("rwxp", "rwxp"), &both[..1]), "one is missing");
+        let wide = Module { bits: Bits::B64, ..kernel.clone() };
+        assert!(!all_memory_runs(&maps("rwxp", "rwxp"), &[both[0], (&wide, &sections[..])]));
+        let foreign = Module { in_loader: false, ..kernel.clone() };
+        assert!(!all_memory_runs(&maps("rwxp", "rwxp"), &[both[0], (&foreign, &sections[..])]));
+        assert!(!all_memory_runs(&maps("rwxp", "rwxp"), &[both[0], (&kernel, &sections[..1])]), "nothing to see");
     }
 
     #[test]

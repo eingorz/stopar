@@ -5,7 +5,7 @@ use super::{
     Board, Inbox, LineKind, LuaKeys, LuaLink, LuaMenuItem, LuaMessage, Pace, SharedKeyboard, Switch, link, one_line,
     question_id,
 };
-use crate::{Answer, Command, Error, Live, Origin, Reply, Session, worker::Message};
+use crate::{Answer, Command, Error, Live, Origin, Reply, Session, places::Closed, worker::Message};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::fd::AsRawFd,
@@ -148,15 +148,15 @@ struct Host {
 /// For scripts, a failure is a text.
 fn failure(e: &Error) -> Failure {
     match e {
-        Error::UserOnly => Failure::new(CODE),
+        Error::UserOnly => Failure::new(format!("{}, {ONLY_ASSEMBLY}", Closed::Runs.text())),
         e => Failure::new(one_line(e)),
     }
 }
 
 const NO_ANSWER: &str = "the script was busy, so this went on without it";
 const PROTOCOL: &str = "Lua was ended, because it does not follow the protocol";
-const CODE: &str = "there is code or other memory that can run, and a script may only change that with autoAssemble, or \
-                    inside of what alloc of a script that is on has given";
+const ONLY_ASSEMBLY: &str =
+    "and a script may only change that with autoAssemble, or inside of what alloc of a script that is on has given";
 
 impl Host {
     fn run(setup: Setup, answer: impl FnOnce(Result<Reply, Error>)) -> End {
@@ -474,11 +474,18 @@ impl Host {
         let reply = match call {
             Call::Read { at, extent } => self.read(at, extent)?,
             Call::Write { at, bytes } => match self.address(at)? {
-                Ok(addr) => match self.command(Origin::Lua, Command::WriteMemory { addr, bytes: bytes.0 })? {
-                    Ok(_) => Ok(R::Bool(true)),
-                    Err(Error::UserOnly) => Err(Failure::new(format!("{addr:X}: {CODE}"))),
-                    Err(_) => Ok(R::Bool(false)),
-                },
+                Ok(addr) => {
+                    let len = bytes.0.len();
+                    match self.command(Origin::Lua, Command::WriteMemory { addr, bytes: bytes.0 })? {
+                        Ok(_) => Ok(R::Bool(true)),
+                        Err(Error::UserOnly) => {
+                            let why = self.with(move |session| session.closed_to_lua(addr, len))?;
+                            let why = why.unwrap_or(Closed::Runs).text();
+                            Err(Failure::new(format!("{addr:X}: {why}, {ONLY_ASSEMBLY}")))
+                        }
+                        Err(_) => Ok(R::Bool(false)),
+                    }
+                }
                 Err(why) => Ok(why),
             },
             Call::Resolve { text } => Ok(self.address(At::Text(text))?.map_or_else(|why| why, R::Number)),

@@ -8,6 +8,7 @@
  *   --time     also threads that ask for the time in all ways, and one that waits with a limit
  *   --silent   never asks for the time once it runs
  *   --late=FILE  the library for the actions that load one
+ *   --also=FILE  a library to load at once, as often as needed
  *   --graph=N  also N thousand objects with pointers to each other, for measurements */
 #include <stdio.h>
 #include <stdlib.h>
@@ -617,6 +618,7 @@ int main(int argc, char **argv) {
     g_argv = argv;
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--hot")) hot = 1;
+        if (!strncmp(argv[i], "--also=", 7) && !open_library(argv[i] + 7)) return 1;
         if (!strncmp(argv[i], "--late=", 7)) g_late_file = argv[i] + 7;
         if (!strncmp(argv[i], "--life=", 7)) life = atoi(argv[i] + 7);
         if (!strcmp(argv[i], "--world")) world = 1;

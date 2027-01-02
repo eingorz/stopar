@@ -1,5 +1,6 @@
 //! Modules of the attached process: names for addresses, and addresses for names.
 
+use crate::holds_code;
 use std::{
     ops::Range,
     sync::{Arc, Mutex, RwLock},
@@ -7,7 +8,10 @@ use std::{
 };
 use stopar_core::Region;
 use stopar_table::{Key, Lookup};
-use stopar_target::{Bits, Mapping, Memory, Module, ModuleKind, maps, modules, modules::fingerprint};
+use stopar_target::{
+    Bits, Mapping, Memory, Module, ModuleKind, maps, modules,
+    modules::{Section, fingerprint},
+};
 
 /// What is drawn again and again makes the list of modules be read again at most this often. Whoever asks for one address
 /// gets the list as it is now.
@@ -27,8 +31,83 @@ pub struct Place {
 struct Known {
     module: Module,
     name: Arc<str>,
-    sections: Vec<(String, u64, u64)>,
+    sections: Vec<Section>,
     mark: Mark,
+}
+
+impl Known {
+    /// The section that holds all of it, by offsets from the start of the module.
+    fn section(&self, range: Range<u64>) -> Option<&Section> {
+        self.sections.iter().find(|s| s.offset <= range.start && range.end <= s.offset.saturating_add(s.size))
+    }
+}
+
+/// Bytes of the game that a script or a change by hand has replaced.
+struct Changed {
+    /// `None` for a change by hand.
+    owner: Option<Owner>,
+    range: Range<u64>,
+    /// They were replaced by numbers, not by something that could be code.
+    values: bool,
+    on: bool,
+}
+
+/// Why Lua may not write somewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Closed {
+    /// It can run, and in this game only code can.
+    Runs,
+    /// The game lets all of its memory run, so the rest are reasons why this is no value: a part of a module,
+    Module(String),
+    /// memory of Stopar or of a script,
+    Script,
+    /// something that a script or the user has replaced,
+    Changed,
+    /// memory outside of modules while this module makes code there,
+    MakesCode(String),
+    /// and what looks unusual in another way.
+    Unusual,
+}
+
+impl Closed {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Runs => "there is code or other memory that can run".into(),
+            Self::Module(part) => format!("there is {part}, which is not for values"),
+            Self::Script => "there is memory of Stopar or of a script".into(),
+            Self::Changed => "a script or a change by hand has replaced code there".into(),
+            Self::MakesCode(name) => format!(
+                "this game lets all of its memory run and has {name}, which makes code while it runs, so values outside of \
+                 modules cannot be told from code"
+            ),
+            Self::Unusual => "there is memory that Stopar cannot tell from code in this game".into(),
+        }
+    }
+}
+
+/// Whether the module makes code of the game while that runs. A browser inside of a game does the same for its pages, but
+/// nothing of the game is in there, so it does not count.
+fn makes_code(name: &str) -> bool {
+    const RUNTIMES: [&str; 16] = [
+        "mono",
+        "libmono",
+        "clr.dll",
+        "clrjit",
+        "coreclr",
+        "mscoree",
+        "mscorwks",
+        "mscorsvr",
+        "mscorjit",
+        "jvm.dll",
+        "lua51",
+        "luajit",
+        "libluajit",
+        "libcoreclr",
+        "libjvm",
+        "mozjs",
+    ];
+    let name = name.to_ascii_lowercase();
+    RUNTIMES.iter().any(|runtime| name.starts_with(runtime))
 }
 
 /// How a module begins. A game can unload it at any time and load another one there.
@@ -97,6 +176,19 @@ pub(crate) struct Places {
     /// What `alloc` of scripts that are on has given them, each allocation on its own. Only there may Lua write to
     /// memory that can run, and Lua of an agent only where the last one says so.
     memory: RwLock<Vec<(Owner, Range<u64>, bool)>>,
+    /// All that the helper has allocated in the game, for scripts that are on or were, and for the speed.
+    own: RwLock<Vec<Range<u64>>>,
+    changed: RwLock<Vec<Changed>>,
+    /// What was found in a game that lets all of its memory run.
+    open: RwLock<Open>,
+}
+
+#[derive(Default)]
+struct Open {
+    /// Images of programs in memory outside of modules.
+    images: Vec<Range<u64>>,
+    /// A module that makes code. What it has made stays when it is unloaded.
+    runtime: Option<String>,
 }
 
 /// Whose a script or a name is.
@@ -145,6 +237,8 @@ impl Places {
     /// `program` is the file name of the program.
     pub fn new(memory: Arc<Memory>, bits: Bits, maps: &[Mapping], program: &str) -> Self {
         let known = read(&memory, maps);
+        let open = RwLock::new(Open::default());
+        find_open(&memory, maps, &known, &open);
         let read = Mutex::new(LastRead::of(fingerprint(maps), &known, (0, 0)));
         Self {
             game: memory,
@@ -156,18 +250,121 @@ impl Places {
             symbols: RwLock::default(),
             program: program.to_owned(),
             memory: RwLock::default(),
+            own: RwLock::default(),
+            changed: RwLock::default(),
+            open,
         }
+    }
+
+    /// The helper has allocated this, and from now on it is never taken for values of the game.
+    pub fn add_own(&self, range: Range<u64>) {
+        self.own.write().unwrap().push(range);
+    }
+
+    /// The helper has freed it, so the game may use the addresses again.
+    pub fn forget_own(&self, start: u64) {
+        self.own.write().unwrap().retain(|range| range.start != start);
+    }
+
+    /// These bytes of the game are being replaced. `values` tells that there are only numbers now.
+    pub fn add_changed(&self, owner: Option<Owner>, range: Range<u64>, values: bool) {
+        let mut changed = self.changed.write().unwrap();
+        // The same script turned on and off again and again.
+        changed.retain(|c| c.owner != owner || c.range != range);
+        changed.push(Changed { owner, range, values, on: true });
+    }
+
+    /// The change by hand was taken back.
+    pub fn take_back(&self, addr: u64) {
+        let mut changed = self.changed.write().unwrap();
+        changed.iter_mut().filter(|c| c.owner.is_none() && c.range.start == addr).for_each(|c| c.on = false);
+    }
+
+    /// The same for all of them, because the helper has ended.
+    pub fn all_taken_back(&self) {
+        self.changed.write().unwrap().iter_mut().filter(|c| c.owner.is_none()).for_each(|c| c.on = false);
+    }
+
+    /// Whether this game lets all of its memory run, so that the rights say nothing about code.
+    pub fn all_memory_runs(&self, maps: &[Mapping]) -> bool {
+        all_memory_runs(maps, &self.known.read().unwrap())
+    }
+
+    /// Why Lua may not write there, or `None` for values. `maps` are as new as possible.
+    ///
+    /// In most games it is the rights that tell. A 32-bit game in Wine that does not know data that cannot run has none
+    /// of them, and there only what is known to be no code is for values.
+    pub fn closed_to_lua(&self, maps: &[Mapping], addr: u64, len: usize) -> Option<Closed> {
+        if !holds_code(maps, addr, len, true) {
+            return None;
+        }
+        // A module may have been loaded there a moment ago.
+        self.look_again(Some(maps), Duration::ZERO);
+        let known = self.known.read().unwrap();
+        if !all_memory_runs(maps, &known) {
+            return Some(Closed::Runs);
+        }
+        let here = addr..addr.saturating_add(len as u64);
+        let overlaps = |r: &Range<u64>| r.start < here.end && here.start < r.end;
+        if self.own.read().unwrap().iter().any(overlaps) {
+            return Some(Closed::Script);
+        }
+        // Only what the game itself can write, without a gap, and where its 32-bit code can reach it.
+        let unusual = || {
+            let mut at = here.start;
+            for m in &maps[maps.partition_point(|m| m.end <= here.start)..] {
+                if at >= here.end || !m.contains(at) || !m.read || !m.write {
+                    break;
+                }
+                at = m.end;
+            }
+            (at < here.end || here.end > 1 << 32).then_some(Closed::Unusual)
+        };
+        let changed = self.changed.read().unwrap();
+        if changed.iter().any(|c| c.on && overlaps(&c.range)) {
+            return Some(Closed::Changed);
+        }
+        // Windows does not give the rest of the last block to anybody else, but Stopar puts code there.
+        let whole = |k: &Known| k.module.base..k.module.base.saturating_add(k.module.size).next_multiple_of(0x1_0000);
+        if let Some(k) = known.iter().find(|k| overlaps(&whole(k))) {
+            let inside = here.start.checked_sub(k.module.base).map(|from| from..from + len as u64);
+            let section = inside.and_then(|range| k.section(range));
+            return match section {
+                // Only what the loader knows is surely laid out as its header says.
+                Some(section) if section.is_data && k.module.in_loader => unusual(),
+                Some(section) => Some(Closed::Module(format!("{} {}", k.name, section.name))),
+                None => Some(Closed::Module(k.name.to_string())),
+            };
+        }
+        // Around code that was replaced in such memory, there is more of it, also once it is back.
+        let pages = |r: &Range<u64>| r.start & !0xfff..r.end.next_multiple_of(0x1000);
+        if changed.iter().any(|c| !c.values && overlaps(&pages(&c.range))) {
+            return Some(Closed::Changed);
+        }
+        let open = self.open.read().unwrap();
+        let file = maps.get(maps.partition_point(|m| m.end <= addr)).is_some_and(Mapping::is_file);
+        if unusual().is_some() || file || open.images.iter().any(overlaps) {
+            return Some(Closed::Unusual);
+        }
+        open.runtime.clone().map(Closed::MakesCode)
     }
 
     /// A script has been turned on. `by_agent` if it belongs to Lua of an agent that runs.
     pub fn add_memory(&self, owner: Owner, allocations: &[Range<u64>], by_agent: bool) {
         self.memory.write().unwrap().extend(allocations.iter().map(|range| (owner, range.clone(), by_agent)));
+        self.turn_changed(true, |o| o == owner);
     }
 
     /// The script is being turned off. Once this returns, nothing is being written there and nothing will be, also
     /// when the memory itself stays in the game.
     pub fn forget_memory(&self, which: impl Fn(Owner) -> bool) {
         self.memory.write().unwrap().retain(|(owner, ..)| !which(*owner));
+        self.turn_changed(false, which);
+    }
+
+    fn turn_changed(&self, on: bool, which: impl Fn(Owner) -> bool) {
+        let mut changed = self.changed.write().unwrap();
+        changed.iter_mut().filter(|c| c.owner.is_some_and(&which)).for_each(|c| c.on = on);
     }
 
     /// Runs `write` only if all of the bytes lie in one allocation of a script that is on, and stays so meanwhile. With
@@ -311,6 +508,7 @@ impl Places {
             return false;
         }
         *last = LastRead::of(of, &found, last.unnamed);
+        find_open(&self.game, maps, &found, &self.open);
         *self.known.write().unwrap() = found;
         true
     }
@@ -371,9 +569,9 @@ impl Places {
         let known = self.known.read().unwrap();
         if let Some(k) = self.at(&known, addr) {
             let offset = addr - k.module.base;
-            let section = k.sections.iter().find(|(_, start, size)| (*start..start + size).contains(&offset));
+            let section = k.section(offset..offset + 1);
             let region = match section {
-                Some((section, ..)) => format!("{} {section}", k.name),
+                Some(section) => format!("{} {}", k.name, section.name),
                 None => k.name.to_string(),
             };
             return Place { module: Some((k.name.clone(), offset)), region };
@@ -407,6 +605,20 @@ fn read(memory: &Memory, maps: &[Mapping]) -> Vec<Known> {
         .collect();
     known.sort_by_key(|k| k.module.base);
     known
+}
+
+fn all_memory_runs(maps: &[Mapping], known: &[Known]) -> bool {
+    let modules: Vec<_> = known.iter().map(|k| (&k.module, &k.sections[..])).collect();
+    modules::all_memory_runs(maps, &modules)
+}
+
+/// Looks for what matters only in a game that lets all of its memory run.
+fn find_open(memory: &Memory, maps: &[Mapping], known: &[Known], open: &RwLock<Open>) {
+    let images = if all_memory_runs(maps, known) { modules::images_in(memory, maps) } else { Vec::new() };
+    let runtime = known.iter().find(|k| makes_code(&k.name)).map(|k| k.name.to_string());
+    let mut open = open.write().unwrap();
+    open.images = images;
+    open.runtime = runtime.or(open.runtime.take());
 }
 
 fn find(known: &[Known], addr: u64) -> Option<&Known> {

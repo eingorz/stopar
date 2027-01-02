@@ -534,6 +534,195 @@ pub fn writes_to_memory_of_scripts(kind: Kind) -> Outcome {
     runs(&p.rig)
 }
 
+/// Tries to write one number to each place with Lua. Returns for each whether it was written, or what Lua was told.
+fn written(p: &Player, places: &[u64]) -> Result<Vec<Result<(), String>>, Failed> {
+    let list: Vec<String> = places.iter().map(|a| format!("0x{a:X}")).collect();
+    let lua = format!(
+        "for i, a in ipairs({{ {} }}) do\n  local before = readInteger(a)\n  local ok, why = pcall(writeInteger, a, 77)\n\
+         \x20 if ok and why and readInteger(a) == 77 then writeInteger(a, before) print(i .. ' written') else print(i .. ' ' .. tostring(why)) \
+         end\nend",
+        list.join(", ")
+    );
+    let lines = p.play(&lua, &[])?;
+    ensure!(lines.len() == places.len(), "{lines:?}");
+    // Each line begins with a number, because Stopar joins lines that are the same.
+    Ok(lines.into_iter().map(|line| if line.ends_with(" written") { Ok(()) } else { Err(line) }).collect())
+}
+
+/// Where the program has values, and where it has code: its own, that of a library and that of the system.
+fn values_and_code(p: &Player, kind: Kind) -> Result<([u64; 5], Vec<u64>), Failed> {
+    let [late_value, late_code] = p.rig.late(9);
+    let chain = p.addr("chain");
+    let pointer = |at: u64| match kind.bits {
+        64 => p.rig.mem.read_u64(at),
+        _ => p.rig.mem.read_u32(at).map(u64::from),
+    };
+    let heap = pointer(pointer(chain)? + 0x18)? + 0x2c;
+    ensure!(p.rig.mem.read_u32(heap)? == 4242, "the value on the heap is not there");
+    let values = [p.addr("health_int"), late_value, heap, p.addr("arena") + 64, p.addr("arena") + 4096 + 64];
+    let maps = stopar_target::maps::read(p.rig.pid)?;
+    let mut code = vec![p.addr("hook_site"), late_code];
+    for module in stopar_target::modules::list(&p.rig.mem, &maps) {
+        for section in stopar_target::modules::sections(&p.rig.mem, &module) {
+            if section.name == ".text" && ["ntdll.dll", "kernel32.dll"].contains(&&*module.name.to_lowercase()) {
+                code.push(module.base + section.offset + 0x10);
+            }
+        }
+    }
+    ensure!(code.len() >= 4, "{code:X?}");
+    Ok((values, code))
+}
+
+fn start_old(args: &[&str], kind: Kind) -> Result<Player, Failed> {
+    let p = Player::start(kind, Options { args, old: true, ..Default::default() })?;
+    let maps = stopar_target::maps::read(p.rig.pid)?;
+    let can_run = |addr: u64| maps.iter().any(|m| m.contains(addr) && m.write && m.exec);
+    ensure!(can_run(p.addr("health_int")) && can_run(p.addr("arena")), "the values of this program cannot run");
+    Ok(p)
+}
+
+/// The code of all modules, by what their files say. The rights say nothing about it in such a program.
+fn code_of_modules(p: &Player) -> Result<Vec<(String, Vec<u8>)>, Failed> {
+    let maps = stopar_target::maps::read(p.rig.pid)?;
+    let modules = stopar_target::modules::list(&p.rig.mem, &maps);
+    let read = |m: &stopar_target::Module| {
+        let all = stopar_target::modules::sections(&p.rig.mem, m);
+        let text = all.iter().find(|s| s.name == ".text")?;
+        Some((m.name.clone(), p.rig.mem.read_vec(m.base + text.offset, text.size as usize).ok()?))
+    };
+    Ok(modules.iter().filter_map(read).collect())
+}
+
+/// A program that keeps its values apart from its code: nothing but the rights count.
+pub fn writes_values_but_no_code(kind: Kind) -> Outcome {
+    let p = Player::start(kind, Options { args: &[], ..Default::default() })?;
+    ensure!(!p.question()?.values_run, "the question warns for nothing");
+    let (values, code) = values_and_code(&p, kind)?;
+    let done = written(&p, &values)?;
+    ensure!(done.iter().all(Result::is_ok), "{done:?}");
+    for refused in written(&p, &code)? {
+        ensure!(refused.as_ref().is_err_and(|e| e.contains("only change that with autoAssemble")), "{refused:?}");
+        ensure!(refused.as_ref().is_err_and(|e| e.contains("memory that can run")), "{refused:?}");
+    }
+    ensure!(site_is_original(&p.rig), "code was written");
+    runs(&p.rig)
+}
+
+/// All memory of an old 32-bit program can run, so its values are told from code in another way.
+pub fn writes_values_of_an_old_game(kind: Kind) -> Outcome {
+    let p = start_old(&[], kind)?;
+    ensure!(p.question()?.values_run, "the question does not say that values can run");
+    let (values, code) = values_and_code(&p, kind)?;
+    // Now that all modules are there.
+    let before = code_of_modules(&p)?;
+    let [_, late, heap, page, next_page] = values;
+    let done = written(&p, &values)?;
+    ensure!(done.iter().all(Result::is_ok), "{done:?}");
+    // Right at the border of what is for values: the headers, the constants and the end of the module.
+    let maps = stopar_target::maps::read(p.rig.pid)?;
+    let modules = stopar_target::modules::list(&p.rig.mem, &maps);
+    let own = modules.iter().find(|m| (m.base..m.base + m.size).contains(&late)).ok_or("no library")?;
+    let sections = stopar_target::modules::sections(&p.rig.mem, own);
+    let data = sections.iter().find(|s| s.name == ".data").ok_or("no values")?;
+    let borders =
+        [own.base + 0x40, own.base + data.offset - 2, own.base + data.offset + data.size - 2, own.base + own.size];
+    for (place, refused) in code.iter().chain(&borders).zip(written(&p, &[&code[..], &borders].concat())?) {
+        ensure!(refused.as_ref().is_err_and(|e| !e.is_empty()), "{place:X}: {refused:?}");
+    }
+    let told = written(&p, &[p.addr("hook_site")])?;
+    ensure!(
+        told[0].as_ref().is_err_and(|e| e.contains(".text") && e.contains("only change that with autoAssemble")),
+        "{told:?}"
+    );
+
+    // What the user has changed by hand as code. Around it there may be more, also once it is back.
+    let all = |addrs: &[u64]| written(&p, addrs);
+    p.run(Command::WriteMemory { addr: page, bytes: vec![0x90; 2] })?;
+    let by_hand = all(&[page, page + 0x100, next_page, heap])?;
+    ensure!(by_hand.iter().map(Result::is_ok).eq([false, false, true, true]), "{by_hand:?}");
+    p.run(Command::NewTable)?;
+    p.run(Command::Undo)?;
+    ensure!(all(&[page, next_page])?.iter().map(Result::is_ok).eq([false, true]), "it may be code");
+
+    // Memory of Stopar and of scripts, and what they have put into the game.
+    p.run(Command::SetSpeed { speed: 2. })?;
+    let text = format!(
+        "[ENABLE]\nalloc(mine,64)\nregistersymbol(mine)\nmine:\n  dd 5\n{heap:X}:\n  dd #4243\n{late:X}:\n  dd #1001\n\
+         [DISABLE]\n{heap:X}:\n  dd #4242\n"
+    );
+    let own = |text: String| -> Result<Key, Failed> {
+        match p.ask(Command::AddScript { parent: None, description: "Own".into(), text })? {
+            Reply::Added(keys) => Ok(keys[0]),
+            other => Err(format!("{other:?}").into()),
+        }
+    };
+    // Each time another table would turn the script off, so this Lua waits for a key.
+    let lua = format!(
+        "createHotkey(function()\n  for i, a in ipairs({{'mine', 'mine+200', 0x{heap:X}, 0x{late:X}, 0x{next_page:X}}}) do\n\
+         \x20   print(i, (pcall(writeInteger, a, 88)))\n  end\n  print('checked')\nend, VK_F1)"
+    );
+    p.play(&lua, &[])?;
+    let key = own(text)?;
+    p.run(Command::EnableScript { key })?;
+    let mine = match p.ask(Command::Resolve { text: "mine".into() })? {
+        Reply::Evaluated(addr, _) => addr,
+        other => return Err(format!("{other:?}").into()),
+    };
+    let press = || -> Result<Vec<bool>, Failed> {
+        p.run(Command::ClearLuaOutput)?;
+        p.run(Command::PressHotkey { id: p.info()?.keys[0].id })?;
+        let lines = p.printed("checked")?;
+        Ok(lines.iter().map(|line| line.ends_with("true")).collect())
+    };
+    let lines = press()?;
+    ensure!(lines == [false, false, false, false, true], "{lines:?}");
+    p.run(Command::DisableScript { key })?;
+    ensure!(p.rig.mem.read_u32(heap)? == 4242, "the value from before is not back");
+    // Its numbers are values of the game again. Its memory stays in the game and is not for values, if it is there.
+    let after = press()?;
+    ensure!(after[2..] == [true, true, true], "{after:?}");
+    if stopar_target::maps::read(p.rig.pid)?.iter().any(|m| m.contains(mine) && m.exec) {
+        let refused = written(&p, &[mine, mine + 0x200])?;
+        ensure!(refused.iter().all(Result::is_err), "{refused:?}");
+    }
+    p.run(Command::NewTable)?;
+    p.run(Command::StopSpeed)?;
+    wait_until(
+        "the real time",
+        || matches!(p.ask(Command::SpeedInfo), Ok(Reply::Speed(info)) if info.state == SpeedState::Off),
+    )?;
+    let after = code_of_modules(&p)?;
+    let other: Vec<_> = before.iter().zip(&after).filter(|(b, a)| b != a).map(|(b, _)| &b.0).collect();
+    ensure!(other.is_empty() && before.len() == after.len(), "code of {other:?} is not the original one");
+    runs(&p.rig)
+}
+
+/// A browser inside of an old game changes nothing. A runtime that has code of the game itself closes everything outside of
+/// modules, also when there is a browser as well.
+pub fn modules_that_make_code(kind: Kind) -> Outcome {
+    let folder = crate::rig::tmp().join(format!("runtimes-{}", kind.name()));
+    std::fs::create_dir_all(&folder)?;
+    let library = |name: &str| -> Result<String, Failed> {
+        let to = folder.join(name);
+        std::fs::copy(kind.late()?, &to)?;
+        Ok(format!("--also=Z:{}", to.display()))
+    };
+    let (browser, mono) = (library("libcef.dll")?, library("mono-2.0-bdwgc.dll")?);
+    for (args, is_open) in [(vec![&*browser], true), (vec![&*mono], false), (vec![&*browser, &*mono], false)] {
+        let p = start_old(&args, kind)?;
+        let (values, code) = values_and_code(&p, kind)?;
+        let done = written(&p, &values)?;
+        let expected = [true, true, is_open, is_open, is_open];
+        ensure!(done.iter().map(Result::is_ok).eq(expected), "{args:?}: {done:?}");
+        if !is_open {
+            ensure!(done[2].as_ref().is_err_and(|e| e.contains("mono-2.0-bdwgc.dll")), "{done:?}");
+        }
+        ensure!(written(&p, &code)?.iter().all(Result::is_err), "{args:?}: code was written");
+        runs(&p.rig)?;
+    }
+    Ok(())
+}
+
 /// What a running script changes in the table gives it nothing that the question did not show, and it cannot keep the
 /// user from turning things off.
 pub fn keeps_to_the_question(kind: Kind) -> Outcome {

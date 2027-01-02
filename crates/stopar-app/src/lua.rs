@@ -180,6 +180,8 @@ pub struct LuaQuestion {
     pub uses: Uses,
     /// The user has allowed this content before, for good.
     pub remembered: bool,
+    /// The game that is open lets all of its memory run, so its values are not apart from its code.
+    pub values_run: bool,
 }
 
 /// What both the session and the host work with.

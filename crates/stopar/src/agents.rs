@@ -853,8 +853,8 @@ impl Main {
                 let parts = script_parts(uses, &visible(text), &form.scroll, height - 400., *on);
                 Some(div().border_t_1().border_color(rgb(LINE)).child(parts))
             }
-            AgentChange::Lua { text, uses, .. } => {
-                let parts = crate::lua::agent_lua_parts(uses, &visible(text), &form.scroll, height - 400.);
+            AgentChange::Lua { text, uses, values_run, .. } => {
+                let parts = crate::lua::agent_lua_parts(uses, *values_run, &visible(text), &form.scroll, height - 400.);
                 Some(div().border_t_1().border_color(rgb(LINE)).child(parts))
             }
             _ => None,

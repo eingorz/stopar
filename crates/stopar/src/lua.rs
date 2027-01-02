@@ -295,8 +295,18 @@ pub fn uses_side(uses: &LuaUses, lines: usize, room: f32) -> (Div, f32) {
 const WITH_CODE: &str =
     "Code added to the game is not blocked. It can do anything your account can, so run only tables you trust.";
 
+/// Added to both questions when the game is such a one.
+const VALUES_RUN: &str = "This game does not keep its data apart from its code, so a script that writes to its memory \
+                              could in theory also run code of its own.";
+
 /// The question about a script of an agent with Lua: what it may do, its whole text, and the warning.
-pub fn agent_lua_parts(uses: &LuaUses, text: &str, scroll: &UniformListScrollHandle, room: f32) -> Div {
+pub fn agent_lua_parts(
+    uses: &LuaUses,
+    values_run: bool,
+    text: &str,
+    scroll: &UniformListScrollHandle,
+    room: f32,
+) -> Div {
     let lines = text.matches('\n').count() + 1;
     let (left, height) = uses_side(uses, lines, room);
     let small = |text: String| div().text_size(px(12.)).text_color(rgb(TEXT_3)).child(text);
@@ -322,8 +332,12 @@ pub fn agent_lua_parts(uses: &LuaUses, text: &str, scroll: &UniformListScrollHan
             .border_t_1()
             .border_color(rgb(LINE))
             .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(CHANGED)))
-            .child(div().flex_1().min_w_0().child(warning)),
+            .child(warned(warning, values_run)),
     )
+}
+
+fn warned(warning: &'static str, values_run: bool) -> Div {
+    column().flex_1().min_w_0().gap(px(4.)).child(warning).when(values_run, |this| this.child(VALUES_RUN))
 }
 
 /// An item of the script's menu as one line, with the items it lies in.
@@ -970,7 +984,8 @@ impl Main {
         let file = self.table.as_ref().and_then(|t| t.path.as_deref()).map(file_name);
         let lines = question.scripts.iter().map(|s| s.text.matches('\n').count() + 1).max().unwrap_or(1);
         // Around it are the title bar, and the head and the foot of the dialog.
-        let (left, height) = uses_side(uses, lines, f32::from(window.viewport_size().height) - 300.);
+        let foot = if question.values_run { 340. } else { 300. };
+        let (left, height) = uses_side(uses, lines, f32::from(window.viewport_size().height) - foot);
         let count = question.scripts.len();
         let shown = consent.shown.min(count.saturating_sub(1));
         let Some(script) = question.scripts.get(shown) else { return div() };
@@ -1034,7 +1049,7 @@ impl Main {
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .child(icon("triangle-alert").mt(px(2.)).text_color(rgb(CHANGED)))
-                    .child(div().flex_1().min_w_0().child(warning)),
+                    .child(warned(warning, question.values_run)),
             )
             .child(
                 dialog_foot()

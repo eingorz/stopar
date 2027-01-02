@@ -1506,3 +1506,28 @@ pub fn library_loaded_later(kind: Kind) -> Outcome {
     }
     runs(&p.rig)
 }
+
+/// What an agent writes for an old game whose memory can all run: Lua writes its values without assembly. The question says
+/// what that means, and changes of values still go through the window.
+pub fn writes_values_of_an_old_game(kind: Kind) -> Outcome {
+    let rig = Rig::start(kind, for_the_helper(kind), Options { args: &[], old: true, ..Default::default() });
+    let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
+    let worker = Worker::start(config);
+    ask(&worker, Command::Attach { pid: rig.pid })?;
+    allow(&worker)?;
+    let p = Player { rig, worker, agent: Agent::start(&folder)? };
+    let (value, site) = (p.addr("health_int"), p.addr("hook_site"));
+    let lua = format!("writeInteger(0x{value:X}, 250)\nprint(pcall(writeInteger, 0x{site:X}, 1))");
+    let entry = p.add(&with_lua(&lua, ""))?;
+    let warned = |change: &AgentChange| matches!(change, AgentChange::Lua { values_run: true, .. });
+    let on = p.change("toggle_script", json!({"entry": entry, "on": true}), true, warned)??;
+    ensure!(p.rig.mem.read_u32(value)? == 250 && site_is_original(&p.rig), "{on}");
+    ensure!(on.to_string().contains(".text"), "{on}");
+    // A value there may be code as far as Stopar can tell, so it asks in the window, also when values are allowed.
+    ask(&p.worker, Command::LetAgentChange { on: true })?;
+    let in_window = |change: &AgentChange| matches!(change, AgentChange::Value { above: false, runs: true, .. });
+    let args = json!({"address": format!("{value:X}"), "type": "4 bytes", "value": 251});
+    p.change("set_value", args, true, in_window)??;
+    ensure!(p.rig.mem.read_u32(value)? == 251, "the value is another one");
+    runs(&p.rig)
+}

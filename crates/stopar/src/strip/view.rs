@@ -426,7 +426,7 @@ pub mod tests {
             AgentChange::Speed { from: 1., to: 2., adds_code: true },
             AgentChange::SpeedOff { from: 2. },
             AgentChange::Script { name: "x".into(), on: false, text: String::new(), uses: Default::default() },
-            AgentChange::Lua { name: "x".into(), text: String::new(), uses: Default::default() },
+            AgentChange::Lua { name: "x".into(), text: String::new(), uses: Default::default(), values_run: false },
             AgentChange::Bytes {
                 addr: 1,
                 place: None,

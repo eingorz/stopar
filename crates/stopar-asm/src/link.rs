@@ -63,6 +63,8 @@ pub struct Chunk {
     pub line: usize,
     pub addr: u64,
     pub bytes: Vec<u8>,
+    /// Written only as numbers of more than one byte, such as `dd` and `(float)`, so it is not meant as code.
+    pub values: bool,
 }
 
 impl Chunk {
@@ -462,9 +464,13 @@ impl Resolved {
             if !matches!(p.statement, Statement::Data { .. }) {
                 code.extend([chunks.len(), chunks.len().saturating_sub(usize::from(last && !p.jump))]);
             }
+            let values = matches!(p.statement, Statement::Data { size: 2.., .. });
             match chunks.last_mut() {
-                Some(chunk) if last && !p.jump => chunk.bytes.extend(&p.bytes),
-                _ => chunks.push(Chunk { line: p.line, addr: p.addr, bytes: p.bytes.clone() }),
+                Some(chunk) if last && !p.jump => {
+                    chunk.bytes.extend(&p.bytes);
+                    chunk.values &= values;
+                }
+                _ => chunks.push(Chunk { line: p.line, addr: p.addr, bytes: p.bytes.clone(), values }),
             }
             last = true;
         }
@@ -589,12 +595,13 @@ fn write_over(chunks: Vec<Chunk>, code: &HashSet<usize>) -> Vec<Chunk> {
     let join = |(end, _, mut run): Run| {
         let (line, addr) = (run[0].1.line, run[0].1.addr);
         let mut bytes = vec![0; (end - addr) as usize];
+        let values = run.iter().all(|(_, chunk)| chunk.values);
         run.sort_by_key(|(i, _)| *i);
         for (_, chunk) in run {
             let at = (chunk.addr - addr) as usize;
             bytes[at..at + chunk.bytes.len()].copy_from_slice(&chunk.bytes);
         }
-        Chunk { line, addr, bytes }
+        Chunk { line, addr, bytes, values }
     };
     runs.into_iter().map(join).collect()
 }
