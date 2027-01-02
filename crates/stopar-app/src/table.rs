@@ -22,6 +22,8 @@ const CHANGED_FOR: Duration = Duration::from_millis(1500);
 /// Versions of the table for undo. They share nothing, so their size is limited as well.
 const MAX_UNDO: usize = 100;
 const MAX_UNDO_BYTES: usize = 64 << 20;
+/// Steps of agents in a row. Older ones become one, so that they do not push out what the user did before.
+const MAX_AGENT_STEPS: usize = 20;
 
 #[derive(Debug, Clone)]
 pub struct TableInfo {
@@ -86,6 +88,13 @@ struct Seen {
     changed: Option<Instant>,
 }
 
+/// The table before an edit.
+struct Step {
+    time: u64,
+    before: Table,
+    from: Origin,
+}
+
 #[derive(Default)]
 pub(crate) struct OpenTable {
     pub table: Table,
@@ -93,7 +102,7 @@ pub(crate) struct OpenTable {
     stamp: Option<Stamp>,
     /// The table as it is in the file.
     saved: Table,
-    undo: Vec<(u64, Table)>,
+    undo: Vec<Step>,
     version: u64,
     seen: HashMap<Key, Seen>,
     /// The script whose text was changed last, and when. While it is being written, all of that is one edit.
@@ -104,7 +113,9 @@ pub(crate) struct OpenTable {
     pub from: Origin,
     /// The game was changed since the last edit, which begins a new step for agents.
     pub apart: bool,
-    /// Whose the last edit was, and when.
+    /// The next edit is a step of its own, also among others of an agent: it changes or removes what was there.
+    pub single: bool,
+    /// Whose the last edit was, and when. Others of an agent may join it only while it is not a step of its own.
     row: Option<(Origin, u64)>,
     /// With the version they belong to.
     reasons: RefCell<Option<(u64, Reasons)>>,
@@ -198,16 +209,21 @@ impl OpenTable {
                 && match self.from {
                     Origin::User => false,
                     Origin::Lua => true,
-                    Origin::Agent => !self.apart,
+                    Origin::Agent => !self.apart && !self.single,
                 };
             if std::mem::take(&mut self.join) || goes_on {
                 return Ok(result?);
             }
-            self.undo.push((time, before));
-            self.row = Some((self.from, time));
+            self.undo.push(Step { time, before, from: self.from });
+            self.row = (!self.single).then_some((self.from, time));
+            let of_agents = self.undo.iter().rev().take_while(|step| step.from == Origin::Agent).count();
+            if of_agents > MAX_AGENT_STEPS {
+                // The one before it goes back further, so undo skips only what came in between.
+                self.undo.remove(self.undo.len() - of_agents + 1);
+            }
             let mut bytes = 0;
-            let fits = |(_, t): &&(u64, Table)| {
-                bytes += t.source().len();
+            let fits = |step: &&Step| {
+                bytes += step.before.source().len();
                 bytes <= MAX_UNDO_BYTES
             };
             let keep = self.undo.iter().rev().take(MAX_UNDO).take_while(fits).count().max(1);
@@ -220,7 +236,9 @@ impl OpenTable {
     /// `last_write` is when the game was changed last.
     pub fn edit_script(&mut self, time: u64, last_write: Option<u64>, key: Key, text: &str) -> Result<(), Error> {
         let (last, version) = (self.last_edit(), self.version);
-        self.join = last.is_some() && self.script == last.map(|time| (key, time)) && last > last_write;
+        // What an agent has written and what the user has made of it are two steps.
+        let same = self.undo.last().is_some_and(|step| (step.from == Origin::Agent) == (self.from == Origin::Agent));
+        self.join = same && !self.single && self.script == last.map(|time| (key, time)) && last > last_write;
         let result = self.edit(time, |t| t.set_script(key, text));
         self.join = false;
         if self.version != version {
@@ -230,17 +248,37 @@ impl OpenTable {
     }
 
     pub fn last_edit(&self) -> Option<u64> {
-        self.undo.last().map(|(time, _)| *time)
+        self.undo.last().map(|step| step.time)
     }
 
     /// Entries that would be in the table after [`undo`](Self::undo).
     pub fn keys_after_undo(&self) -> Vec<Key> {
-        self.undo.last().map(|(_, table)| table.entries().iter().map(|e| e.key).collect()).unwrap_or_default()
+        self.undo.last().map(|step| step.before.entries().iter().map(|e| e.key).collect()).unwrap_or_default()
+    }
+
+    /// Entries that [`undo`](Self::undo) would bring back or make different.
+    pub fn changed_by_undo(&self) -> Vec<Key> {
+        let Some(step) = self.undo.last() else { return Vec::new() };
+        let same = |e: &Entry, now: &Entry| {
+            (&e.description, &e.kind, &e.address, &e.offsets)
+                == (&now.description, &now.kind, &now.address, &now.offsets)
+                && step.before.script_of(e) == self.table.script_of(now)
+        };
+        let now: HashMap<Key, &Entry> = self.table.entries().iter().map(|e| (e.key, e)).collect();
+        let changed = step.before.entries().iter().filter(|e| now.get(&e.key).is_none_or(|now| !same(e, now)));
+        changed.map(|e| e.key).collect()
+    }
+
+    /// Scripts whose text an agent has changed in the last edit, so they must not stay on with it when that is undone.
+    pub fn rewritten_by_agent(&self) -> Vec<Key> {
+        let Some(step) = self.undo.last().filter(|step| step.from == Origin::Agent) else { return Vec::new() };
+        let is_other = |key: &Key| self.table.script(*key).is_some_and(|now| step.before.script(*key) != Some(now));
+        self.changed_by_undo().into_iter().filter(is_other).collect()
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some((_, table)) = self.undo.pop() else { return false };
-        self.table = table;
+        let Some(step) = self.undo.pop() else { return false };
+        self.table = step.before;
         self.version += 1;
         true
     }

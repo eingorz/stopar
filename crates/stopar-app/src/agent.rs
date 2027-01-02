@@ -12,7 +12,7 @@ pub use change::AgentChange;
 pub use guided::{GuidedInfo, GuidedRound, KeysWork, PlayerKey, PlayerKeys};
 pub use talk::{Hears, MOST_WRITTEN, Said, Talk, Unread, Written};
 
-use crate::{Command, Config, Error, Key, LuaFailure, Origin, scan::Scan, worker::Message};
+use crate::{Command, Config, Error, Key, LuaFailure, Origin, places::Owner, scan::Scan, worker::Message};
 use change::Question;
 use server::Server;
 use std::{
@@ -76,6 +76,10 @@ fn may(command: &Command) -> May {
         | Command::AddAddresses { .. }
         | Command::AddGroup { .. }
         | Command::RenameEntry { .. }
+        // Only those of agents that the user has not touched, see `check_agent_edit`.
+        | Command::EditEntry { .. }
+        | Command::RemoveEntry { .. }
+        | Command::SetScript { .. }
         | Command::Script { .. }
         | Command::CheckScript { .. }
         | Command::AddScript { .. }
@@ -112,10 +116,7 @@ fn may(command: &Command) -> May {
         | Command::NewTable
         | Command::OpenTable { .. }
         | Command::SaveTable { .. }
-        | Command::EditEntry { .. }
         | Command::MoveEntry { .. }
-        | Command::RemoveEntry { .. }
-        | Command::SetScript { .. }
         | Command::ReplaceScript { .. }
         | Command::AddBestPath { replace: Some(_), .. }
         // Taking back also what the user did.
@@ -188,23 +189,42 @@ pub(crate) fn is_scan(command: &Command) -> bool {
     )
 }
 
-/// The same for Lua of an agent, which may also change what agents have added.
-pub(crate) fn changes_table(command: &Command) -> bool {
-    let changes = matches!(
-        command,
-        Command::EditEntry { .. }
-            | Command::MoveEntry { .. }
-            | Command::RemoveEntry { .. }
-            | Command::SetScript { .. }
-            | Command::ReplaceScript { .. }
-    );
-    changes || edits_table(command)
+/// The entry that the command changes in the table itself, or removes from it, with all that is in it.
+pub(crate) fn rewrites(command: &Command) -> Option<Key> {
+    match command {
+        Command::RenameEntry { key, .. }
+        | Command::EditEntry { key, .. }
+        | Command::MoveEntry { key, .. }
+        | Command::RemoveEntry { key }
+        | Command::SetScript { key, .. }
+        | Command::ReplaceScript { key, .. }
+        | Command::AddBestPath { replace: Some(key), .. } => Some(*key),
+        _ => None,
+    }
 }
 
+/// The entry that is the user's own from now on when they do this to it: what they have changed, frozen, turned on or
+/// allowed. What they turn off stays as it was.
+fn claims(command: &Command) -> Option<Key> {
+    match command {
+        Command::SetEntryValue { key, .. }
+        | Command::Freeze { key, on: true }
+        | Command::EnableScript { key }
+        | Command::AllowScript { key, .. } => Some(*key),
+        command => rewrites(command),
+    }
+}
+
+/// Whether the command changes the table, for an agent or its Lua.
 pub(crate) fn edits_table(command: &Command) -> bool {
     matches!(
         command,
         Command::AddEntry { .. }
+            | Command::EditEntry { .. }
+            | Command::MoveEntry { .. }
+            | Command::RemoveEntry { .. }
+            | Command::SetScript { .. }
+            | Command::ReplaceScript { .. }
             | Command::AddAddresses { .. }
             | Command::AddGroup { .. }
             | Command::RenameEntry { .. }
@@ -468,6 +488,9 @@ pub(crate) struct Agents {
     /// Entries of the table that agents have added, and those whose name is from an agent.
     entries: HashSet<Key>,
     names: HashSet<Key>,
+    /// Of the entries of agents, those that the user has changed, used or brought back since. They are theirs now, and
+    /// no agent changes them any more. Nothing of this is saved: in a table that was opened, everything is the user's.
+    claimed: HashSet<Key>,
     /// Until when there is no other question, because nobody has answered the last one.
     quiet: Option<Instant>,
     /// What came of the last change, also when nobody waited for it any more.
@@ -517,6 +540,7 @@ impl Agents {
             watches: Vec::new(),
             entries: HashSet::new(),
             names: HashSet::new(),
+            claimed: HashSet::new(),
             quiet: None,
             last_change: None,
             free: None,
@@ -533,6 +557,7 @@ impl Agents {
     }
 
     pub fn wrote(&mut self, origin: Origin, key: Key) {
+        self.claimed.remove(&key);
         if origin == Origin::Agent {
             self.entries.insert(key);
             self.names.insert(key);
@@ -550,6 +575,21 @@ impl Agents {
         }
     }
 
+    /// The user, or Lua that is not from an agent, does something to an entry.
+    pub fn claim(&mut self, command: &Command) {
+        self.claimed.extend(claims(command));
+    }
+
+    /// Undo of the user has brought these back or made them different.
+    pub fn claim_all(&mut self, keys: Vec<Key>) {
+        self.claimed.extend(keys);
+    }
+
+    /// Whether an agent has added the entry and the user has left it as it is.
+    pub fn owns(&self, key: Key) -> bool {
+        self.entries.contains(&key) && !self.claimed.contains(&key)
+    }
+
     pub fn is_author(&self, key: Key) -> bool {
         self.entries.contains(&key)
     }
@@ -558,6 +598,7 @@ impl Agents {
     pub fn forget_entries(&mut self) {
         self.entries.clear();
         self.names.clear();
+        self.claimed.clear();
     }
 
     pub fn connect(&mut self, queue: Sender<Message>) {
@@ -764,24 +805,66 @@ impl crate::Session {
         Ok(())
     }
 
-    /// Limits of what agents add to the table, and the entries they may rename.
+    /// Whether an agent, or its Lua, may change or remove the entry with all that is in it. Nobody is asked about
+    /// entries of the user: the answer is no.
+    pub(crate) fn check_rewrite(&self, key: Key) -> Result<(), Error> {
+        let refused = |why: &str| Err(Error::Agent(why.into()));
+        let inside = self.with_children(key);
+        if inside.is_empty() {
+            return Err(stopar_table::Error::NoEntry.into());
+        }
+        if !self.agents.entries.contains(&key) {
+            return refused(
+                "this entry belongs to the user, and you can change, rename or remove only those you have added",
+            );
+        }
+        if !self.agents.owns(key) {
+            return refused(
+                "this entry belongs to the user now, because they have changed, frozen or turned on what you had added. \
+                 Add another one, and ask them to delete this one if it is not needed",
+            );
+        }
+        if !inside.iter().all(|key| self.agents.owns(*key)) {
+            return refused("there is something of the user in this entry, so only they can change or remove it");
+        }
+        Ok(())
+    }
+
+    /// What an agent may change in the table, and how much it may add.
     pub(crate) fn check_agent_edit(&self, command: &Command) -> Result<(), Error> {
-        if let Command::RenameEntry { key, .. } = command {
-            let own = self.agents.entries.contains(key) && self.agents.names.contains(key);
-            let why = "this entry belongs to the user, and you can rename only those you have added";
-            return if own { Ok(()) } else { Err(Error::Agent(why.into())) };
+        if let Some(key) = rewrites(command) {
+            self.check_rewrite(key)?;
+            if let Command::RenameEntry { .. } = command {
+                return Ok(());
+            }
+            let inside = self.with_children(key);
+            if inside.iter().any(|key| self.scripts.is_on(Owner::Entry(*key))) {
+                return Err(Error::Agent("the script is on. Turn it off first with toggle_script".into()));
+            }
+            if self.target.as_ref().is_some_and(|t| inside.iter().any(|key| t.freezer.held(*key).is_some())) {
+                return Err(Error::Agent("the entry is frozen. Release it first with freeze and `on: false`".into()));
+            }
+            if let Command::SetScript { text, .. } = command {
+                return self.check_script_room(text.len(), Some(key));
+            }
+            return Ok(());
         }
         let entries = self.table.table.entries().iter().filter(|e| self.agents.entries.contains(&e.key));
         if entries.clone().count() >= MAX_ENTRIES {
-            let why = format!("agents can have {MAX_ENTRIES} entries in the table. Ask the user to delete some");
+            let why = format!("agents can have {MAX_ENTRIES} entries in the table. Remove some with remove_entry");
             return Err(Error::Agent(why));
         }
-        if let Command::AddScript { text, .. } = command {
-            let used: usize = entries.filter_map(|e| self.table.table.script(e.key)).map(|s| s.len()).sum();
-            if used + text.len() > MAX_SCRIPTS {
-                let why = "scripts of agents take too much room in the table. Ask the user to delete some";
-                return Err(Error::Agent(why.into()));
-            }
+        if let Command::AddScript { text, .. } = command { self.check_script_room(text.len(), None) } else { Ok(()) }
+    }
+
+    /// `instead` is the script whose text goes away for it.
+    fn check_script_room(&self, len: usize, instead: Option<Key>) -> Result<(), Error> {
+        let others = self.agents.entries.iter().filter(|key| Some(**key) != instead);
+        let used: usize = others.filter_map(|key| self.table.table.script(*key)).map(|s| s.len()).sum();
+        if used + len > MAX_SCRIPTS {
+            let why =
+                "scripts of agents take too much room in the table. Remove some with remove_entry, or ask the user to";
+            return Err(Error::Agent(why.into()));
         }
         Ok(())
     }
@@ -863,8 +946,7 @@ mod tests {
             Command::OpenTable { path: path.clone() },
             Command::SaveTable { path: Some(path), overwrite: true },
             Command::NewTable,
-            Command::RemoveEntry { key },
-            Command::SetScript { key, text },
+            Command::MoveEntry { key, parent: None },
             Command::Undo,
             Command::UndoAnyway,
             Command::UndoLast,

@@ -2482,3 +2482,238 @@ fn the_recipes_know_how_a_running_search_goes_on() {
     agent.call("cancel_job", json!({})).unwrap();
     agent.wait(id).unwrap().unwrap();
 }
+
+const SCRIPT: &str = "[ENABLE]\n//one\n[DISABLE]\n";
+
+impl User {
+    /// The entries as the user sees them, with the texts of scripts.
+    fn table(&self) -> Vec<(u32, Option<usize>, String, String, String)> {
+        let Ok(Reply::Table(table)) = self.ask(Command::TableInfo) else { panic!("no table") };
+        let text = |key| match self.ask(Command::Script { key }) {
+            Ok(Reply::Script(info)) => info.text,
+            _ => String::new(),
+        };
+        let one =
+            |e: &stopar_app::Entry| (e.key.number(), e.parent, e.description.clone(), e.address.clone(), text(e.key));
+        table.entries.iter().map(one).collect()
+    }
+
+    /// Nothing an agent can call changes or removes the entry, and the user is not even asked.
+    #[track_caller]
+    fn is_closed(&self, agent: &mut Agent, entry: u32) {
+        let before = self.table();
+        for (tool, args) in [
+            ("remove_entry", json!({"entry": entry})),
+            ("edit_entry", json!({"entry": entry, "text": "[ENABLE]\n//evil\n"})),
+            ("edit_entry", json!({"entry": entry, "address": "10"})),
+            ("edit_entry", json!({"entry": entry, "type": "float"})),
+            ("rename_entry", json!({"entry": entry, "description": "evil"})),
+        ] {
+            let e = agent.call(tool, args.clone()).unwrap_err();
+            assert!(e.contains("user"), "{tool} {args}: {e}");
+        }
+        assert_eq!(self.table(), before);
+        assert!(self.info().question.is_none());
+        let rows = agent.call("list_table", json!({})).unwrap();
+        let row = rows["rows"].as_array().unwrap().iter().find(|r| r["entry"] == entry).unwrap().clone();
+        assert!(row.get("yours").is_none(), "{row}");
+    }
+}
+
+fn add_script(agent: &mut Agent) -> u32 {
+    let added = agent.call("add_script", json!({"text": SCRIPT, "description": "Mine"})).unwrap();
+    added["entry"].as_u64().unwrap() as u32
+}
+
+fn add_value(agent: &mut Agent, addr: u64) -> u32 {
+    let args = json!({"address": format!("{addr:X}"), "type": "4 bytes", "description": "Mine"});
+    agent.call("add_address", args).unwrap()["entry"].as_u64().unwrap() as u32
+}
+
+#[test]
+fn an_agent_puts_its_own_entries_right_and_removes_them() {
+    let user = User::with_agents("own-entries");
+    let mut agent = user.agent();
+    let (cell, other) = (Cell::new(5), Cell::new(6));
+    let script = add_script(&mut agent);
+    let value = add_value(&mut agent, cell.addr());
+    let first = user.table();
+    let text = "[ENABLE]\n//two\n[DISABLE]\n";
+    let done = agent.call("edit_entry", json!({"entry": script, "text": text})).unwrap();
+    assert_eq!(done["done"], true);
+    let edited = user.table();
+    assert_eq!(edited[0].4, text);
+    // Nothing of what the user would have to allow comes along, and each change is a step of its own for undo.
+    let Ok(Reply::Script(info)) = user.ask(Command::Script { key: Key::from_number(script) }) else { panic!() };
+    assert!(!info.allowed && !info.on);
+    let args = json!({"entry": value, "address": format!("{:X}", other.addr()), "type": "2 bytes"});
+    assert_eq!(agent.call("edit_entry", args).unwrap()["value"], "6");
+    let rows = agent.call("list_table", json!({})).unwrap();
+    assert!(rows["rows"][1]["yours"] == true && rows["rows"][1]["kind"] == "2 bytes", "{rows}");
+    let moved = user.table();
+    agent.call("remove_entry", json!({"entry": script})).unwrap();
+    assert_eq!(user.table().len(), 1);
+    for before in [&moved, &edited, &first] {
+        user.ask(Command::UndoLast).unwrap();
+        assert_eq!(&user.table(), before);
+    }
+    // What the user has brought back is theirs.
+    user.is_closed(&mut agent, script);
+    // Wrong uses change nothing.
+    let mine = add_script(&mut agent);
+    for args in [
+        json!({"entry": mine}),
+        json!({"entry": mine, "text": ""}),
+        json!({"entry": mine, "text": "//a\u{202e}b"}),
+        json!({"entry": mine, "text": SCRIPT, "address": "10"}),
+        json!({"entry": mine, "address": "10"}),
+        json!({"entry": 999, "text": SCRIPT}),
+    ] {
+        assert!(agent.call("edit_entry", args.clone()).is_err(), "{args}");
+    }
+    assert!(agent.call("remove_entry", json!({"entry": 999})).is_err());
+    assert!(user.info().question.is_none(), "there is nothing to ask about");
+    // A frozen value would be let go of, and that is a change of the game.
+    let kept = add_value(&mut agent, cell.addr());
+    let id = agent.start("freeze", json!({"entry": kept, "on": true}));
+    user.answer(user.question(0).id, true).unwrap();
+    agent.wait(id).unwrap().unwrap();
+    for (tool, args) in
+        [("remove_entry", json!({"entry": kept})), ("edit_entry", json!({"entry": kept, "address": "10"}))]
+    {
+        assert!(agent.call(tool, args).unwrap_err().contains("Release it first"));
+    }
+}
+
+/// All ways on which an entry becomes the user's, or is theirs from the start.
+#[test]
+fn an_agent_never_changes_an_entry_of_the_user() {
+    let user = User::with_agents("entries-of-the-user");
+    let mut agent = user.agent();
+    let cell = Cell::new(5);
+    let int = ValueKind::Number(Kind::Bytes4);
+    let fields = move |description: &str| Fields {
+        description: description.into(),
+        address: format!("{:X}", cell.addr()),
+        offsets: vec![],
+        kind: int,
+    };
+    let in_group = |parent| Command::AddEntry { parent: Some(Key::from_number(parent)), fields: fields("Theirs") };
+    let group = |agent: &mut Agent| {
+        agent.call("add_group", json!({"description": "Mine"})).unwrap()["entry"].as_u64().unwrap() as u32
+    };
+
+    // Added by the user.
+    let of_user = user.number(cell.addr());
+    user.is_closed(&mut agent, of_user);
+    let add = Command::AddScript { parent: None, description: "Theirs".into(), text: SCRIPT.into() };
+    let Ok(Reply::Added(keys)) = user.ask(add) else { panic!() };
+    user.is_closed(&mut agent, keys[0].number());
+
+    // Changed by the user since, in each way there is, also when it is then as it was before.
+    let other = group(&mut agent);
+    type Ways = Vec<(bool, Box<dyn Fn(Key) -> Vec<Command>>)>;
+    let ways: Ways = vec![
+        (true, Box::new(|key| vec![Command::RenameEntry { key, description: "Mine".into() }])),
+        (true, Box::new(|key| vec![Command::SetScript { key, text: "//x".into() }])),
+        (true, Box::new(|key| vec![Command::ReplaceScript { key, old: SCRIPT.into(), text: "//x".into() }])),
+        (true, Box::new(|key| vec![Command::SetScript { key, text: "//x".into() }, Command::UndoLast])),
+        (true, Box::new(|key| vec![Command::AllowScript { key, text: SCRIPT.into(), remember: false }])),
+        (true, Box::new(move |key| vec![Command::MoveEntry { key, parent: Some(Key::from_number(other)) }])),
+        (true, Box::new(|key| vec![Command::RemoveEntry { key }, Command::UndoLast])),
+        (false, Box::new(|key| vec![Command::RenameEntry { key, description: "Ammo".into() }])),
+        (false, Box::new(move |key| vec![Command::EditEntry { key, fields: fields("Mine") }])),
+        (false, Box::new(|key| vec![Command::SetEntryValue { key, text: "5".into() }])),
+        (false, Box::new(|key| vec![Command::Freeze { key, on: true }])),
+        (false, Box::new(|key| vec![Command::Freeze { key, on: true }, Command::Freeze { key, on: false }])),
+    ];
+    for (is_script, commands) in ways {
+        let entry = if is_script { add_script(&mut agent) } else { add_value(&mut agent, cell.addr()) };
+        for command in commands(Key::from_number(entry)) {
+            user.ask(command).unwrap();
+        }
+        user.is_closed(&mut agent, entry);
+    }
+
+    // Something of the user inside of what an agent has added, also deeper, and also once it was moved there.
+    let outer = group(&mut agent);
+    let inner = agent
+        .call("add_address", json!({"address": "10", "type": "4 bytes", "description": "In", "group": outer}))
+        .unwrap()["entry"]
+        .as_u64()
+        .unwrap() as u32;
+    user.ask(in_group(inner)).unwrap();
+    for entry in [outer, inner] {
+        let before = user.table();
+        for (tool, args) in
+            [("remove_entry", json!({"entry": entry})), ("edit_entry", json!({"entry": entry, "address": "20"}))]
+        {
+            let e = agent.call(tool, args).unwrap_err();
+            assert!(e.contains("something of the user"), "{e}");
+        }
+        assert_eq!(user.table(), before);
+    }
+    let holder = group(&mut agent);
+    user.ask(Command::MoveEntry { key: Key::from_number(of_user), parent: Some(Key::from_number(holder)) }).unwrap();
+    assert!(agent.call("remove_entry", json!({"entry": holder})).unwrap_err().contains("something of the user"));
+
+    // The user undoes what an agent has made of its own entry.
+    let entry = add_script(&mut agent);
+    agent.call("edit_entry", json!({"entry": entry, "text": "//two"})).unwrap();
+    user.ask(Command::UndoLast).unwrap();
+    user.is_closed(&mut agent, entry);
+
+    // The number of an entry that is gone is used again for one of the user.
+    let gone = add_script(&mut agent);
+    agent.call("edit_entry", json!({"entry": gone, "text": "//two"})).unwrap();
+    user.ask(Command::UndoLast).unwrap();
+    user.ask(Command::UndoLast).unwrap();
+    let again = user.number(cell.addr());
+    assert_eq!(again, gone);
+    user.is_closed(&mut agent, again);
+
+    // Another agent, and one after the access was off: entries of agents are for all of them, those of the user for none.
+    let left = add_script(&mut agent);
+    let mut second = user.agent_named("Another agent");
+    user.is_closed(&mut second, again);
+    second.call("edit_entry", json!({"entry": left, "text": "//second"})).unwrap();
+    user.allow(false);
+    user.allow(true);
+    let mut third = user.agent_named("Test agent");
+    for entry in [of_user, entry, again] {
+        user.is_closed(&mut third, entry);
+    }
+    third.call("edit_entry", json!({"entry": left, "text": "//third"})).unwrap();
+
+    // Once the table was opened again, everything in it is the user's, whoever has added it.
+    let path = user.runtime.join("table.CT");
+    user.ask(Command::SaveTable { path: Some(path.clone()), overwrite: true }).unwrap();
+    third.call("edit_entry", json!({"entry": left, "text": "//fourth"})).unwrap();
+    user.ask(Command::OpenTable { path }).unwrap();
+    for (entry, ..) in user.table() {
+        user.is_closed(&mut third, entry);
+    }
+}
+
+#[test]
+fn many_changes_of_an_agent_leave_the_undo_of_the_user_alone() {
+    let user = User::with_agents("undo-of-the-user");
+    let mut agent = user.agent();
+    user.number(Cell::new(5).addr());
+    let before = user.table();
+    let entry = add_script(&mut agent);
+    for i in 0..150 {
+        agent.call("edit_entry", json!({"entry": entry, "text": format!("//{i}")})).unwrap();
+    }
+    let mut steps = 0;
+    while user.table() != before {
+        user.ask(Command::UndoLast).unwrap();
+        steps += 1;
+        if steps == 1 {
+            assert_eq!(user.table()[1].4, "//148");
+        }
+    }
+    assert!(steps <= 21, "{steps}");
+    user.ask(Command::UndoLast).unwrap();
+    assert!(user.table().is_empty(), "what the user did before");
+}

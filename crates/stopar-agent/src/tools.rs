@@ -142,6 +142,14 @@ tools! {
     "add_address" AddAddress(AddAddress) Shares "Adds an address or a pointer to the address table.";
     "add_group" AddGroup(AddGroup) Shares "Adds a group to the address table.";
     "rename_entry" RenameEntry(RenameEntry) Shares "Changes the description of an entry that you have added.";
+    "edit_entry" EditEntry(EditEntry) Shares
+        "Changes an entry that you have added: the text of a script with `text`, or where a value is with `address`, `offsets` \
+         and `type`. Put a script that does not work right here instead of adding a second one. It has to be off, and a \
+         value must not be frozen. The user is asked about the new text when it is turned on. What they have changed, \
+         frozen or turned on is theirs and cannot be changed.";
+    "remove_entry" RemoveEntry(EntryNumber) Shares
+        "Removes an entry that you have added, with what is in it, under the same conditions as edit_entry. Clean up what \
+         did not work. The user can bring it back with Ctrl Z.";
     "show_script" ShowScript(ShowScript) Reads "Text of a script from the table, up to 200 lines at once. For your script with Lua also what it has printed and its \
          errors.";
     "check_script" CheckScript(ScriptText) Reads
@@ -518,6 +526,26 @@ args! {
         entry: u32,
         description: String,
     }
+    struct EditEntry {
+        entry: u32,
+        /// The whole new text of a script.
+        #[serde(default)]
+        text: Option<String>,
+        /// Hexadecimal such as `7F3A10C0` or `game.exe+1A2B`. What you leave out stays as it is.
+        #[serde(default)]
+        address: Option<AddressText>,
+        /// Hexadecimal offsets of a pointer, the one applied first at the beginning. An empty list means no pointer.
+        #[serde(default)]
+        offsets: Option<Vec<String>>,
+        #[serde(rename = "type", default)]
+        value_type: Option<ValueType>,
+        /// Characters of a text or number of bytes, at most 256. Only together with `type`.
+        #[serde(default = "sixteen")]
+        length: u32,
+    }
+    struct EntryNumber {
+        entry: u32,
+    }
     struct ShowScript {
         entry: u32,
         /// The first line to show, from 1.
@@ -599,6 +627,13 @@ impl Tool {
             }
             Tool::AddGroup(a) => short(&a.description),
             Tool::RenameEntry(a) => short(&a.description),
+            Tool::EditEntry(a) => {
+                let offsets = a.offsets.as_deref().unwrap_or_default();
+                a.text.as_ref().is_none_or(|text| text.len() <= MAX_SCRIPT)
+                    && some(&a.address)
+                    && offsets.len() <= 32
+                    && offsets.iter().all(|o| o.len() <= 64)
+            }
             Tool::CheckScript(a) => a.text.len() <= MAX_SCRIPT,
             Tool::AddScript(a) => a.text.len() <= MAX_SCRIPT && short(&a.description),
             Tool::CreateScript(a) => short(&a.address) && short(&a.description),
@@ -620,6 +655,7 @@ impl Tool {
             | Tool::PointerPaths(_)
             | Tool::AddPointer(_)
             | Tool::ListTable(_)
+            | Tool::RemoveEntry(_)
             | Tool::ShowScript(_)
             | Tool::ToggleScript(_)
             | Tool::SetSpeed(_)

@@ -1608,3 +1608,64 @@ pub fn lua_errors_come_by_themselves(kind: Kind) -> Outcome {
     ensure!(shown["lua"]["output"][0]["times"].as_u64().is_some_and(|n| n > 20), "{shown}");
     runs(&p.rig)
 }
+
+/// A script that did not work is put right in its place. It has to be off for that, the user is asked about the new text,
+/// and what they have turned on themselves is theirs, also for Lua of the agent.
+pub fn puts_its_script_right(kind: Kind) -> Outcome {
+    let p = Player::start(kind, for_the_helper(kind), &[])?;
+    let before = code(&p.rig)?;
+    let site = p.addr("hook_site");
+    let text =
+        |byte: &str| format!("[ENABLE]\n0{site:X}:\n  db 8B 01 {byte}\n[DISABLE]\n0{site:X}:\n  db 8B 01 29 D0\n");
+    let (wrong, right) = (text("66 90"), text("90 90"));
+    let entry = p.add(&wrong)?;
+    let key = Key::from_number(entry.as_u64().ok_or("no entry")? as u32);
+    let (on, off) = (json!({"entry": entry, "on": true}), json!({"entry": entry, "on": false}));
+    p.agree("toggle_script", on.clone())?;
+    let edit = |text: &str| p.agent.call("edit_entry", json!({"entry": entry, "text": text}));
+    for refused in [edit(&right)?, p.agent.call("remove_entry", json!({"entry": entry}))?] {
+        ensure!(refused.as_ref().is_err_and(|e| e.contains("Turn it off first")), "{refused:?}");
+    }
+    p.agree("toggle_script", off.clone())?;
+    edit(&right)??;
+    // Agreeing to the first text was not about this one.
+    let whole = |c: &AgentChange| matches!(c, AgentChange::Script { text, on: true, .. } if *text == right);
+    p.change("toggle_script", on.clone(), true, whole)??;
+    ensure!(p.rig.mem.read_array::<4>(site)? == [0x8b, 0x01, 0x90, 0x90], "the old text was used");
+    // The user takes the change back while the script is on: the one from before is there, and off.
+    p.run(Command::UndoLast)?;
+    ensure!(!p.is_on(key) && site_is_original(&p.rig), "the script is still on");
+    let Reply::Script(info) = ask(&p.worker, Command::Script { key })? else { return Err("no script".into()) };
+    ensure!(info.text == wrong, "{}", info.text);
+    ensure!(edit(&right)?.is_err_and(|e| e.contains("belongs to the user now")), "the user has taken it back");
+
+    // Turned on by the user, and off again.
+    let entry = p.add(&right)?;
+    let key = Key::from_number(entry.as_u64().ok_or("no entry")? as u32);
+    p.run(Command::AllowScript { key, text: right.clone(), remember: false })?;
+    p.run(Command::EnableScript { key })?;
+    p.run(Command::DisableScript { key })?;
+    for tool in ["edit_entry", "remove_entry"] {
+        let args = if tool == "edit_entry" { json!({"entry": entry, "text": wrong}) } else { json!({"entry": entry}) };
+        let refused = p.agent.call(tool, args)?;
+        ensure!(refused.as_ref().is_err_and(|e| e.contains("belongs to the user now")), "{refused:?}");
+    }
+    // Lua of the agent does no more than the agent: neither to that one nor to one of the user.
+    p.add_entry("Theirs", format!("{:X}", p.addr("health_int")), None)?;
+    p.agent.get("add_address", json!({"address": "10", "type": "4 bytes", "description": "Own"}))?;
+    p.run(Command::RenameEntry { key, description: "Taken over".into() })?;
+    let lua = "local list = getAddressList()\nfor _, name in ipairs({'Taken over', 'Theirs', 'Own'}) do\n\
+               \x20 local r = list.getMemoryRecordByDescription(name)\n\
+               \x20 print(name, (pcall(function() r.Description = 'x' r.Description = name end)), \
+               (pcall(function() r.destroy() end)))\nend";
+    let table = p.table_rows()?.len();
+    let lua = p.add(&with_lua(lua, ""))?;
+    p.allow_lua(&lua)??;
+    let said = p.output(&lua)?;
+    for line in ["Taken over false false", "Theirs false false", "Own true true"] {
+        ensure!(said.contains(line), "{line}: {said}");
+    }
+    ensure!(p.table_rows()?.len() == table, "one is gone and one is new");
+    runs(&p.rig)?;
+    code_unchanged(&p.rig, &before)
+}

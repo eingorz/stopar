@@ -1223,7 +1223,7 @@ impl Session {
         }
         if origin == Origin::Lua {
             self.check_lua_of_agent(&command)?;
-            if self.lua.of_agent().is_some() && agent::changes_table(&command) {
+            if self.lua.of_agent().is_some() && agent::edits_table(&command) {
                 self.forget_lua_consent();
             }
             match self.effect_for(origin, &command) {
@@ -1233,6 +1233,13 @@ impl Session {
             }
         }
         (self.table.from, self.table.apart) = (origin, self.last_written() > self.table.last_edit());
+        // Each change of an agent can be undone alone. What it adds or names is one step as long as nothing else happens.
+        self.table.single = origin == Origin::Agent
+            && !matches!(command, Command::RenameEntry { .. })
+            && agent::rewrites(&command).is_some();
+        if origin == Origin::User || origin == Origin::Lua && self.lua.of_agent().is_none() {
+            self.agents.claim(&command);
+        }
         self.scan.by_agent = origin == Origin::Agent;
         if let (
             Origin::Lua,
@@ -1359,8 +1366,9 @@ impl Session {
             Command::UndoAnyway => self.undo(true).map(Reply::Undone),
             Command::UndoLast => {
                 if self.table.last_edit() > self.last_written() {
-                    let left = self.table.keys_after_undo();
-                    self.disable_all(|key| !left.contains(&key))?;
+                    let (left, rewritten) = (self.table.keys_after_undo(), self.table.rewritten_by_agent());
+                    self.disable_all(|key| !left.contains(&key) || rewritten.contains(&key))?;
+                    self.agents.claim_all(self.table.changed_by_undo());
                     self.table.undo();
                     self.release_missing();
                     return Ok(Reply::Undone(Undone::Edit));
@@ -1807,8 +1815,8 @@ impl Session {
                 scripts(&|key| inside.contains(&key))
             }
             Command::UndoLast if self.table.last_edit() > self.last_written() => {
-                let left = self.table.keys_after_undo();
-                scripts(&|key| !left.contains(&key))
+                let (left, rewritten) = (self.table.keys_after_undo(), self.table.rewritten_by_agent());
+                scripts(&|key| !left.contains(&key) || rewritten.contains(&key))
             }
             Command::Undo | Command::UndoAnyway | Command::UndoLast => last_is_code(),
             // Everything that was changed in the game before goes back.
@@ -2162,6 +2170,9 @@ impl Session {
         self.settle_for(origin)?;
         let by_lua = origin == Origin::Lua;
         if by_lua {
+            if self.lua.of_agent().is_none() {
+                self.agents.claim(command);
+            }
             self.check_lua_of_agent(command)?;
             if !self.lua_may(command) {
                 return Err(Error::UserOnly);
@@ -2404,6 +2415,15 @@ impl Session {
             }
             Ok(())
         };
+        // Also of its own script, the user may have changed the text since.
+        if let Some(key) = agent::rewrites(command) {
+            let alone = matches!(agent::touches(command), Touches::Entry(_));
+            let keys = if alone { vec![key] } else { self.with_children(key) };
+            if keys.iter().any(|key| self.agents.is_author(*key) && !self.agents.owns(*key)) {
+                let why = "this entry belongs to the user now, because they have changed, frozen or turned it on";
+                return Err(Error::Lua(why.into()));
+            }
+        }
         match agent::touches(command) {
             Touches::Nothing => Ok(()),
             Touches::Entry(key) => {
@@ -2576,6 +2596,7 @@ impl Session {
 
     /// Passes the wish of the user on to Lua, which is started for it. Returns the answer if Lua has no part in it.
     pub(crate) fn toggle_with_lua(&mut self, command: &Command, answer: Answer) -> Option<Answer> {
+        self.agents.claim(command);
         if let Some(own) = self.lua.of_agent()
             && let Command::EnableScript { key } | Command::DisableScript { key } | Command::Freeze { key, .. } =
                 command

@@ -49,7 +49,7 @@ const GOES_ON: &str = "The search goes on, with all it has narrowed down. If the
                        now, call search_with_player again with it as `value`; otherwise wait with wait_for_player. \
                        Neither begins anew. To look for something else, end it with cancel_job first.";
 const LUA_FAILED: &str = "Your Lua has failed while the player uses it, and the strip tells them so. Turn the script off, put it \
-                          right and turn it on again. The same error does not come a second time; show_script has all of \
+                          right with edit_entry and turn it on again. The same error does not come a second time; show_script has all of \
                           the output.";
 const NOT_BEGUN: &str = "The player has written something before this call, so nothing has begun or changed yet. React to \
                          it, then call search_with_player again if that is still what they want.";
@@ -199,6 +199,9 @@ fn describe(tool: &Tool) -> String {
         Tool::AddAddress(a) => format!("Adds {} to the table: {}", a.address, a.description),
         Tool::AddGroup(a) => format!("Adds group {} to the table", a.description),
         Tool::RenameEntry(a) => format!("Renames an entry to {}", a.description),
+        Tool::EditEntry(a) if a.text.is_some() => "Changes its script".into(),
+        Tool::EditEntry(_) => "Changes its entry".into(),
+        Tool::RemoveEntry(_) => "Removes its entry".into(),
         Tool::ShowScript(_) => "Reads a script".into(),
         Tool::CheckScript(_) => "Checks a script".into(),
         Tool::AddScript(a) => format!("Adds script {} to the table", a.description),
@@ -614,6 +617,8 @@ fn table(session: &mut Session, page: &ask::Page) -> Result<Value, Error> {
             "value": if is_script { Value::Null } else { value.clone() },
             "on": is_script.then_some(value),
             "frozen": v.frozen && !is_script,
+            // Those it may change and remove.
+            "yours": session.agents.owns(e.key),
             "not_kept": v.paused,
             "problem": problem.map(|p| untrusted(&p, MAX_TEXT)),
         }))
@@ -721,6 +726,50 @@ pub(super) fn lua_said(session: &Session, key: Key) -> Option<Value> {
         })
         .collect();
     Some(json!({ "runs": session.lua.of_agent() == Some(key), "output": output }))
+}
+
+/// Changes an entry of an agent. Whether it is one that the user has left alone is decided in the session.
+fn edit_entry(session: &mut Session, wish: ask::EditEntry) -> Result<Value, Error> {
+    let key = Key::from_number(wish.entry);
+    session.check_rewrite(key)?;
+    let others = wish.address.is_some() || wish.offsets.is_some() || wish.value_type.is_some();
+    let note = "The user can take it back with Ctrl Z.";
+    if let Some(text) = wish.text {
+        if others {
+            return Err(Error::Agent("a script has only a `text`, and no address or type".into()));
+        }
+        check_text(&text)?;
+        let (found, warning) = (session.lua_problems(&text), will_not_last(&text));
+        session.execute(Origin::Agent, Command::SetScript { key, text })?;
+        return Ok(object(json!({
+            "done": true, "entry": wish.entry, "problems": problems(&found), "will_not_last": warning, "note": note,
+        })));
+    }
+    if !others {
+        return Err(Error::Agent("say what to change: `text`, or `address`, `offsets` and `type`".into()));
+    }
+    let not_a_value =
+        || Error::Agent("only an entry with a value has an address and a type. A script needs `text`".into());
+    let (now, entry) = session.table.kind_of(key).ok_or_else(not_a_value)?;
+    let fields = Fields {
+        description: entry.description.clone(),
+        address: wish.address.map_or_else(|| entry.address.clone(), |address| address.trim().to_owned()),
+        // In a table, the last one is applied first.
+        offsets: wish.offsets.map_or_else(|| entry.offsets.clone(), |offsets| offsets.into_iter().rev().collect()),
+        kind: wish.value_type.map_or(now, |value_type| kind(value_type, length(wish.length))),
+    };
+    let parent = entry.parent.map(|at| session.table.table.entries()[at].key);
+    session.execute(Origin::Agent, Command::EditEntry { key, fields: fields.clone() })?;
+    let mut out = json!({ "done": true, "entry": wish.entry, "note": note });
+    match session.execute(Origin::Agent, Command::Evaluate { fields: fields.clone(), parent }) {
+        Ok(Reply::Evaluated(addr, value)) => {
+            out["address"] = hex(addr).into();
+            out["value"] = value.map_or(Value::Null, |v| shown(fields.kind, &v));
+        }
+        Ok(_) => {}
+        Err(e) => out["problem"] = untrusted(&e.to_string(), MAX_TEXT),
+    }
+    Ok(out)
 }
 
 pub(super) fn check_text(text: &str) -> Result<(), Error> {
@@ -1069,6 +1118,11 @@ impl Tools<'_> {
                 self.command(Command::RenameEntry { key: Key::from_number(wish.entry), description })?;
                 Ok(json!({ "done": true }))
             }
+            Tool::EditEntry(wish) => self.with(move |session| edit_entry(session, wish)),
+            Tool::RemoveEntry(wish) => self.with(move |session| {
+                session.execute(Origin::Agent, Command::RemoveEntry { key: Key::from_number(wish.entry) })?;
+                Ok(json!({ "done": true, "note": "The user can bring it back with Ctrl Z." }))
+            }),
             Tool::ShowScript(wish) => self.with(move |session| script(session, &wish)),
             Tool::CheckScript(wish) => self.with(move |session| {
                 let warning = will_not_last(&wish.text);
