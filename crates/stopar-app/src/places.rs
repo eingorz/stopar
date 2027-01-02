@@ -644,6 +644,10 @@ impl Lookup for Places {
     }
 
     fn prefix(&self, text: &str) -> Option<(usize, u64)> {
+        const PROGRAM: &str = "$process";
+        if text.get(..PROGRAM.len()).is_some_and(|head| head.eq_ignore_ascii_case(PROGRAM)) {
+            return self.program().map(|m| (PROGRAM.len(), m.base));
+        }
         let known = self.known.read().unwrap();
         let starts = |m: &&Module| text.get(..m.name.len()).is_some_and(|head| head.eq_ignore_ascii_case(&m.name));
         let named = known.iter().filter(|k| !k.name.is_empty() && starts(&&k.module) && self.is_there(k));
@@ -760,6 +764,12 @@ mod tests {
         }
         let most = 1 + begin.elapsed().as_secs() as usize / REFRESH.as_secs() as usize;
         assert!(reads() - before <= most, "{} times in {:?}", reads() - before, begin.elapsed());
+
+        // The program itself, in both ways to write it.
+        let program = places.program().unwrap().base;
+        for text in ["$process+10", "\"$process\"+10"] {
+            assert_eq!(resolve(&mut session, Origin::Agent, text), Some(program + 0x10), "{text}");
+        }
 
         let mut last = 0;
         for _ in 0..3 {
