@@ -155,6 +155,8 @@ pub enum InputError {
     NotANumber(String),
     NotWhole(Kind),
     OutOfRange(Kind),
+    /// A hexadecimal number for a type with a fraction.
+    HexForFraction(Kind),
     /// No numeric type can hold the value.
     NoPossibleType,
     BadBytes(String),
@@ -175,7 +177,14 @@ impl fmt::Display for InputError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             InputError::Empty => write!(f, "enter a value"),
+            // An address, as Stopar shows it.
+            InputError::NotANumber(text) if text.len() > 1 && text.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                write!(f, "\"{text}\" is not a number. Write a hexadecimal one as 0x{text}")
+            }
             InputError::NotANumber(text) => write!(f, "\"{text}\" is not a number"),
+            InputError::HexForFraction(kind) => {
+                write!(f, "{kind} has no hexadecimal numbers, take a type for whole numbers such as 4 Bytes")
+            }
             InputError::NotWhole(kind) => write!(f, "{kind} holds whole numbers only, try Float or Double"),
             InputError::OutOfRange(kind) => write!(f, "{kind} cannot hold such a value, try a larger type"),
             InputError::NoPossibleType => write!(f, "no value type can hold such a value"),
@@ -200,6 +209,8 @@ pub(crate) struct Number {
     pub int: Option<i128>,
     pub float: f64,
     pub decimals: i32,
+    /// Written with `0x`, like an address. It then means exactly these bits of a whole number.
+    pub hex: bool,
 }
 
 impl Number {
@@ -221,7 +232,7 @@ impl Number {
             }
             let value = i128::from_str_radix(hex, 16).map_err(|_| bad())?;
             let value = if negative { -value } else { value };
-            return Ok(Self { int: Some(value), float: value as f64, decimals: 0 });
+            return Ok(Self { int: Some(value), float: value as f64, decimals: 0, hex: true });
         }
         let (mantissa, exponent) = match digits.find(['e', 'E']) {
             Some(at) => (&digits[..at], digits[at + 1..].parse::<i32>().map_err(|_| bad())?),
@@ -244,7 +255,7 @@ impl Number {
             (float.fract() == 0.0 && float.abs() < 1e18).then_some(float as i128)
         };
         let decimals = (fraction.len() as i32).saturating_sub(exponent).max(0);
-        Ok(Self { int, float, decimals })
+        Ok(Self { int, float, decimals, hex: false })
     }
 
     pub fn negated(self) -> Self {

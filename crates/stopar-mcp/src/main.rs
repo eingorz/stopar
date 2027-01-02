@@ -56,11 +56,13 @@ Of a few results, some are copies for the screen. Freeze one, let the player use
 `scan_results`. Those that stay one step below yours follow it, and yours is the real one. If one goes down by as much as \
 was used, yours is a copy: release it and try the next. Keep the right one with `add_address`.\n\
 **Then the script:** release the value, `find_access` with `writes` while they use it, `create_script` at that \
-instruction, change a copy of the text (leave out the `sub`, multiply the `add`), `check_script`, `add_script`, \
-`toggle_script`. Find the place with `aobscanmodule`, never with a fixed address, and put the original bytes back in \
+instruction, change the text (leave out the `sub`, multiply the `add`), `check_script`, `edit_entry` to put it in (or \
+`add_script` for one of your own), `toggle_script`. Find the place with `aobscanmodule`, never with a fixed address, and put the original bytes back in \
 [DISABLE]. For keys, timers and several values at once, put Lua between {$lua} and {$asm}; each time, Stopar shows all of it \
 and asks. They try it in the game, then save the table with Ctrl S. If they only want to freeze, do that and offer the \
-script once.\n\
+script once. One that fails is turned off and put right in its place with `edit_entry`; `remove_entry` takes away what \
+nobody needs. `lua_failed` in any answer is an error of your Lua: put it right first. Lua writes values with \
+`writeInteger` and the like, not with `autoAssemble`.\n\
 Tools that change the game ask the user and wait up to two minutes. Change only what you have told them before. Values \
 can be allowed above the game; scripts, bytes, code and the speed only in the window of Stopar, so say that they have to \
 go there. When they refuse, do not ask for the same again. Under \"Agents\" there they can let you change and freeze \
@@ -231,6 +233,10 @@ mod tests {
         ];
         assert!(way.map(at).is_sorted(), "the way to a script that lasts");
         at("{$lua}");
+        // What went wrong before: a second script next to a broken one, errors nobody read, and assembly for a value.
+        for text in ["`edit_entry`", "`remove_entry`", "`lua_failed`", "`writeInteger`"] {
+            at(text);
+        }
         assert!(INSTRUCTIONS.len() < 4096, "Claude Code cuts the rest: {}", INSTRUCTIONS.len());
         let tools = Tool::definitions();
         let tool = |name: &str| tools.iter().find(|t| t.name == name).unwrap().description;

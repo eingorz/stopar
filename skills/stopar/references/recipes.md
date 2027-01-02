@@ -66,6 +66,19 @@ Where there is a number on the screen, ask for it first and give it as `value`, 
   twice, then `compare_snapshots`. They tell you in the chat when to take each. At most six snapshots at once; delete
   them with `remove_snapshot`.
 
+## Who points to this address
+
+To find the object or the list that holds something, look for its address as a number:
+
+- `first_scan` with `exact`, the address as `value` with `0x` in front, such as `0x1EB46FB4`, and the `type` by `bits` in
+  `status`: `4 bytes` for 32, `8 bytes` for 64. Hexadecimal numbers are for whole-number types only, and one that is too
+  large for the type is an error.
+- Pointers mostly lead to the start of an object, not to the value in it. `object` of `find_access` has that address.
+  Otherwise use `between`, from some hundred bytes below the value up to it.
+- A scan replaces the results. If you still need them, use `find_pattern` without `module` instead, with the bytes of the
+  address from the last to the first: `B4 6F B4 1E` for the one above, and zeros up to eight bytes in a 64-bit game.
+- A result in a `module` stays the same after a restart. For a whole path, use `find_pointers`, see [lasting.md](lasting.md).
+
 ## Nothing was found
 
 Try one thing at a time, and say what you try.

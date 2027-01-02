@@ -277,7 +277,7 @@ impl Main {
             ..Config::default()
         };
         let mut input = |placeholder: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let (value, upto) = (input("Value to find"), input("and"));
+        let (value, upto) = (input("Value, or 0x1F4"), input("and"));
         let filter = input("Filter by address, value or module");
         let subscriptions = vec![
             cx.observe_window_activation(window, |this, window, cx| {

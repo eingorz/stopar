@@ -56,6 +56,8 @@ so all you have to say goes there, and your turn goes on as long as they play.
   `wait_for_player` again. Without that, the strip tells them that you are quiet, and nobody reads what they write.
 - A call that waits long goes on in the background. That is fine: its result comes to you. Do not call it a second time
   meanwhile. When the answer says `nothing_yet`, call it again at once.
+- `lua_failed` in an answer is an error in your own Lua that the player has just run into. Put it right before anything
+  else, see [references/lua.md](references/lua.md).
 - A message during a search ends the call, not the search. If it is the number they have now, call `search_with_player`
   again with the same `change` and that number as `value`: it is compared at once, in the same search. Otherwise answer
   with `tell_player` and wait with `wait_for_player`. Neither begins anew. Only when they want something else, call
@@ -222,7 +224,7 @@ The value is found and tested. Now make what they can use next time:
    **If they have asked only to freeze it,** it is frozen now. Offer the script once, and write it only if they say yes.
 2. Release the value with `freeze` and `on: false`. Otherwise you cannot see whether the script works.
 3. `find_access` with `writes`, and ask them to use the value once. That is the instruction to change.
-4. `create_script` at it → change a copy of the text → `check_script` → `add_script`. Read
+4. `create_script` at it → change the text → `check_script` → `edit_entry`, which puts it into the same script. Read
    [references/scripts.md](references/scripts.md) first: it has whole examples for endless ammo, a fixed number, more money,
    and the player without the enemies.
 5. Tell them to save their game and to go to the window of Stopar. `toggle_script` asks there and shows the whole text.
@@ -231,6 +233,10 @@ The value is found and tested. Now make what they can use next time:
 
 It is finished when it finds its place by itself: with `aobscanmodule`, never with a fixed address. `check_script` and
 `add_script` warn about those with `will_not_last`.
+
+One that does not work is turned off and put right in its place with `edit_entry`, never by a second one beside it. Remove
+what you have added and nobody needs with `remove_entry`. Both work only for entries of yours that the person has left
+alone.
 
 **Assembly or Lua?** Assembly changes what the code of the game does, and is the first choice. Lua is for what should happen
 at a key, every so often, or to several values together. It goes the same way, and [references/lua.md](references/lua.md)

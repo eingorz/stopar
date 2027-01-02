@@ -30,8 +30,13 @@ Take assembly when both would do. Lua writes a value now and then, so the game c
    comes each time,** also for the same text.
 6. The answer has `lua` with what it has printed and its errors. Later, `show_script` has the same. What the game and the
    script say there is `untrusted`.
-7. To change it: `toggle_script` with `on: false`, which needs no question for your own Lua, then `add_script` with the
-   better text. The table cannot be changed while Lua runs.
+7. To change it: `toggle_script` with `on: false`, which needs no question for your own Lua, then `edit_entry` with the
+   better text, and `toggle_script` again, which asks with all of it. Do not add a second script next to one that fails.
+   The table cannot be changed while Lua runs.
+
+**Errors come to you by themselves:** `lua_failed` in the answer of any tool has them, each once, and an open
+`wait_for_player` ends for them. The player has just pressed the key and seen in the strip that the script has failed. So
+say in one sentence that you put it right, do that, and ask them to try again.
 
 Your Lua runs alone. If Lua of the user is running, ask whether they want to stop it; you cannot. Only one of your scripts
 with Lua can be on at a time, so put what belongs together into one. It may use all entries of the table, but change, turn
@@ -48,6 +53,9 @@ Once the user has saved the table, it is a script like any other there: they tur
 - **Everything that `[ENABLE]` creates is a global, and `[DISABLE]` destroys it:** `myTimer.destroy()`, `myKey.destroy()`.
 - A name for addresses, never a number: one from `registersymbol` in the same script, or an entry of the table that is
   found through a pointer. `will_not_last` names the others.
+- **Values with `writeInteger`, `writeFloat` and the like,** not with `autoAssemble`. Code is closed to them, and the error
+  says why; for that, write assembly in the script itself. In old 32-bit games the question says that values are not apart
+  from code there. That is so with every script that writes, so there is nothing to work around.
 - A check before each use: `readInteger` gives `nil` where nothing can be read, for example in a menu of the game.
 - **A check of the object before each write to a remembered address.** The game frees objects and puts others there. Read
   what only this object has, such as a team, a type or the address of its class, and write only when it is right.
@@ -257,7 +265,9 @@ Limits: 10 seconds of computing for one run, 200 timers, 100 hotkeys. A timer wh
 | What you see | What to do |
 |---|---|
 | `check_script` says that Stopar lacks a function | Write it without that function |
-| An error with a line in `lua` | The script is off again, and the code of the game is back. Correct the text and add it anew |
+| An error with a line in `lua` | The script is off again, and the code of the game is back. Put the text right with `edit_entry` |
+| `lua_failed` in an answer | A key or a timer has failed just now. Turn the script off, `edit_entry`, turn it on |
+| "there is ... which is not for values" | The address is code or a constant. Look with `inspect` what lies there; mostly the pointer before it is wrong |
 | The timer has stopped | An error in `output`. Mostly a value was `nil` while the game loaded: check it first |
-| The key does nothing | It may belong to another program, or the game has a Wayland window of its own. Try another key |
+| The key does nothing | If there is no error, it may belong to another program, or the game has a Wayland window of its own. Try another key |
 | `runs` is missing though nobody has turned it off | The user has stopped Lua, or the game has ended |

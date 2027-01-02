@@ -21,10 +21,12 @@ For keys, timers and several values at once, see [lua.md](lua.md).
    `disassemble` with `before: 10` shows what computes the value.
 3. `create_script` at that instruction. It makes a script with everything around your change: a pattern that finds the code
    again, memory, the jump there and back, and the original bytes for `[DISABLE]`. So far, it changes nothing in the game.
-4. Change a copy of its text. What the instructions did is between `mem:` and `jmp return`; a line such as
+   It is an entry of the table already, which you go on with.
+4. Change its text. What the instructions did is between `mem:` and `jmp return`; a line such as
    `db 29 D0 // sub eax, edx` is the instruction behind the `//`. Leave out or change only what you mean, and keep the rest.
-5. `check_script` until it has no mistakes and no `will_not_last`.
-6. `stop_watch`, then `add_script` with a name that the person understands, such as "Endless ammo".
+5. `check_script` with the new text until it has no mistakes and no `will_not_last`.
+6. `stop_watch`, then `edit_entry` with the new text. Give it a name that the person understands, such as "Endless ammo",
+   with `create_script` or `rename_entry`. `add_script` is for a script that you begin yourself.
 7. Tell the player what will come: they save the game, then `toggle_script` asks in the window of Stopar, where they see
    the whole text. It cannot be allowed above the game.
 8. They try it in the game. Ask with `wait_for_player` what they see, and look at the value yourself.
@@ -42,7 +44,9 @@ For keys, timers and several values at once, see [lua.md](lua.md).
   write its name. An address such as `7F3A10C0` is another one after a restart, `game.exe+1A2B` after an update. A script
   that does not find its place by itself is not finished.
 - The pattern has to be at exactly one place. Make it longer if there are more. Write `??` for bytes that are addresses,
-  because those change; `create_script` does both for you. Never begin with a pattern of only a few bytes.
+  because those change; `create_script` does both for you. Never begin with a pattern of only a few bytes. `find_pattern`
+  with the pattern and the name of the library counts the places without touching the scan; never read the files of the game
+  for that.
 - `registersymbol(name)` for what `[DISABLE]` needs, because it does not search again.
 - A jump takes 5 bytes. Replace whole instructions: when they have 6 bytes, `jmp mem` and `nop 1`.
 - Numbers are hexadecimal. Write `#99` or `(int)99` for ninety-nine and `(float)1.5` for a fraction.
@@ -289,14 +293,16 @@ good for the player anyway, such as endless ammo for everybody, say so and let t
 | What you see | What to do |
 |---|---|
 | The pattern was not found | Another script may have changed this code. Turn it off, and take the pattern from `create_script` again |
-| It is in more places | Make it longer, with the instructions behind it or before it |
+| It is in more places | Make it longer, with the instructions behind it or before it, until `find_pattern` counts one |
 | The question was refused | Do not ask again. Ask what they would like instead |
 | The script is on, and the value still changes | Other code writes it too: `find_access` once more while the script is on |
 | The game crashes | The person starts it again, and the code is the original one. Look for a register or the stack that you have not left as it was |
 | It works, but for enemies too | See above |
 
-An entry cannot be changed by you once it is there. Add the better script under the same name with a number, and tell the
-person which one to delete.
+**Put it right in its place:** turn it off with `toggle_script`, then `edit_entry` with the whole new text. Turning it on
+asks again and shows all of it. `remove_entry` takes away what did not work, so that the person is not left with two
+scripts of which one is broken. Both are only for entries with `yours` in `list_table`. What the person has changed, frozen
+or turned on themselves is theirs, without a question: then add another script and tell them which one to delete.
 
 All examples change a value only through the register that holds the object at that moment, so it is always the right one.
 **An address that a script remembers for later is not,** because the game frees objects: whoever writes there has to look

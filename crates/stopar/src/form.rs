@@ -212,6 +212,9 @@ mod tests {
         assert_eq!(compare, Compare::Between("1".into(), "2".into()));
         assert_eq!((selection.writable, selection.executable), (Rule::Any, Rule::Any));
         assert_eq!(scan(true, How::Between, "Float", "1", " ", &settings).unwrap_err(), InputError::Empty);
+        // An address goes to the scan as it is typed.
+        let command = scan(true, How::Exact, "4 Bytes", "0x1EB46FB4", "", &settings).unwrap();
+        assert!(matches!(command, Command::FirstScan { compare: Compare::Exact(v), .. } if v == "0x1EB46FB4"));
         assert!(scan(false, How::Changed, "Float", "", "", &settings).is_ok());
         assert!(NUMBERS.iter().filter(|n| **n != "All").all(|n| kind(n).is_some()));
         assert!(!How::all(true, Mode::Value).contains(&How::Changed));

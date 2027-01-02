@@ -124,7 +124,7 @@ pub(crate) fn prepare(
             for kind in kinds {
                 tests.push(match number(*kind, compare, float_match) {
                     Ok(test) => Some(test),
-                    Err(InputError::NotWhole(_) | InputError::OutOfRange(_)) => None,
+                    Err(InputError::NotWhole(_) | InputError::OutOfRange(_) | InputError::HexForFraction(_)) => None,
                     Err(e) => return Err(e),
                 });
             }
@@ -136,7 +136,30 @@ pub(crate) fn prepare(
     }
 }
 
+/// A hexadecimal number, for example an address, stands for bytes as they are in memory. So it is for whole numbers only,
+/// and one that the type cannot hold is a mistake in every comparison, also where a decimal one would just be a limit
+/// beyond all values.
+fn check_hex(kind: Kind, compare: &Compare) -> Result<(), InputError> {
+    let operands: &[&String] = match compare {
+        Compare::Exact(v) | Compare::Bigger(v) | Compare::Smaller(v) => &[v],
+        Compare::IncreasedBy(v) | Compare::DecreasedBy(v) => &[v],
+        Compare::Between(a, b) => &[a, b],
+        _ => &[],
+    };
+    for text in operands {
+        let number = Number::parse(text)?;
+        if number.hex && kind.is_float() {
+            return Err(InputError::HexForFraction(kind));
+        }
+        if number.hex {
+            kind.encode(text)?;
+        }
+    }
+    Ok(())
+}
+
 fn number(kind: Kind, compare: &Compare, float_match: FloatMatch) -> Result<Test, InputError> {
+    check_hex(kind, compare)?;
     let delta = |by: Number| match kind {
         Kind::Float => float_delta::<f32>(kind, by, float_match),
         Kind::Double => float_delta::<f64>(kind, by, float_match),
@@ -560,6 +583,43 @@ mod tests {
         assert!(!i16s(Compare::Bigger("5".into()), -1), "shown as -1");
         assert!(i16s(Compare::Bigger("40000".into()), -1), "65535 once the user thinks unsigned");
         assert!(i16s(Compare::Between("7.5".into(), "-3".into()), 7) && !i16s(Compare::Smaller("2.5".into()), 3));
+    }
+
+    #[test]
+    fn hexadecimal_numbers_are_for_whole_types_and_never_cut() {
+        let int = |compare, v: u32| matches(Kind::Bytes4, compare, FloatMatch::Rounded, &v.to_le_bytes());
+        // An address, also one that is negative as a signed number.
+        for (typed, v) in [("0x1EB46FB4", 0x1eb4_6fb4), ("0X1eb46fb4", 0x1eb4_6fb4), (" 0xF7390020 ", 0xf739_0020)] {
+            assert!(int(exact(typed), v) && !int(exact(typed), v + 1), "{typed}");
+        }
+        assert!(int(exact("-0x1"), u32::MAX));
+        let wide = |v: u64| matches(Kind::Bytes8, exact("0x7F668C0025B0"), FloatMatch::Rounded, &v.to_le_bytes());
+        assert!(wide(0x7f66_8c00_25b0) && !wide(0x8c00_25b0));
+        let between = Compare::Between("0xF7000000".into(), "0xF7FFFFFF".into());
+        assert!(int(between.clone(), 0xf739_0020) && !int(between, 0x1eb4_6fb4));
+        let text = |v: &str| v.to_owned();
+        let too_large = text("0x1F7390020");
+        for compare in [
+            exact(&too_large),
+            Compare::Bigger(too_large.clone()),
+            Compare::Smaller(too_large.clone()),
+            Compare::Between(text("0x0"), too_large.clone()),
+            Compare::IncreasedBy(too_large.clone()),
+            Compare::DecreasedBy(too_large),
+        ] {
+            let error = number(Kind::Bytes4, &compare, FloatMatch::Rounded).unwrap_err();
+            assert_eq!(error, InputError::OutOfRange(Kind::Bytes4), "{compare:?}");
+        }
+        for kind in [Kind::Float, Kind::Double] {
+            let error = number(kind, &exact("0x10"), FloatMatch::Rounded).unwrap_err();
+            assert_eq!(error, InputError::HexForFraction(kind));
+        }
+        // All types means all that can hold these bytes.
+        let tests = prepare(&ValueType::All, &Kind::ALL, &exact("0x1F7390020"), FloatMatch::Rounded, true).unwrap();
+        let held: Vec<Kind> = Kind::ALL.into_iter().zip(tests).filter_map(|(k, t)| t.map(|_| k)).collect();
+        assert_eq!(held, [Kind::Bytes8]);
+        let hint = Number::parse("1EB46FB4").unwrap_err().to_string();
+        assert!(hint.ends_with("0x1EB46FB4"), "{hint}");
     }
 
     #[test]

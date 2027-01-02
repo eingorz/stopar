@@ -23,6 +23,8 @@
 - An agent can change and remove what it has added to the table, until you change, freeze or turn it on. `Ctrl Z` takes each
   of that back
 - An agent can count the places of a pattern of bytes in a library, without changing the scan
+- Scans take hexadecimal numbers such as `0x1EB46FB4`, for example to find what points to an address. Too large ones are an
+  error
 - When Lua of an agent fails, the agent hears of it at once, and the strip above the game says so too
 
 ## 0.1.0

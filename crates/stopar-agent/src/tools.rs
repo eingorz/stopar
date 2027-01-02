@@ -164,7 +164,7 @@ tools! {
     "create_script" CreateScript(CreateScript) Shares
         "Adds a script that replaces the instruction at the address by a jump to its copy, as a start for changes. It \
          stays off, and finds its place again after a restart. The address is that of an instruction, for example from \
-         find_access. Change a copy of the text, then check_script, add_script and toggle_script.";
+         find_access. Change the text, then check_script, edit_entry and toggle_script.";
 
     "set_value" SetValue(SetValue) Asks "Writes a value once, at an entry of the table or at an address. The user is asked first, unless `status` says that you may do it by yourself.";
     "freeze" Freeze(Freeze) Asks
@@ -334,7 +334,8 @@ args! {
         #[serde(rename = "type")]
         value_type: ScanType,
         compare: FirstCompare,
-        /// A number as the game shows it, a text, or bytes such as `48 8B ?? 10`. Not for `unknown`.
+        /// A number as the game shows it, a hexadecimal one with `0x`, a text, or bytes such as `48 8B ?? 10`. Not for
+        /// `unknown`.
         #[serde(default, deserialize_with = "typed_or_none")]
         value: Option<String>,
         /// The upper end for `between`.

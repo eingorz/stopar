@@ -2781,3 +2781,39 @@ fn a_pattern_is_found_without_touching_the_scan() {
     }
     assert_eq!(kept(&mut agent), results);
 }
+
+/// Who points to an address: the scan takes it as agents and the window show it.
+#[test]
+fn a_scan_takes_an_address() {
+    let user = User::with_agents("hexadecimal");
+    let mut agent = user.agent();
+    let cell = Cell::new(5);
+    let pointer: &'static [u64; 2] = Box::leak(Box::new([cell.addr(), 0]));
+    let address = format!("0x{:X}", cell.addr());
+    let scan = |value: &str, kind: &str| json!({"type": kind, "compare": "exact", "value": value});
+    let found = agent.call("first_scan", scan(&address, "8 bytes")).unwrap();
+    assert!(found["results"].as_u64().unwrap() >= 1, "{found}");
+    let is_there = |agent: &mut Agent| {
+        let all = agent.call("scan_results", json!({"limit": 100})).unwrap();
+        let at = format!("{:X}", pointer.as_ptr() as u64);
+        all["rows"].as_array().unwrap().iter().any(|row| row["address"] == at.as_str())
+    };
+    assert!(is_there(&mut agent));
+    assert!(agent.call("next_scan", json!({"compare": "exact", "value": address})).is_ok() && is_there(&mut agent));
+    // What is wrong is said, and the results stay.
+    for (args, why) in [
+        (scan(&address, "4 bytes"), "cannot hold such a value"),
+        (scan(&address, "float"), "no hexadecimal numbers"),
+        (scan(&address[2..], "8 bytes"), "0x"),
+    ] {
+        let e = agent.call("first_scan", args.clone()).unwrap_err();
+        assert!(e.contains(why), "{args}: {e}");
+    }
+    assert!(is_there(&mut agent));
+    // The other way from the recipes, which leaves the results alone: the bytes from the last to the first.
+    let bytes: Vec<String> = cell.addr().to_le_bytes().iter().map(|b| format!("{b:02X}")).collect();
+    let found = agent.call("find_pattern", json!({"pattern": bytes.join(" ")})).unwrap();
+    assert!(found["count"].as_u64().unwrap() >= 1, "{found}");
+    assert!(is_there(&mut agent));
+    assert_eq!(pointer[0], cell.addr());
+}
