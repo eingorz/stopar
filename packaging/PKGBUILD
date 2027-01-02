@@ -9,9 +9,13 @@ license=('MIT' 'OFL-1.1' 'ISC')
 depends=('gcc-libs' 'glibc' 'hicolor-icon-theme' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11'
          'polkit' 'vulkan-icd-loader')
 makedepends=('cargo' 'fontconfig' 'git' 'pkgconf' 'python')
-optdepends=('wayland: native window on Wayland'
+optdepends=('alsa-utils: sounds of a search without PipeWire and PulseAudio'
+            'libpulse: sounds of a search with PulseAudio'
+            'pipewire-audio: sounds of a search with PipeWire'
+            'wayland: native window on Wayland'
             'xdg-desktop-portal: file dialogs'
-            'xdg-utils: opening web pages that Lua scripts ask for')
+            'xdg-utils: opening web pages that Lua scripts ask for'
+            'xorg-xwayland: keys and the strip above a game on Wayland')
 provides=('stopar')
 conflicts=('stopar')
 # The C code of Lua cannot be linked when built with LTO.

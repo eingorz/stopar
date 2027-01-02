@@ -201,6 +201,17 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// The plugin is updated only when its version changes, and its skill describes the tools of this one.
+    #[test]
+    fn the_plugin_has_the_version_of_the_program() {
+        let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+        let plugin = read(include_str!("../../../skills/stopar/.claude-plugin/plugin.json"));
+        assert_eq!(plugin["version"], env!("CARGO_PKG_VERSION"));
+        // Two places could differ, and only that of the plugin would count.
+        let marketplace = read(include_str!("../../../.claude-plugin/marketplace.json"));
+        assert!(marketplace["plugins"][0].get("version").is_none());
+    }
+
     /// An agent without the skill knows only this. The number comes first, and a script is the end.
     #[test]
     fn instructions_lead_to_the_search_with_the_player() {

@@ -43,6 +43,7 @@ jobs:
           mkdir target/try
           tar --extract --gzip --file target/dist/stopar-*.tar.gz --directory target/try --strip-components=1
           target/try/stopar --version
+          target/try/stopar-mcp --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive

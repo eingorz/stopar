@@ -6978,7 +6978,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stopar"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cosmic-text",
  "futures",
@@ -6993,7 +6993,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "schemars",
@@ -7004,7 +7004,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "memchr",
@@ -7024,7 +7024,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-asm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "iced-x86",
  "stopar-testprogs",
@@ -7032,7 +7032,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "lz4_flex",
@@ -7043,7 +7043,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-helper"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libtest-mimic",
@@ -7060,14 +7060,14 @@ dependencies = [
 
 [[package]]
 name = "stopar-inject"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "stopar-lua"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "landlock",
  "libc",
@@ -7080,7 +7080,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rmcp",
  "serde_json",
@@ -7092,7 +7092,7 @@ dependencies = [
 
 [[package]]
 name = "stopar-table"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "libtest-mimic",
@@ -7103,14 +7103,14 @@ dependencies = [
 
 [[package]]
 name = "stopar-target"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "stopar-testprogs"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "str_indices"

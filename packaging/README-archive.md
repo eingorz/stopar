@@ -9,6 +9,8 @@ For AI agents, add `stopar-mcp` to your MCP client, for example `claude mcp add 
 "Agents" in the window. `skills/stopar` is a skill that tells agents how to work with it. With this folder on your `PATH`,
 `claude plugin install stopar --marketplace "$PWD"` adds both to Claude Code.
 
+The keys of the player and the strip above the game need X11 or XWayland. Sounds need `pw-play`, `paplay` or `aplay`.
+
 You need x86-64 Linux with glibc 2.39 or newer (Ubuntu 24.04), a graphics card with Vulkan, and the
 libraries `libxcb`, `libxkbcommon` and `libxkbcommon-x11`.
 

@@ -6,7 +6,7 @@ Stopar finds values such as health in the memory of a single-player game, change
 finds the code that writes them. It is a native Linux program in Rust, made for Proton from the start.
 
 > [!NOTE]
-> This is an early version, 0.1.0.
+> This is an early version, 0.2.0.
 
 ![The main window: scan, results, address table and details of one address](docs/screens/01-main.png)
 
@@ -80,8 +80,8 @@ sees only this game.
 
 Before you go to the game, allow the tools of Stopar once in Claude Code: under `/permissions`, add the rule
 `mcp__plugin_stopar_stopar__*` (`mcp__stopar__*` for a server added by hand). It allows all tools of Stopar, while "don't
-ask again" in a prompt covers only what it names. Otherwise Claude waits for you in the terminal. Stopar itself still asks about changes, unless you have chosen otherwise under
-"Agents".
+ask again" in a prompt covers only what it names. Otherwise Claude waits for you in the terminal. Stopar itself still asks
+about changes, unless you have chosen otherwise under "Agents".
 
 You do not have to leave the game for it: fire a shot, press `Home`, and Stopar compares the memory right away and plays a
 sound; `End` means that nothing has happened. A strip in a corner of the game shows what the agent says, and `Delete` opens a

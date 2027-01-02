@@ -1,8 +1,8 @@
-# Stopar: specification of 0.1.0
+# Stopar: specification of 0.2.0
 
 A native Linux memory scanner and debugger for single-player games, both native and through Wine/Proton. Rust, MIT licence. The look is in [design/](design/README.md).
 
-**Scope of 0.1.0:** scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a subset of Lua for scripts in tables. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
+**Scope of 0.1.0,** to which 0.2.0 adds [AI agents](#ai-agents): scanning, `.CT` tables, freezing, pointer scan, disassembler, "find what writes/accesses", Auto Assembler, speedhack, a subset of Lua for scripts in tables. In addition, comparison of snapshot groups, exclusion of addresses that change on their own, and automatic search for the base address and pointer.
 **Later:** see the [roadmap](#roadmap) to 1.0.0.
 **Never:** DBVM, a Windows kernel driver, bypassing or disabling anti-cheat, or hiding from it.
 
@@ -10,7 +10,7 @@ A native Linux memory scanner and debugger for single-player games, both native 
 
 **Priorities from a survey of complaints:** the tool must start, find a value under Proton and never freeze the game. A native Cheat Engine for Linux already exists (a closed trial), so Stopar differs by open source code, support for `.CT` and Proton as a basic feature.
 
-**Goals of this version, and what came of them:**
+**Goals of 0.1.0, and what came of them:**
 1. `cargo test` passes the whole path from a scan to injection and speedhack on a test program, natively and through Wine. **Done.**
 2. A `.CT` table from Cheat Engine opens, works and saves without losing data. 160 public tables open and save byte for byte; what Stopar cannot use in them is named.
 3. The same path can be clicked through in the UI on a real game through Proton. **Done.**
@@ -19,7 +19,7 @@ A native Linux memory scanner and debugger for single-player games, both native 
 
 1.0.0 means that all of this is done. There are no dates.
 
-1. **Done, not released yet:** an [MCP server](#ai-agents) for AI agents
+1. **Done in 0.2.0:** an [MCP server](#ai-agents) for AI agents
 2. A script that remembers an address by itself, made from an instruction found with `F6`
 3. Basic [windows of Lua scripts](#later-lua-windows)
 4. A full debugger
@@ -327,7 +327,7 @@ The player need not leave the game to talk to the agent. A strip in one corner s
 
 Tried in GNOME 51 on Wayland, in a session of its own with two monitors, with an OpenGL program in Proton, in a window, without a frame and with another resolution: the strip stayed above it, and while the player wrote, the game got no message, no state of a key and no raw input. **Not verified:** other desktops, games with a Wayland window of their own, which get no strip, and a real game.
 
-The skill in [skills/stopar](skills/stopar/SKILL.md) tells an agent how to search together with the person who plays, and how to end with a script in the table that finds its place again after a restart. A frozen value is only the test on the way. All scripts in it are run by the tests, in 64-bit and 32-bit programs and after a restart. `check_script` and `add_script` name fixed addresses in a script, because those do not last. The same folder is a plugin for Claude Code that also brings the server, and `.claude-plugin/marketplace.json` offers it. The plugin has no version of its own, so each commit counts as an update.
+The skill in [skills/stopar](skills/stopar/SKILL.md) tells an agent how to search together with the person who plays, and how to end with a script in the table that finds its place again after a restart. A frozen value is only the test on the way. All scripts in it are run by the tests, in 64-bit and 32-bit programs and after a restart. `check_script` and `add_script` name fixed addresses in a script, because those do not last. The same folder is a plugin for Claude Code that also brings the server, and `.claude-plugin/marketplace.json` offers it. The plugin has the version of Stopar, and a test checks that. So it is updated with a release, together with the tools that its skill describes.
 
 Agents without the skill have the instructions of the server. With the strip, they go on while the user plays and wait for messages. Without it, the first answer is the whole plan with the keys and ends the turn: Claude Code shortens what an agent writes right before a call to one line, so the player would not learn the keys.
 
@@ -583,7 +583,7 @@ counts are not complete. To repeat it:
 | Rights with Proton do not work as expected | verified, direct access works; plain Wine needs the helper or `stopar run` |
 | Injection breaks a Wine process | verified on test programs, 64-bit and 32-bit |
 | A 32-bit program under Wine has no room for larger code | solved by allocation through Wine; a clear error if the game does not run |
-| The Auto Assembler dialect is broad | 0.1.0 supports the listed subset, otherwise a clear error |
+| The Auto Assembler dialect is broad | Stopar supports the listed subset, otherwise a clear error |
 | Lua does not cover all tables | a clear error; measured on 442 tables, Lua runs completely in 30 % |
 | Windows (later) look different than in Cheat Engine | keep the dimensions and layout, not the style; compare on windows from the sample |
 | A script imitates a Stopar dialog | our own title bar, marking and no modal windows |
