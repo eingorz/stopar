@@ -98,7 +98,8 @@ tools! {
         "Shows the player one short text above the game, as your words. For what they should know while they play. It does \
          not wait.";
     "wait_for_player" WaitForPlayer(WaitForPlayer) Shares
-        "Waits until the player writes to you from the game, or until your search with them ends, and returns that. With \
+        "Waits until the player writes to you from the game, until your search with them ends, or until your Lua fails \
+         (`lua_failed`, which also comes with the answer of any other tool), and returns that. With \
          `question`, it shows them your question first. Call it whenever you have nothing else to do while they play: \
          otherwise they write and nobody reads it.";
     "scan_results" ScanResults(Page) Reads

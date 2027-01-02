@@ -41,6 +41,11 @@ const MAX_FOR_AGENT: usize = 50;
 const MAX_LUA: usize = 4 << 20;
 /// Most names of scripts in the question.
 const MAX_NAMED: usize = 20;
+/// Most errors that an agent gets with one answer. The rest are only counted.
+const MAX_ERRORS: usize = 5;
+/// So many times new errors end the wait of an agent for the player while one script runs. After that, they come only with
+/// other answers, so that a script which fails each time in another way does not keep the agent from hearing the player.
+const MAX_ALARMS: u32 = 5;
 /// Messages for the user that can wait at once.
 const MAX_MESSAGES: usize = 8;
 
@@ -210,6 +215,107 @@ pub(crate) struct Board {
     pub of_agent: Option<String>,
     /// What the last Lua of an agent has said, for agents. They never get what Lua of the user says.
     for_agent: Option<(Key, VecDeque<LuaLine>)>,
+    /// What has failed in it, which agents and the player get without asking.
+    failures: Failures,
+}
+
+/// The last error in Lua of an agent, for the player.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LuaFailure {
+    /// Grows with each error that is not the same as one before.
+    pub number: u64,
+    /// Words of the script or about it.
+    pub text: String,
+    pub times: usize,
+    /// An agent has got it.
+    pub told: bool,
+}
+
+/// Errors for the agent that has written the script.
+pub(crate) struct NewErrors {
+    pub entry: Key,
+    /// With how many times each of them has come.
+    pub errors: Vec<(String, usize)>,
+    /// How many others there were.
+    pub more: usize,
+}
+
+/// An error in Lua of an agent. The same one counts up and comes only once.
+struct Failed {
+    /// Without addresses, which may be others each time.
+    kind: String,
+    text: String,
+    times: usize,
+    told: bool,
+}
+
+#[derive(Default)]
+struct Failures {
+    all: VecDeque<Failed>,
+    /// Errors of other kinds than those in `all`, since the agent was told last.
+    more: usize,
+    number: u64,
+    alarms: u32,
+}
+
+/// The text without long numbers, so that the same error at another address is the same one. Numbers of lines stay.
+fn kind_of_error(text: &str) -> String {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let word = &rest[..rest.find(|c| !is_part(c)).unwrap_or(rest.len())];
+        let hex = word.strip_prefix("0x").unwrap_or(word);
+        let is_address =
+            hex.len() > 4 && hex.chars().all(|c| c.is_ascii_hexdigit()) && hex.contains(|c: char| c.is_ascii_digit());
+        out.push_str(if is_address { "#" } else { word });
+        rest = &rest[word.len()..];
+        if let Some(c) = rest.chars().next() {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
+impl Failures {
+    /// Kinds of errors that are told apart. Of more, only the number is known.
+    const MAX: usize = 50;
+
+    fn add(&mut self, text: &str) {
+        let kind = kind_of_error(text);
+        if let Some(known) = self.all.iter_mut().find(|f| f.kind == kind) {
+            known.times += 1;
+            return;
+        }
+        if self.all.len() == Self::MAX {
+            self.more += 1;
+            return;
+        }
+        self.number += 1;
+        self.all.push_back(Failed { kind, text: text.into(), times: 1, told: false });
+    }
+
+    fn is_new(&self) -> bool {
+        self.all.iter().any(|f| !f.told)
+    }
+
+    /// Everything that is new, which the agent has from now on: the errors with how many times they came, and how many
+    /// others there were.
+    fn take(&mut self) -> (Vec<(String, usize)>, usize) {
+        let mut new = Vec::new();
+        for failed in self.all.iter_mut().filter(|f| !f.told) {
+            failed.told = true;
+            new.push((failed.text.clone(), failed.times));
+        }
+        if new.is_empty() {
+            return (new, 0);
+        }
+        self.alarms += 1;
+        let left = new.len().saturating_sub(MAX_ERRORS) + std::mem::take(&mut self.more);
+        new.truncate(MAX_ERRORS);
+        (new, left)
+    }
 }
 
 /// Adds a line, or counts it when it is the same as the last one.
@@ -230,6 +336,9 @@ impl Board {
         let line = LuaLine { kind, text: text.into(), times: 1 };
         if let Some((_, lines)) = &mut self.for_agent {
             add_line(lines, line.clone(), MAX_FOR_AGENT);
+            if kind == LineKind::Error {
+                self.failures.add(&line.text);
+            }
         }
         add_line(&mut self.lines, line, MAX_LINES);
     }
@@ -238,6 +347,31 @@ impl Board {
     pub fn said_for_agent(&self, entry: Key) -> Option<Vec<LuaLine>> {
         let (_, lines) = self.for_agent.as_ref().filter(|(key, _)| *key == entry)?;
         Some(lines.iter().cloned().collect())
+    }
+
+    /// Whether the agent should hear of an error right away, also when it waits for the player.
+    pub fn alarms_agent(&self) -> bool {
+        self.failures.is_new() && self.failures.alarms < MAX_ALARMS
+    }
+
+    /// The entry with the errors that no agent has got yet, and how many more there were.
+    pub fn new_errors(&mut self) -> Option<NewErrors> {
+        let entry = self.for_agent.as_ref()?.0;
+        let (errors, more) = self.failures.take();
+        (!errors.is_empty()).then_some(NewErrors { entry, errors, more })
+    }
+
+    /// The agent has just got the output, with all errors in it.
+    pub fn told(&mut self) {
+        let alarms = self.failures.alarms;
+        self.failures.take();
+        self.failures.alarms = alarms;
+    }
+
+    pub fn last_failure(&self) -> Option<LuaFailure> {
+        let last = self.failures.all.back()?;
+        let (text, times, told) = (last.text.clone(), last.times, last.told);
+        Some(LuaFailure { number: self.failures.number, text, times, told })
     }
 
     /// Whether there was room for the message.
@@ -515,6 +649,8 @@ impl Lua {
             board.state = LuaState::Starting;
             board.uses = uses;
             board.for_agent = agent.as_ref().map(|(key, _)| (*key, VecDeque::new()));
+            // The numbers go on, so that the strip sees that the first error of this run is a new one.
+            board.failures = Failures { number: board.failures.number, ..Failures::default() };
             board.of_agent = agent.as_ref().map(|(_, name)| name.clone());
         }
         let agent = agent.map(|(key, _)| key);
@@ -866,6 +1002,48 @@ mod tests {
         let one = script(false, &"x = 1 ".repeat(1 << 20));
         assert!(too_large(std::slice::from_ref(&one)));
         assert!(!too_large(&[script(false, "x = 1")]));
+    }
+
+    #[test]
+    fn errors_come_to_the_agent_once() {
+        let mut board = Board { for_agent: Some((Key::from_number(3), VecDeque::new())), ..Board::default() };
+        assert!(!board.alarms_agent() && board.new_errors().is_none() && board.last_failure().is_none());
+        board.say(LineKind::Print, "fine");
+        assert!(!board.alarms_agent());
+        // A timer fails each second, each time at another address.
+        for i in 0..14 {
+            board.say(LineKind::Error, format!("Key:5: 1EB46F{i:02X}: there is code"));
+        }
+        assert!(board.alarms_agent());
+        assert_eq!(board.last_failure().unwrap().times, 14);
+        let new = board.new_errors().unwrap();
+        assert_eq!((new.entry.number(), new.errors.len(), new.errors[0].1, new.more), (3, 1, 14, 0));
+        board.say(LineKind::Error, "Key:5: 1EB47000: there is code");
+        assert!(!board.alarms_agent() && board.new_errors().is_none(), "the same once more");
+        let last = board.last_failure().unwrap();
+        assert!(last.told && last.times == 15 && last.number == 1);
+        // Another line is another error, and so is the same text in another run.
+        board.say(LineKind::Error, "Key:6: 1EB47000: there is code");
+        assert!(board.alarms_agent() && !board.last_failure().unwrap().told);
+        // The output itself has them too.
+        board.told();
+        assert!(!board.alarms_agent() && board.last_failure().unwrap().told);
+        // One that is always another: the agent is left alone after a while, and never gets all of it.
+        let mut alarms = 0;
+        for i in 0..1000 {
+            board.say(LineKind::Error, format!("attempt {i}"));
+            if board.alarms_agent() {
+                alarms += 1;
+                assert!(board.new_errors().unwrap().errors.len() <= MAX_ERRORS);
+            }
+        }
+        assert!(alarms <= MAX_ALARMS, "{alarms}");
+        let new = board.new_errors().unwrap();
+        assert!(new.errors.len() == MAX_ERRORS && new.more > 900, "{}", new.more);
+        // Lua of the user says nothing to agents.
+        let mut of_user = Board::default();
+        of_user.say(LineKind::Error, "mine");
+        assert!(!of_user.alarms_agent() && of_user.new_errors().is_none() && of_user.last_failure().is_none());
     }
 
     #[test]

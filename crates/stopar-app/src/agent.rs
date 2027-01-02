@@ -12,7 +12,7 @@ pub use change::AgentChange;
 pub use guided::{GuidedInfo, GuidedRound, KeysWork, PlayerKey, PlayerKeys};
 pub use talk::{Hears, MOST_WRITTEN, Said, Talk, Unread, Written};
 
-use crate::{Command, Config, Error, Key, Origin, scan::Scan, worker::Message};
+use crate::{Command, Config, Error, Key, LuaFailure, Origin, scan::Scan, worker::Message};
 use change::Question;
 use server::Server;
 use std::{
@@ -434,6 +434,8 @@ pub struct AgentInfo {
     pub guided_end: Option<(&'static str, Option<u64>)>,
     /// What the player and the agent tell each other.
     pub talk: Box<Talk>,
+    /// What has failed in Lua of an agent, if anything has.
+    pub lua_failure: Option<LuaFailure>,
 }
 
 /// The scan, search for pointers or snapshot an agent has started and that still runs.
@@ -481,6 +483,8 @@ pub(crate) struct Agents {
     /// How long a call waits for the player.
     wait: Duration,
     pub talk: talk::Channel,
+    /// The agent that has turned on the Lua of an agent which runs or ran last. It gets the errors.
+    lua_of: Option<u32>,
 }
 
 /// The permission to change values without a question. Only the user gives it, and it is never saved.
@@ -524,6 +528,7 @@ impl Agents {
             guided_end: None,
             wait: config.agent_wait,
             talk: talk::Channel::default(),
+            lua_of: None,
         }
     }
 
@@ -573,6 +578,8 @@ impl Agents {
             guided_ended: self.guided_ended,
             guided_end: self.guided_end,
             talk: Box::new(self.talk.show(|client| self.name(client))),
+            // The session adds it.
+            lua_failure: None,
         }
     }
 
@@ -670,6 +677,11 @@ impl Agents {
         if let Some(question) = self.question.take() {
             question.game_changed();
         }
+    }
+
+    /// Whether errors of Lua are for this agent: for the one that has turned it on, or for any when that is gone.
+    fn hears_lua(&self, client: u32) -> bool {
+        self.lua_of.is_none_or(|of| of == client || self.clients.iter().all(|c| c.id != of))
     }
 
     fn has(&self, access: Access) -> bool {

@@ -13,6 +13,7 @@ use crate::{
     PathModules, PathOptions, PathStage, PlayerKey, Reply, ResultRow, Rule, Selection, Session, ValueKind, WatchInfo,
     WatchState, Watching,
     core::{Compare, Encoding, FloatMatch, Kind, Relation, Value as Found, ValueType},
+    lua::NewErrors,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -47,6 +48,9 @@ const ALIVE: Duration = Duration::from_secs(20);
 const GOES_ON: &str = "The search goes on, with all it has narrowed down. If the player has told you the number they have \
                        now, call search_with_player again with it as `value`; otherwise wait with wait_for_player. \
                        Neither begins anew. To look for something else, end it with cancel_job first.";
+const LUA_FAILED: &str = "Your Lua has failed while the player uses it, and the strip tells them so. Turn the script off, put it \
+                          right and turn it on again. The same error does not come a second time; show_script has all of \
+                          the output.";
 const NOT_BEGUN: &str = "The player has written something before this call, so nothing has begun or changed yet. React to \
                          it, then call search_with_player again if that is still what they want.";
 
@@ -230,28 +234,54 @@ pub(super) fn run(caller: &Caller, call: &Call, tool: Tool) -> Result<Value, Str
     let end = move |session: &mut Session| {
         session.agents.end(line, state);
         session.agents.talk.end(client, hears);
-        if reads { session.agents.talk.take(client) } else { Vec::new() }
+        let mut news = Map::new();
+        if reads {
+            let said = session.agents.talk.take(client);
+            if !said.is_empty() {
+                news.insert("player_says".into(), said.into());
+            }
+            if let Some(errors) = lua_errors(session, client) {
+                news.insert("lua_failed".into(), errors);
+            }
+        }
+        news
     };
-    let messages = caller.with(end).unwrap_or_default();
+    let news = caller.with(end).unwrap_or_default();
     let result = result.map_err(|e| match e {
         Fail::Failed(text) | Fail::Refused(text) => text,
     });
-    with_messages(result, &messages)
+    with_news(result, news)
 }
 
-/// What the player has written since the last answer goes with this one.
-fn with_messages(result: Result<Value, String>, messages: &[String]) -> Result<Value, String> {
-    if messages.is_empty() {
+/// What the player has written and what has failed in Lua since the last answer goes with this one.
+fn with_news(result: Result<Value, String>, news: Map<String, Value>) -> Result<Value, String> {
+    if news.is_empty() {
         return result;
     }
-    match result {
-        Ok(Value::Object(mut fields)) => {
-            fields.insert("player_says".into(), messages.into());
-            Ok(Value::Object(fields))
-        }
-        Ok(value) => Ok(json!({ "result": value, "player_says": messages })),
-        Err(error) => Err(json!({ "error": error, "player_says": messages }).to_string()),
+    let (mut fields, failed) = match result {
+        Ok(Value::Object(fields)) => (fields, false),
+        Ok(value) => (Map::from_iter([("result".to_owned(), value)]), false),
+        Err(error) => (Map::from_iter([("error".to_owned(), error.into())]), true),
+    };
+    fields.extend(news);
+    let all = Value::Object(fields);
+    if failed { Err(all.to_string()) } else { Ok(all) }
+}
+
+/// Errors in Lua of an agent that it has not got yet. Each comes once, with how many times it has happened.
+fn lua_errors(session: &mut Session, client: u32) -> Option<Value> {
+    if !session.agents.hears_lua(client) {
+        return None;
     }
+    let NewErrors { entry, errors, more } = session.lua.board().new_errors()?;
+    let errors: Vec<Value> =
+        errors.iter().map(|(text, times)| json!({ "text": untrusted(text, 300), "times": times })).collect();
+    Some(object(json!({
+        "entry": entry.number(),
+        "errors": errors,
+        "more_errors": (more > 0).then_some(more),
+        "next": LUA_FAILED,
+    })))
 }
 
 /// Runs a command as an agent and takes what it returns.
@@ -672,7 +702,12 @@ fn will_not_last(text: &str) -> Option<String> {
 /// What Lua of an agent has said since it was last turned on, and whether it still runs. Nothing for other entries: what
 /// Lua of the user says is only for them.
 pub(super) fn lua_said(session: &Session, key: Key) -> Option<Value> {
-    let lines = session.lua.board().said_for_agent(key)?;
+    let lines = {
+        let mut board = session.lua.board();
+        let lines = board.said_for_agent(key)?;
+        board.told();
+        lines
+    };
     let output: Vec<Value> = lines
         .iter()
         .map(|line| {
@@ -850,6 +885,8 @@ enum Heard {
     Nothing,
     /// The messages are added to the answer.
     Message,
+    /// So are errors of Lua.
+    Failure,
     Search(Value),
     NoGame,
 }
@@ -1357,6 +1394,9 @@ impl Tools<'_> {
                 if session.target.as_ref().is_none_or(|t| !t.memory.is_alive()) {
                     return Ok(Heard::NoGame);
                 }
+                if session.agents.hears_lua(client) && session.lua.board().alarms_agent() {
+                    return Ok(Heard::Failure);
+                }
                 if talk.key.is_none() && talk.left.is_none() {
                     let why = "the player cannot write from this game, because there is no strip above it or they have \
                                turned it off. End your turn and talk to them in the chat";
@@ -1366,6 +1406,10 @@ impl Tools<'_> {
             })??;
             match heard {
                 Heard::Message => return Ok(json!({})),
+                Heard::Failure => {
+                    let runs = self.caller.with(|session| session.agents.guided.is_some())?;
+                    return Ok(object(json!({ "search_with_player_runs": runs })));
+                }
                 Heard::Search(summary) => return Ok(summary),
                 Heard::NoGame => {
                     let next =

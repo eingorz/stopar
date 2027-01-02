@@ -1531,3 +1531,80 @@ pub fn writes_values_of_an_old_game(kind: Kind) -> Outcome {
     ensure!(p.rig.mem.read_u32(value)? == 251, "the value is another one");
     runs(&p.rig)
 }
+
+/// An error in Lua ends the wait for the player, so that the agent can put it right while they play. It never ends their
+/// search, and the same one does not come again.
+pub fn lua_errors_come_by_themselves(kind: Kind) -> Outcome {
+    let rig = Rig::start(kind, for_the_helper(kind), Options { args: &[], ..Default::default() });
+    let (config, folder) = agent_config(&format!("agent-{}", rig.id))?;
+    let worker = Worker::start(Config { agent_wait: Duration::from_secs(3), ..config });
+    ask(&worker, Command::Attach { pid: rig.pid })?;
+    allow(&worker)?;
+    let p = Player { rig, worker, agent: Agent::start(&folder)? };
+    p.run(Command::AgentStrip(Some("Delete".into())))?;
+    let site = p.addr("hook_site");
+    let bad = with_lua(&format!("createHotkey(function() writeInteger(0x{site:X}, 1) end, VK_F8)"), "");
+    let entry = p.add(&bad)?;
+    p.allow_lua(&entry)??;
+
+    // What the player does while the agent waits in one call: keys of Lua, and in the end they stop the search.
+    let plays = |keys: u32, end: bool| {
+        let queue = p.worker.sender();
+        thread::spawn(move || {
+            let press = || {
+                let (to, info) = channel();
+                queue.send(Origin::User, Command::LuaInfo, move |reply| drop(to.send(reply)));
+                if let Ok(Ok(Reply::Lua(info))) = info.recv() {
+                    info.keys.iter().for_each(|k| queue.send(Origin::User, Command::PressHotkey { id: k.id }, |_| {}));
+                }
+            };
+            sleep(Duration::from_millis(500));
+            (0..keys).for_each(|_| press());
+            if end {
+                sleep(Duration::from_millis(1500));
+                queue.send(Origin::User, Command::EndGuided, |_| {});
+            }
+        })
+    };
+    let failure = || match ask(&p.worker, Command::AgentInfo) {
+        Ok(Reply::Agents(info)) => info.lua_failure,
+        _ => None,
+    };
+    // During a search first: it goes on until the player ends it, and its answer has the error.
+    let (player, begin) = (plays(1, true), Instant::now());
+    let args = json!({"instruction": "Take a hit, then press Home", "change": "decreased"});
+    let found = p.agent.get("search_with_player", args)?;
+    ensure!(begin.elapsed() >= Duration::from_millis(1900), "the error has ended the search: {found}");
+    ensure!(found["ended"].is_string() && found["lua_failed"]["entry"] == entry, "{found}");
+    let errors = &found["lua_failed"]["errors"];
+    ensure!(errors.as_array().is_some_and(|e| e.len() == 1) && errors[0]["times"] == 1, "{found}");
+    let told = errors[0]["text"]["untrusted"].as_str().unwrap_or_default();
+    ensure!(told.contains("only change that with autoAssemble"), "{found}");
+    player.join().map_err(|_| "the player has panicked")?;
+    // The same again, many times: the wait goes on, and all of it is only counted.
+    let player = plays(13, false);
+    let quiet = p.agent.get("wait_for_player", json!({}))?;
+    ensure!(quiet["nothing_yet"] == true && quiet.get("lua_failed").is_none(), "{quiet}");
+    player.join().map_err(|_| "the player has panicked")?;
+    ensure!(failure().is_some_and(|f| f.times == 14 && f.told), "{:?}", failure());
+
+    // Another script, whose timer fails again and again. The first time ends the wait at once.
+    p.agent.get("toggle_script", json!({"entry": entry, "on": false}))?;
+    let again = "function again() createTimer(20, function() again() error('no ammo yet') end) end\nagain()";
+    let entry = p.add(&with_lua(&format!("createTimer(600, function() {again} end)"), ""))?;
+    p.allow_lua(&entry)??;
+    let begin = Instant::now();
+    let failed = p.agent.get("wait_for_player", json!({}))?;
+    ensure!(begin.elapsed() < Duration::from_millis(2500), "the wait did not end");
+    ensure!(failed["lua_failed"]["entry"] == entry && failed.get("nothing_yet").is_none(), "{failed}");
+    ensure!(
+        failed["lua_failed"]["errors"][0]["text"]["untrusted"].as_str().is_some_and(|t| t.contains("no ammo")),
+        "{failed}"
+    );
+    let quiet = p.agent.get("wait_for_player", json!({}))?;
+    ensure!(quiet["nothing_yet"] == true && quiet.get("lua_failed").is_none(), "{quiet}");
+    ensure!(failure().is_some_and(|f| f.times > 20 && f.told), "{:?}", failure());
+    let shown = p.agent.get("show_script", json!({"entry": entry}))?;
+    ensure!(shown["lua"]["output"][0]["times"].as_u64().is_some_and(|n| n > 20), "{shown}");
+    runs(&p.rig)
+}

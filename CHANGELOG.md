@@ -20,6 +20,7 @@
   to where it was before
 - Lua can write values in old 32-bit games in which all memory can run, and still not their code. The question before Lua
   runs says what that means
+- When Lua of an agent fails, the agent hears of it at once, and the strip above the game says so too
 
 ## 0.1.0
 

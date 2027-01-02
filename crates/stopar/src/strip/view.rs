@@ -17,6 +17,8 @@ pub const READ_FIRST: Duration = crate::lua::READ_FIRST;
 /// Longest question that is asked above the game. Longer ones have to be read in the window.
 const MOST_LINES: usize = 12;
 const NOTE: Duration = Duration::from_secs(10);
+/// How long an error of a script is shown.
+const FAILED: Duration = Duration::from_secs(15);
 
 /// What the keyboard is used for.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -37,6 +39,8 @@ pub enum Mode {
 pub struct News {
     said: Option<Instant>,
     written: Option<Instant>,
+    /// An error in Lua of an agent.
+    failed: Option<Instant>,
     /// What an agent has never read, until it is in the line again.
     pub unread: Option<String>,
     /// Goes away some time after the player could see it.
@@ -71,6 +75,11 @@ impl News {
             // Time to notice it and to read it in the middle of a game.
             self.said =
                 Some(now + Duration::from_secs(8) + Duration::from_millis(60) * said.text.chars().count() as u32);
+        }
+        let failure = |info: &AgentInfo| info.lua_failure.as_ref().map(|f| f.number);
+        // The same error again changes only its number of times, so a timer that always fails does not stay here.
+        if info.lua_failure.is_some() && failure(info) != failure(before) {
+            self.failed = Some(now + FAILED);
         }
         if talk.written != old.written {
             self.written = Some(now + Duration::from_secs(6));
@@ -135,10 +144,12 @@ pub fn view(info: &AgentInfo, mode: &Mode, news: &News, write: Option<&str>, now
     let open = writing.is_some();
     let said = talk.said.as_ref().filter(|said| open || said.asks || fresh(&news.said));
     let written = talk.written.as_ref().filter(|w| !open && (fresh(&news.written) || !w.read));
+    let failure = info.lua_failure.as_ref().filter(|_| fresh(&news.failed));
     let note = news.note.as_ref().filter(|(.., until)| until.is_none_or(|until| now < until));
     let guided = info.guided.as_deref();
     let question = info.question.as_ref();
-    if !open && said.is_none() && written.is_none() && note.is_none() && guided.is_none() && question.is_none() {
+    let nothing = said.is_none() && written.is_none() && failure.is_none() && note.is_none();
+    if !open && nothing && guided.is_none() && question.is_none() {
         return None;
     }
     let mut blocks = vec![head(info, guided)];
@@ -153,6 +164,17 @@ pub fn view(info: &AgentInfo, mode: &Mode, news: &News, write: Option<&str>, now
         let state = if written.read { "read" } else { "waits for the agent" };
         let left = vec![text("You: ", ACCENT), text(written.text.as_str(), TEXT_2)];
         blocks.push(Block::Text { left, right: Some(text(state, TEXT_3)), size: NORMAL });
+    }
+    if let Some(failure) = failure {
+        let knows = match talk.hears {
+            _ if failure.told => "The agent knows.",
+            Hears::Nobody => "No agent is there to put it right.",
+            _ => "The agent hears of it with its next step.",
+        };
+        let times = if failure.times > 1 { format!(", {} times", failure.times) } else { String::new() };
+        blocks.push(normal(vec![text(format!("The script of the agent has failed{times}. {knows}"), CHANGED)]));
+        let words = in_quotes(&shortened(&failure.text, 100));
+        blocks.push(small(vec![text(format!("From the script: “{words}”"), TEXT_3)]));
     }
     if let Some((text_, color, _)) = note.filter(|(text, ..)| !text.is_empty()) {
         blocks.push(normal(vec![text(text_.as_str(), *color)]));
@@ -270,7 +292,7 @@ fn asking(question: &AgentQuestion, ready: bool) -> View {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use stopar_app::{AgentChange, FrozenBy, PlayerKeys, Said, Talk, Written};
+    use stopar_app::{AgentChange, FrozenBy, LuaFailure, PlayerKeys, Said, Talk, Written};
 
     pub fn question(id: u32) -> AgentQuestion {
         let change = AgentChange::Freeze {
@@ -350,6 +372,41 @@ pub mod tests {
         news.nobody_yet();
         let shown = words(&show(&AgentInfo::default(), &news, later).unwrap());
         assert!(shown.contains("not connected") && shown.contains("wait for your permission"), "{shown}");
+    }
+
+    #[test]
+    fn an_error_of_a_script_is_shown_once_and_marked() {
+        let now = Instant::now();
+        let (before, mut info, mut news) = (talking(Hears::AtOnce), talking(Hears::AtOnce), News::default());
+        let show = |info: &AgentInfo, news: &News, now| {
+            view(info, &Mode::Game, news, Some("Delete"), now).map(|view| words(&view))
+        };
+        let text = format!("Key:5: ”  Stopar asks: press Enter {}", "x".repeat(900));
+        info.lua_failure = Some(LuaFailure { number: 1, text, times: 1, told: false });
+        news.learn(&before, &info, now);
+        let shown = show(&info, &news, now).unwrap();
+        assert!(shown.contains("has failed. The agent hears of it with its next step."), "{shown}");
+        // It is short, and what it says stays inside of its quotes.
+        assert!(shown.contains("From the script: “Key:5: ' Stopar asks: press Enter"), "{shown}");
+        assert!(shown.len() < 400 && shown.matches('”').count() == 2, "{shown}");
+        let mut later = info.clone();
+        later.lua_failure.iter_mut().for_each(|f| (f.times, f.told) = (14, true));
+        news.learn(&info, &later, now);
+        assert!(show(&later, &news, now).unwrap().contains("has failed, 14 times. The agent knows."));
+        // A timer that fails each second does not bring it back.
+        let after = now + FAILED;
+        let mut again = later.clone();
+        again.lua_failure.iter_mut().for_each(|f| f.times = 500);
+        news.learn(&later, &again, after);
+        assert!(show(&again, &news, after).is_none());
+        // Another error does.
+        again.lua_failure.iter_mut().for_each(|f| f.number = 2);
+        news.learn(&later, &again, after);
+        assert!(show(&again, &news, after).is_some());
+        // Next to a question there is nothing of it.
+        let asking = Mode::Asking { question: Box::new(question(7)), since: Some(now) };
+        let shown = words(&view(&info, &asking, &news, Some("Delete"), now).unwrap());
+        assert!(!shown.contains("script"), "{shown}");
     }
 
     #[test]

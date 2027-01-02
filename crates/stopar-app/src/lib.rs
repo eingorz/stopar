@@ -27,8 +27,8 @@ pub use agent::{
 };
 pub use freeze::{Held, Holder as FrozenBy, Taken};
 pub use lua::{
-    Keyboard, LineKind, LuaInfo, LuaKeys, LuaLine, LuaLink, LuaMenuItem, LuaMessage, LuaQuestion, LuaState, LuaText,
-    SharedKeyboard,
+    Keyboard, LineKind, LuaFailure, LuaInfo, LuaKeys, LuaLine, LuaLink, LuaMenuItem, LuaMessage, LuaQuestion, LuaState,
+    LuaText, SharedKeyboard,
 };
 pub use memory::{BytesView, CodeLine, CodeView, Operand};
 pub use places::Place;
@@ -1768,7 +1768,8 @@ impl Session {
             Command::AgentInfo => {
                 self.guide();
                 self.refresh_question();
-                Ok(Reply::Agents(self.agents.info()))
+                let failure = self.lua.board().last_failure();
+                Ok(Reply::Agents(AgentInfo { lua_failure: failure, ..self.agents.info() }))
             }
             Command::AnswerAgent { id, allow, reason } => done(self.answer_agent(id, allow, &reason, false)),
             Command::AnswerAgentAbove { id, allow } => done(self.answer_agent(id, allow, "", true)),

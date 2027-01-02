@@ -148,6 +148,7 @@ fn trials() -> Vec<Trial> {
         each("agent_lua_examples", with_lua, agent::examples_of_lua);
         each("agent_lua_runs_only_after_consent", with_lua, agent::lua_needs_consent);
         each("agent_lua_keeps_to_itself", with_lua, agent::lua_keeps_to_itself);
+        each("agent_lua_errors_come_by_themselves", with_lua, agent::lua_errors_come_by_themselves);
         each("agent_lua_ends_with_the_game", with_lua, agent::lua_ends_with_the_game);
         each("agent_scripts_last_in_the_file", with_lua, agent::scripts_last_in_the_file);
         each("agent_lua_leaves_the_user_alone", with_lua, agent::lua_leaves_the_user_alone);

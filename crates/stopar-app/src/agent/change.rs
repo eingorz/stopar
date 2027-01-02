@@ -855,6 +855,9 @@ impl Session {
         let queue = self.agents.queue.clone().ok_or(Error::Internal)?;
         let access = Access { run: self.agents.run, client: Some(client) };
         let asked = agreed.is_some();
+        if asked {
+            self.agents.lua_of = Some(client);
+        }
         let tell = move |result: Result<Reply, Error>| {
             let work = move |session: &mut Session| {
                 let lua = super::tools::lua_said(session, key);
