@@ -30,6 +30,10 @@ static void make_read_only(char *page) {
     DWORD old;
     VirtualProtect(page, PAGE, PAGE_READONLY, &old);
 }
+static void make_writable_code(char *page) {
+    DWORD old;
+    VirtualProtect(page, PAGE, PAGE_EXECUTE_READWRITE, &old);
+}
 static void free_pages(char *start, size_t size) {
     (void)size;
     VirtualFree(start, 0, MEM_RELEASE);
@@ -65,6 +69,7 @@ static char *pages(size_t size) {
     return start == MAP_FAILED ? NULL : start;
 }
 static void make_read_only(char *page) { mprotect(page, PAGE, PROT_READ); }
+static void make_writable_code(char *page) { mprotect(page, PAGE, PROT_READ | PROT_WRITE | PROT_EXEC); }
 static void free_pages(char *start, size_t size) { munmap(start, size); }
 static void *open_library(const char *file) { return dlopen(file, RTLD_NOW); }
 static void *find_in(void *library, const char *name) { return dlsym(library, name); }
@@ -352,7 +357,7 @@ static volatile unsigned char g_bytes[] = {0xde, 0xc0, 0x57, 0x0b, 0xa2, 0x11, 0
 static volatile int g_action;
 static volatile int g_actions;
 enum { TAKE_DAMAGE = 1, FREE_MEMORY = 2, RESTART = 3, DISABLE_DUMPS = 4, POKE = 5, USE_UP_MEMORY = 6, CHECK_WAITS = 7, FIGHT = 8,
-    LOAD_LATE = 9, UNLOAD_LATE = 10, MOVE_LATE = 11, HIT_LATE = 12 };
+    LOAD_LATE = 9, UNLOAD_LATE = 10, MOVE_LATE = 11, HIT_LATE = 12, OPEN_LATE = 13 };
 static char **g_argv;
 
 /* A library that is loaded only when a test asks for it, as games do with a map. Where its value and its function are,
@@ -518,6 +523,9 @@ static void act(void) {
         char *before = (char *)((size_t)g_late[0] & ~(size_t)(PAGE - 1));
         unload_late();
         if (take_place(before)) load_late();
+    } else if (action == OPEN_LATE) {
+        /* As some protections leave it behind. */
+        make_writable_code((char *)((size_t)g_late[1] & ~(size_t)(PAGE - 1)));
     } else if (action == HIT_LATE) {
         ((void (*)(int))(size_t)g_late[1])(7);
     } else if (action == CHECK_WAITS) {

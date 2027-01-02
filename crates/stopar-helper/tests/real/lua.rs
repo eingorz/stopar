@@ -618,6 +618,12 @@ pub fn writes_values_of_an_old_game(kind: Kind) -> Outcome {
     let [_, late, heap, page, next_page] = values;
     let done = written(&p, &values)?;
     ensure!(done.iter().all(Result::is_ok), "{done:?}");
+    // Code that the game itself has made writable is still code.
+    let [_, late_code] = p.rig.late(13);
+    let opened = stopar_target::maps::read(p.rig.pid)?;
+    ensure!(opened.iter().any(|m| m.contains(late_code) && m.write && m.exec), "the code cannot be written");
+    let told = written(&p, &[late_code])?;
+    ensure!(told[0].as_ref().is_err_and(|e| e.contains("late32.dll .text")), "{told:?}");
     // Right at the border of what is for values: the headers, the constants and the end of the module.
     let maps = stopar_target::maps::read(p.rig.pid)?;
     let modules = stopar_target::modules::list(&p.rig.mem, &maps);
